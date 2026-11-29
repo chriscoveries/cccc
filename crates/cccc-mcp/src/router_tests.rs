@@ -1,5 +1,5 @@
 use super::{
-    apply_actor_context, apply_request_context, help_markdown, is_message_operation,
+    WEB_MODEL_CAPABILITY_USE_ALLOW_TOOLS, apply_actor_context, apply_request_context, help_markdown, is_message_operation,
     is_task_mail_boundary, postprocess_task_result, prepare_task_arguments,
     remove_untrusted_authority, runtime_group_id, with_post_message_context,
 };
@@ -1711,7 +1711,7 @@ fn web_model_actors_cannot_call_execution_or_capability_mutation_tools() {
     }
     // The allow list routes: read-only capability state and the workspace
     // reads already on the Web Model surface.
-    for &name in super::WEB_MODEL_CAPABILITY_USE_ALLOW_TOOLS {
+    for &name in WEB_MODEL_CAPABILITY_USE_ALLOW_TOOLS {
         assert!(
             super::authorize_tool(&home, name, &foreman_args, true).is_ok(),
             "{name} must route through capability use"
