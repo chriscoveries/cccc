@@ -308,6 +308,17 @@ async fn call_scoped(
     })
 }
 
+/// Capability-state mutators a Web Model actor may not reach even through a
+/// foreman's `cccc_capability_use` route: their base profile no longer lists
+/// them, and pack routing must not reopen the same surface.
+const WEB_MODEL_CAPABILITY_MUTATION_TOOLS: &[&str] = &[
+    "cccc_capability_enable",
+    "cccc_capability_install",
+    "cccc_capability_import",
+    "cccc_capability_block",
+    "cccc_capability_uninstall",
+];
+
 fn authorize_tool(
     home: &HomeLayout,
     name: &str,
@@ -358,7 +369,8 @@ fn authorize_tool(
         if cccc_core::web_model_tool_names().any(|tool| tool == name)
             || (via_capability_use
                 && (role == cccc_contracts::ActorRole::Foreman || open_to_peers)
-                && cccc_core::is_builtin_capability_pack_tool(name))
+                && cccc_core::is_builtin_capability_pack_tool(name)
+                && !WEB_MODEL_CAPABILITY_MUTATION_TOOLS.contains(&name))
         {
             return Ok(());
         }
