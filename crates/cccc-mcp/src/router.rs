@@ -308,15 +308,17 @@ async fn call_scoped(
     })
 }
 
-/// Capability-state mutators a Web Model actor may not reach even through a
-/// foreman's `cccc_capability_use` route: their base profile no longer lists
-/// them, and pack routing must not reopen the same surface.
-const WEB_MODEL_CAPABILITY_MUTATION_TOOLS: &[&str] = &[
-    "cccc_capability_enable",
-    "cccc_capability_install",
-    "cccc_capability_import",
-    "cccc_capability_block",
-    "cccc_capability_uninstall",
+/// The only capability-pack tools a Web Model actor may reach through
+/// `cccc_capability_use`: reads, tracked sends and self-service avatars. Every other
+/// pack tool — actor/group lifecycle, headless, terminal, automation,
+/// capability mutators — stays refused for Web Model actors, peer or foreman,
+/// so pack routing cannot reopen host or roster control.
+const WEB_MODEL_CAPABILITY_USE_ALLOW_TOOLS: &[&str] = &[
+    "cccc_actor_avatar",
+    "cccc_capability_state",
+    "cccc_repo",
+    "cccc_presentation",
+    "cccc_tracked_send",
 ];
 
 fn authorize_tool(
@@ -360,25 +362,12 @@ fn authorize_tool(
             .find(|actor| actor.id == actor_id)
             .is_some_and(|actor| actor.runtime.is_web_model())
     {
-        let role = cccc_core::actors::effective_role(group, actor_id)
-            .unwrap_or(cccc_contracts::ActorRole::Peer);
-        // The daemon authorizes each automation change by the caller's role, so a peer
-        // manages only reminders to itself, and each avatar change by the caller's identity,
-        // so a member changes only its own; a Web Model peer may reach both like any peer.
-        let open_to_peers = matches!(name, "cccc_automation" | "cccc_actor_avatar");
         if cccc_core::web_model_tool_names().any(|tool| tool == name)
-            || (via_capability_use
-                && (role == cccc_contracts::ActorRole::Foreman || open_to_peers)
-                && cccc_core::is_builtin_capability_pack_tool(name)
-                && !WEB_MODEL_CAPABILITY_MUTATION_TOOLS.contains(&name))
+            || (via_capability_use && WEB_MODEL_CAPABILITY_USE_ALLOW_TOOLS.contains(&name))
         {
             return Ok(());
         }
-        return if role == cccc_contracts::ActorRole::Peer {
-            Err(format!("{name} requires a Web Model foreman actor"))
-        } else {
-            Err(format!("{name} is not available to Web Model actors"))
-        };
+        return Err(format!("{name} is not available to Web Model actors"));
     }
     if !matches!(
         name,

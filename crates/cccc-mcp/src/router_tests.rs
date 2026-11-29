@@ -197,7 +197,11 @@ fn web_model_tool_authorization_is_role_aware_and_capability_routed() {
             .expect_err("direct management call must fail"),
         "cccc_actor is not available to Web Model actors"
     );
-    assert!(super::authorize_tool(&home, "cccc_actor", &foreman_args, true).is_ok());
+    assert_eq!(
+        super::authorize_tool(&home, "cccc_actor", &foreman_args, true)
+            .expect_err("capability-routed management call must fail"),
+        "cccc_actor is not available to Web Model actors"
+    );
 
     let mut peer_group = store.create("web model peer", "").expect("group");
     cccc_core::actors::add(
@@ -218,13 +222,13 @@ fn web_model_tool_authorization_is_role_aware_and_capability_routed() {
     assert_eq!(
         super::authorize_tool(&home, "cccc_actor", &peer_args, true)
             .expect_err("peer management call must fail"),
-        "cccc_actor requires a Web Model foreman actor"
+        "cccc_actor is not available to Web Model actors"
     );
-    // Automation is decided per change by the daemon, so a Web Model peer may reach
-    // it through capability use, though not by naming it directly.
-    assert!(super::authorize_tool(&home, "cccc_automation", &peer_args, true).is_ok());
+    // Pack routing is an explicit read-only allow list for Web Model
+    // actors: automation and every other pack tool stay refused.
+    assert!(super::authorize_tool(&home, "cccc_automation", &peer_args, true).is_err());
     assert!(super::authorize_tool(&home, "cccc_automation", &peer_args, false).is_err());
-    // So is a member's own avatar: the daemon allows only the member itself.
+    // Avatar self-service remains scoped to the current actor by the daemon.
     assert!(super::authorize_tool(&home, "cccc_actor_avatar", &peer_args, true).is_ok());
     assert!(super::authorize_tool(&home, "cccc_actor_avatar", &peer_args, false).is_err());
     let native_peer_args = json!({
@@ -1678,7 +1682,22 @@ fn web_model_actors_cannot_call_execution_or_capability_mutation_tools() {
             "{name} must stay refused through capability use"
         );
     }
+    // Pack tools outside the read-only allow list: a Web Model foreman
+    // cannot reach actor/group lifecycle, headless, terminal, automation
+    // or capability mutators through capability use either.
     for name in [
+        "cccc_actor",
+        "cccc_group",
+        "cccc_runtime_list",
+        "cccc_actor_notes",
+        "cccc_im_bind",
+        "cccc_space",
+        "cccc_automation",
+        "cccc_context_sync",
+        "cccc_headless",
+        "cccc_notify",
+        "cccc_terminal",
+        "cccc_debug",
         "cccc_capability_enable",
         "cccc_capability_install",
         "cccc_capability_import",
@@ -1690,9 +1709,14 @@ fn web_model_actors_cannot_call_execution_or_capability_mutation_tools() {
             "{name} must stay refused through capability use"
         );
     }
-    // Read-only capability state and non-mutating pack tools still route.
-    assert!(super::authorize_tool(&home, "cccc_capability_state", &foreman_args, true).is_ok());
-    assert!(super::authorize_tool(&home, "cccc_actor", &foreman_args, true).is_ok());
+    // The allow list routes: read-only capability state and the workspace
+    // reads already on the Web Model surface.
+    for &name in super::WEB_MODEL_CAPABILITY_USE_ALLOW_TOOLS {
+        assert!(
+            super::authorize_tool(&home, name, &foreman_args, true).is_ok(),
+            "{name} must route through capability use"
+        );
+    }
     assert!(super::authorize_tool(&home, "cccc_repo", &foreman_args, false).is_ok());
     assert!(super::authorize_tool(&home, "cccc_tracked_send", &foreman_args, false).is_ok());
 }
