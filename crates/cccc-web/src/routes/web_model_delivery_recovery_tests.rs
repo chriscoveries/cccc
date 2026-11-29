@@ -2104,7 +2104,9 @@ async fn closed_idle_and_unresponsive_pages_reopen_only_on_their_own_managed_tar
     if crate::system_browser_path().is_none() {
         return;
     }
-    let _chrome_guard = crate::browser_surface::chrome_test_guard().await;
+    let Some(_chrome_guard) = crate::browser_surface::chrome_test_guard().await else {
+        return;
+    };
     let (url, server) = local_recovery_server(Router::new().route("/", get(|| async {
         Html(r#"<textarea id="prompt-textarea" style="width:500px;height:120px"></textarea>
         <button aria-label="Stop generating">Stop</button><script>document.hasFocus=()=>false;</script>"#)
@@ -2207,7 +2209,9 @@ async fn renderer_loss_reopens_the_bound_chat_and_delivers_once() {
     if crate::system_browser_path().is_none() {
         return;
     }
-    let _chrome_guard = crate::browser_surface::chrome_test_guard().await;
+    let Some(_chrome_guard) = crate::browser_surface::chrome_test_guard().await else {
+        return;
+    };
     let (base, server) = local_recovery_server(
         Router::new()
             .route("/", get(|| async { Html("<p>Neighboring tab</p>") }))
@@ -2367,7 +2371,9 @@ async fn load_error_is_retried_before_ambiguous_review_and_exhausts_visibly() {
     if crate::system_browser_path().is_none() {
         return;
     }
-    let _chrome_guard = crate::browser_surface::chrome_test_guard().await;
+    let Some(_chrome_guard) = crate::browser_surface::chrome_test_guard().await else {
+        return;
+    };
     let visits = Arc::new(AtomicUsize::new(0));
     let visits_on_page = Arc::clone(&visits);
     let healthy = Arc::new(AtomicBool::new(false));

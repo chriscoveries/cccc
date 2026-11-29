@@ -24,7 +24,11 @@ pub(crate) async fn chrome_test_guard() -> Option<tokio::sync::OwnedMutexGuard<(
         "this test launches a real Chrome, which PR CI does not run; add it to the \
          real-Chrome filter in .config/nextest.toml so the nightly job covers it"
     );
-    if !real_chrome_opted_in(std::env::var_os(REAL_CHROME_ENV).as_deref()) {
+    // The strict fixture runner supplies a fresh marker file for each case.
+    // Its browser wrapper writes to that file when a real launch occurs.
+    let strict_run = std::env::var_os("CWF_BROWSER_MARKER")
+        .is_some_and(|marker| std::path::Path::new(&marker).is_file());
+    if !strict_run && !real_chrome_opted_in(std::env::var_os(REAL_CHROME_ENV).as_deref()) {
         return None;
     }
     Some(

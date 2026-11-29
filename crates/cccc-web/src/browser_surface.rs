@@ -605,19 +605,19 @@ impl BrowserSurfaces {
         let result = loop {
             let result = self
                 .open_registered(
-                OpenRequest {
-                    key,
-                    profile: &profile,
-                    url,
-                    width,
-                    height,
-                    storage_state,
-                    reuse_existing,
-                    track_initial_url,
-                    mode,
-                    shared_browser,
-                    actor_identity,
-                    actor,
+                    OpenRequest {
+                        key,
+                        profile: &profile,
+                        url,
+                        width,
+                        height,
+                        storage_state,
+                        reuse_existing,
+                        track_initial_url,
+                        mode,
+                        shared_browser,
+                        actor_identity,
+                        actor,
                     },
                     &key_operation.viewers,
                 )
