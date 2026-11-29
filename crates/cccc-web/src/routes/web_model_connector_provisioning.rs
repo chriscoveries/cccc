@@ -112,11 +112,11 @@ pub(super) fn public(item: &Value, base_url: &str) -> Value {
     ] {
         result[field] = item[field].clone();
     }
+    result["group_id"] = item["group_id"].clone();
+    result["actor_id"] = item["actor_id"].clone();
     // The fence and binding count are non-secret; the UI can preview a
     // rotation from the normal list read without another endpoint.
     result["rotation"] = cccc_core::web_model_connectors::rotation_preview(item);
-    result["group_id"] = item["group_id"].clone();
-    result["actor_id"] = item["actor_id"].clone();
     // Which Actor the Dot is bound to; its credentials and callback stay private.
     let dots = &item["dots"];
     result["dots_actor"] = if dots["actor_id"].is_string() {
