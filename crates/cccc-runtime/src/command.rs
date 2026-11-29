@@ -381,6 +381,7 @@ pub fn detect_runtimes() -> Vec<RuntimeProbe> {
                 ActorRuntime::WebModel
                     | ActorRuntime::ChatgptDots
                     | ActorRuntime::GrokWebModel
+                    | ActorRuntime::Hark
                     | ActorRuntime::Custom
             ) || path.is_some();
             (available, path)
