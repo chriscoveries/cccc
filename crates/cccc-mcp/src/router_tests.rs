@@ -229,8 +229,7 @@ fn web_model_tool_authorization_is_role_aware_and_capability_routed() {
     // actors: automation and every other pack tool stay refused.
     assert!(super::authorize_tool(&home, "cccc_automation", &peer_args, true).is_err());
     assert!(super::authorize_tool(&home, "cccc_automation", &peer_args, false).is_err());
-    // Avatar self-service remains scoped to the current actor by the daemon.
-    assert!(super::authorize_tool(&home, "cccc_actor_avatar", &peer_args, true).is_ok());
+    assert!(super::authorize_tool(&home, "cccc_actor_avatar", &peer_args, true).is_err());
     assert!(super::authorize_tool(&home, "cccc_actor_avatar", &peer_args, false).is_err());
     let native_peer_args = json!({
         "group_id":peer_group.group_id,
@@ -1688,6 +1687,7 @@ fn web_model_actors_cannot_call_execution_or_capability_mutation_tools() {
     // or capability mutators through capability use either.
     for name in [
         "cccc_actor",
+        "cccc_actor_avatar",
         "cccc_group",
         "cccc_runtime_list",
         "cccc_actor_notes",

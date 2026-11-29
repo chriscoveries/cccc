@@ -309,12 +309,11 @@ async fn call_scoped(
 }
 
 /// The only capability-pack tools a Web Model actor may reach through
-/// `cccc_capability_use`: reads, tracked sends and self-service avatars. Every other
-/// pack tool — actor/group lifecycle, headless, terminal, automation,
+/// `cccc_capability_use`: reads and tracked sends. Every other pack tool —
+/// actor and group changes, headless, terminal, automation,
 /// capability mutators — stays refused for Web Model actors, peer or foreman,
 /// so pack routing cannot reopen host or roster control.
 const WEB_MODEL_CAPABILITY_USE_ALLOW_TOOLS: &[&str] = &[
-    "cccc_actor_avatar",
     "cccc_capability_state",
     "cccc_repo",
     "cccc_presentation",
