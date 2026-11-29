@@ -77,13 +77,26 @@ pub(crate) fn actor_identity(actor: &cccc_contracts::Actor) -> String {
 pub struct BrowserSurfaces {
     pub(super) sessions: Mutex<HashMap<String, Session>>,
     owners: Mutex<HashMap<PathBuf, Arc<RwLock<BrowserOwner>>>>,
-    key_operations: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    key_operations: Mutex<HashMap<String, Arc<KeyOperation>>>,
     profile_operations: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     key_profiles: Mutex<HashMap<String, PathBuf>>,
     shutting_down: AtomicBool,
     closed_pages: Mutex<HashMap<String, RetiredPage>>,
     /// Set where the session owner keeps shared browsers for this Web.
     resources: std::sync::OnceLock<OwnerResources>,
+}
+
+#[derive(Default)]
+struct KeyOperation {
+    mutex: Mutex<()>,
+    // Streams resolve frames and commands by key, so their guard survives page replacement.
+    viewers: Arc<AtomicUsize>,
+}
+
+impl KeyOperation {
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.mutex.lock().await
+    }
 }
 
 struct RetiredPage {
@@ -590,7 +603,8 @@ impl BrowserSurfaces {
         let deadline = std::time::Instant::now() + KEPT_BROWSER_ENDING_WAIT;
         let result = loop {
             let result = self
-                .open_registered(OpenRequest {
+                .open_registered(
+                OpenRequest {
                     key,
                     profile: &profile,
                     url,
@@ -603,7 +617,9 @@ impl BrowserSurfaces {
                     shared_browser,
                     actor_identity,
                     actor,
-                })
+                    },
+                    &key_operation.viewers,
+                )
                 .await;
             match result {
                 Err(error)
@@ -664,7 +680,11 @@ impl BrowserSurfaces {
         Ok(value)
     }
 
-    async fn open_registered(&self, request: OpenRequest<'_>) -> Result<(Value, Option<Page>)> {
+    async fn open_registered(
+        &self,
+        request: OpenRequest<'_>,
+        viewers: &Arc<AtomicUsize>,
+    ) -> Result<(Value, Option<Page>)> {
         let OpenRequest {
             key,
             profile,
@@ -875,7 +895,7 @@ impl BrowserSurfaces {
             metadata,
             recover_closed_page: !shared_browser && matches!(mode, BrowserMode::Headless),
             actor: actor.cloned(),
-            viewers: Arc::default(),
+            viewers: Arc::clone(viewers),
             idle_since: None,
             renderer_timeouts: 0,
             last_observed_busy: false,
@@ -1497,13 +1517,9 @@ impl BrowserSurfaces {
         Ok(())
     }
 
-    async fn key_operation(&self, key: &str) -> Arc<Mutex<()>> {
+    async fn key_operation(&self, key: &str) -> Arc<KeyOperation> {
         let mut operations = self.key_operations.lock().await;
-        Arc::clone(
-            operations
-                .entry(key.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
+        Arc::clone(operations.entry(key.to_owned()).or_default())
     }
 
     async fn release_inactive_profile(&self, key: &str, profile: &Path) {
