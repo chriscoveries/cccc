@@ -1196,6 +1196,11 @@ impl BrowserSurfaces {
                     metadata: surface.metadata,
                     recover_closed_page: surface.recover_closed_page,
                     actor,
+                    viewers: Arc::default(),
+                    idle_since: None,
+                    renderer_timeouts: 0,
+                    last_observed_busy: false,
+                    initial_retry_after: Arc::default(),
                 },
             );
             count += 1;

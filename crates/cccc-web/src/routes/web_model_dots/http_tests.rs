@@ -3,7 +3,6 @@
 //! modify the process environment.
 use super::super::remote_maintenance_test_daemon::TestDaemons;
 use super::*;
-use crate::test_daemon::TestDaemon;
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
@@ -23,7 +22,6 @@ struct Fixture {
     admin: String,
     daemon: Option<tokio::task::JoinHandle<()>>,
     daemon_sources: TestDaemons,
-    isolated_daemon: Option<TestDaemon>,
 }
 
 impl Fixture {
@@ -114,16 +112,10 @@ impl Fixture {
             admin,
             daemon: None,
             daemon_sources,
-            isolated_daemon: None,
         }
     }
 
     async fn start_daemon(&mut self) {
-        self.isolated_daemon = Some(TestDaemon::start(&self.state.home).await);
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn start_maintenance_daemon(&mut self) {
         let home = self.state.home.clone();
         self.daemon = Some(self.daemon_sources.spawn(home));
         self.daemon_sources.started(&self.state.client).await;
@@ -208,7 +200,7 @@ impl Fixture {
         );
         self.router = router;
         self.state = state;
-        self.start_maintenance_daemon().await;
+        self.start_daemon().await;
         if self.daemon_sources.runs_in_test_process() {
             let observed =
                 cccc_daemon::session_owner::observations(&self.state.home, Duration::from_secs(5))
@@ -297,23 +289,8 @@ impl Fixture {
 
     async fn close(&mut self) {
         let _ = self.state.shutdown.send(());
-        if let Some(daemon) = self.isolated_daemon.take() {
-            daemon.stop().await;
-        }
         if let Some(daemon) = self.daemon.take() {
-            self.state
-                .client
-                .call(&DaemonRequest {
-                    v: 1,
-                    op: "shutdown".into(),
-                    args: Default::default(),
-                })
-                .await
-                .expect("owned shutdown");
-            tokio::time::timeout(Duration::from_secs(5), daemon)
-                .await
-                .expect("shutdown timeout")
-                .expect("daemon task");
+            daemon.stop().await;
         }
     }
 }
@@ -321,10 +298,7 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = self.state.shutdown.send(());
-        if let Some(daemon) = self.daemon.take() {
-            daemon.abort();
-        }
-        drop(self.isolated_daemon.take());
+        drop(self.daemon.take());
     }
 }
 
@@ -341,7 +315,7 @@ async fn claimed_dot_turn_survives_maintenance_without_replaying_input() {
             Ok(())
         })
         .expect("enable Dot");
-    fixture.start_maintenance_daemon().await;
+    fixture.start_daemon().await;
     connectors::dots_update(&fixture.state.home, &fixture.connector_id, |connector| {
         connector["dots"]["subscription"] = json!({"enabled":true,
             "subscription_id":"maintenance-subscription",
