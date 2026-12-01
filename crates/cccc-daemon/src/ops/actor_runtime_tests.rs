@@ -534,8 +534,7 @@ fn devin_managed_restart_resumes_captured_session_and_new_session_stays_fresh() 
     });
     assert!(request(&home, "actor_restart", &group_id).ok);
     wait_for_condition("restart did not launch", || {
-        std::fs::read_to_string(&launches)
-            .is_ok_and(|lines| lines.lines().count() >= 2)
+        std::fs::read_to_string(&launches).is_ok_and(|lines| lines.lines().count() >= 2)
     });
     let lines = std::fs::read_to_string(&launches).expect("launches");
     let second = lines.lines().nth(1).expect("restart launch");
