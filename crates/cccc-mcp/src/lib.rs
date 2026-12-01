@@ -217,11 +217,9 @@ async fn run_stdio_loop(
                         -32001,
                         "case MCP requires its active owner-issued binding; restart the Actor to restore it",
                     ),
-                    Err(_) => protocol_error(
-                        id,
-                        -32001,
-                        "managed MCP peer classification failed closed",
-                    ),
+                    Err(_) => {
+                        protocol_error(id, -32001, "managed MCP peer classification failed closed")
+                    }
                     Ok(false) => match validate_case_context(home, None) {
                         Err(error) => protocol_error(id, -32001, &error),
                         Ok(()) => match native.as_mut() {
@@ -233,19 +231,36 @@ async fn run_stdio_loop(
             } else {
                 match authorize_managed_mcp(home, binding_file, registration_succeeded).await {
                     Ok(authorization) => {
-                        handle(
-                            home,
-                            &client,
-                            &request,
-                            Some(RequestContext {
-                                group_id: &authorization.group_id,
-                                actor_id: &authorization.actor_id,
-                                native_binding: None,
-                                binding: None,
-                                managed: Some(&authorization),
-                            }),
-                        )
-                        .await
+                        let refusal = if authorization.case_profile.is_none() {
+                            match cccc_client::owned_mcp::case_peer_requires_binding(home).await {
+                                Ok(false) => None,
+                                Ok(true) => Some(
+                                    "case MCP requires its active owner-issued binding; restart the Actor to restore it",
+                                ),
+                                Err(_) => {
+                                    Some("managed MCP peer classification failed closed")
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(error) = refusal {
+                            protocol_error(id, -32001, error)
+                        } else {
+                            handle(
+                                home,
+                                &client,
+                                &request,
+                                Some(RequestContext {
+                                    group_id: &authorization.group_id,
+                                    actor_id: &authorization.actor_id,
+                                    native_binding: None,
+                                    binding: None,
+                                    managed: Some(&authorization),
+                                }),
+                            )
+                            .await
+                        }
                     }
                     Err(error) => protocol_error(
                         id,

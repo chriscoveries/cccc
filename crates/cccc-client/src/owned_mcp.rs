@@ -333,8 +333,21 @@ pub async fn case_peer_requires_binding(home: &HomeLayout) -> io::Result<bool> {
             {
                 return Err(invalid("session owner identity or contract changed"));
             }
-            if hello["mcp_peer_classification"] != 1 {
-                return Ok(None);
+            // Older live owners omit this capability (or report zero). They
+            // cannot host an enrolled case launch: enrollment requires stopped
+            // Actors and an owner advertising both case MCP capabilities.
+            // Treat only that explicit legacy shape as verified non-case;
+            // malformed or unknown capability values are uncertain and fail closed.
+            let peer_classification = match hello.get("mcp_peer_classification") {
+                None => 0,
+                Some(value) => value
+                    .as_u64()
+                    .ok_or_else(|| invalid("session owner peer classification is invalid"))?,
+            };
+            match peer_classification {
+                0 => return Ok(None),
+                1 => {}
+                _ => return Err(invalid("session owner peer classification is unsupported")),
             }
             let mut request =
                 serde_json::to_vec(&RegistrationRequest::McpClassifyPeer).map_err(invalid)?;
