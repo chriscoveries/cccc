@@ -108,6 +108,57 @@ fn configure_case_claude_mcp(
     Ok(true)
 }
 
+fn configure_case_codex_binding(
+    command: &mut Vec<String>,
+    environment: &BTreeMap<String, String>,
+) -> std::io::Result<()> {
+    if environment
+        .get(cccc_core::owned_mcp::BINDING_FILE_ENV)
+        .is_none_or(|value| value.is_empty())
+    {
+        return Err(std::io::Error::other(
+            "case Codex owner binding is unavailable",
+        ));
+    }
+    let end = command
+        .iter()
+        .position(|argument| argument == "--")
+        .unwrap_or(command.len());
+    let mut env_vars = None;
+    let mut index = 1;
+    while index + 1 < end {
+        if matches!(command[index].as_str(), "-c" | "--config")
+            && let Some((key, value)) = command[index + 1].split_once('=')
+            && key == "mcp_servers.cccc.env_vars"
+        {
+            env_vars = Some(
+                serde_json::from_str::<Vec<String>>(value)
+                    .map_err(|_| std::io::Error::other("case Codex MCP env allowlist is invalid"))?,
+            );
+        }
+        index += 1;
+    }
+    let mut env_vars = env_vars
+        .ok_or_else(|| std::io::Error::other("case Codex MCP env allowlist is unavailable"))?;
+    for name in ["CCCC_HOME", "CCCC_GROUP_ID", "CCCC_ACTOR_ID"] {
+        if !env_vars.iter().any(|entry| entry == name) {
+            return Err(std::io::Error::other(
+                "case Codex MCP actor context is not allowlisted",
+            ));
+        }
+    }
+    let binding_name = cccc_core::owned_mcp::BINDING_FILE_ENV;
+    env_vars.retain(|entry| entry != binding_name);
+    env_vars.push(binding_name.into());
+    let value = serde_json::to_string(&env_vars).map_err(std::io::Error::other)?;
+    let override_value = format!("mcp_servers.cccc.env_vars={value}");
+    command.splice(
+        end..end,
+        ["-c".into(), override_value],
+    );
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct Backend {
     pub(super) browsers: super::browser_backend::Browsers,
@@ -542,7 +593,6 @@ impl Backend {
                     let enabled = crate::ops::codex_mcp::configure_custom_codex_mcp_env_vars(
                         &mut spec.command,
                         &spec.env,
-                        true,
                     )
                     .map_err(io_failure)?;
                     if !enabled {
@@ -551,6 +601,8 @@ impl Backend {
                             "case MCP requires an enabled explicit Codex cccc server",
                         ));
                     }
+                    configure_case_codex_binding(&mut spec.command, &spec.env)
+                        .map_err(io_failure)?;
                 } else if provider == Some("claude") {
                     let configured = configure_case_claude_mcp(&mut spec.command, &spec.env)
                         .map_err(io_failure)?;
@@ -1398,6 +1450,53 @@ fn serialization_failure(error: serde_json::Error) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn case_codex_binding_is_added_only_after_the_owner_supplies_it() {
+        let mut command = vec![
+            "codex".into(),
+            "-c".into(),
+            "mcp_servers.cccc={command=\"cccc\",args=[\"mcp\"],env_vars=[\"CUSTOM_TOKEN\"]}"
+                .into(),
+            "--".into(),
+            "prompt".into(),
+        ];
+        let environment = BTreeMap::from([
+            ("CCCC_HOME".into(), "/case/home".into()),
+            ("CCCC_GROUP_ID".into(), "case-group".into()),
+            ("CCCC_ACTOR_ID".into(), "case-actor".into()),
+            (
+                cccc_core::owned_mcp::BINDING_FILE_ENV.into(),
+                "/case/owner-binding.json".into(),
+            ),
+        ]);
+
+        assert!(crate::ops::codex_mcp::configure_custom_codex_mcp_env_vars(
+            &mut command,
+            &environment,
+        )
+        .expect("actor context allowlist"));
+        configure_case_codex_binding(&mut command, &environment)
+            .expect("owner binding allowlist");
+
+        let separator = command
+            .iter()
+            .position(|argument| argument == "--")
+            .expect("prompt separator");
+        assert_eq!(&command[separator..], ["--", "prompt"]);
+        let binding_override = command
+            .windows(2)
+            .filter(|pair| pair[0] == "-c" && pair[1].starts_with("mcp_servers.cccc.env_vars="))
+            .next_back()
+            .expect("final MCP env override");
+        assert_eq!(
+            binding_override[1],
+            concat!(
+                "mcp_servers.cccc.env_vars=[\"CUSTOM_TOKEN\",\"CCCC_HOME\",",
+                "\"CCCC_GROUP_ID\",\"CCCC_ACTOR_ID\",\"CCCC_MCP_BINDING_FILE\"]"
+            )
+        );
+    }
 
     #[test]
     fn case_claude_binding_merges_only_the_reviewed_inline_server_environment() {
