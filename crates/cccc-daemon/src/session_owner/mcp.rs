@@ -88,11 +88,12 @@ impl Registry {
                     "case Group enrollment is unavailable",
                 )
             })?;
-        let profile = CaseMcpProfile::from_group(&enrolled)
-            .map_err(|error| Failure::new("mcp_scope_unavailable", error.to_string()))?;
-        let Some(profile) = profile else {
+        if CaseMcpProfile::from_group(&enrolled)
+            .map_err(|error| Failure::new("mcp_scope_unavailable", error.to_string()))?
+            .is_none()
+        {
             return Ok(());
-        };
+        }
         let configured = enrolled
             .actors
             .iter()
@@ -371,13 +372,11 @@ impl Registry {
             .collect::<Vec<_>>();
         let mut matched = None;
         for (actor, authorization) in launches {
-            if case_process_owner(&actor, native)? {
-                if matched.replace(authorization).is_some() {
-                    return Err(Failure::new(
-                        "mcp_peer_ambiguous",
-                        "the MCP peer is a descendant of multiple enrolled case Actors",
-                    ));
-                }
+            if case_process_owner(&actor, native)? && matched.replace(authorization).is_some() {
+                return Err(Failure::new(
+                    "mcp_peer_ambiguous",
+                    "the MCP peer is a descendant of multiple enrolled case Actors",
+                ));
             }
         }
         Ok(matched.is_some())
