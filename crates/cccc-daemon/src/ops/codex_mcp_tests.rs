@@ -32,7 +32,7 @@ fn custom_codex_merges_scoped_context_into_explicit_inline_server_config() {
     let mut environment = actor_context();
     environment.insert("CUSTOM_TOKEN".into(), "parent-secret".into());
 
-    let configured = configure_custom_codex_mcp_env_vars(&mut command, &environment, false)
+    let configured = configure_custom_codex_mcp_env_vars(&mut command, &environment)
         .expect("context is available");
     assert!(configured);
 
@@ -57,7 +57,7 @@ fn custom_codex_merges_scoped_context_into_explicit_inline_server_config() {
 }
 
 #[test]
-fn custom_codex_respects_later_dotted_overrides_and_owner_binding() {
+fn custom_codex_respects_later_dotted_overrides_without_forwarding_binding() {
     let mut command = vec![
         "codex".into(),
         "-c".into(),
@@ -68,9 +68,9 @@ fn custom_codex_respects_later_dotted_overrides_and_owner_binding() {
         .into(),
         "--config=mcp_servers.cccc.env_vars=[\"LATER\",\"CCCC_MCP_BINDING_FILE\"]".into(),
     ];
-    let mut environment = actor_context();
+    let environment = actor_context();
 
-    let configured = configure_custom_codex_mcp_env_vars(&mut command, &environment, false)
+    let configured = configure_custom_codex_mcp_env_vars(&mut command, &environment)
         .expect("context is available");
     assert!(configured);
     let first = command
@@ -83,26 +83,6 @@ fn custom_codex_respects_later_dotted_overrides_and_owner_binding() {
         "mcp_servers.cccc.env_vars=[\"LATER\",\"CCCC_HOME\",\"CCCC_GROUP_ID\",\"CCCC_ACTOR_ID\"]"
     );
     assert!(!first[1].contains("CCCC_MCP_BINDING_FILE"));
-
-    environment.insert(
-        "CCCC_MCP_BINDING_FILE".into(),
-        "/tmp/owner/binding.json".into(),
-    );
-    let configured = configure_custom_codex_mcp_env_vars(&mut command, &environment, true)
-        .expect("owner binding is available");
-    assert!(configured);
-    let final_override = command
-        .windows(2)
-        .filter(|pair| pair[0] == "-c" && pair[1].starts_with("mcp_servers.cccc.env_vars="))
-        .next_back()
-        .expect("owner-bound context override");
-    assert_eq!(
-        final_override[1],
-        concat!(
-            "mcp_servers.cccc.env_vars=[\"LATER\",\"CCCC_HOME\",\"CCCC_GROUP_ID\",",
-            "\"CCCC_ACTOR_ID\",\"CCCC_MCP_BINDING_FILE\"]"
-        )
-    );
 }
 
 #[test]
@@ -113,14 +93,14 @@ fn custom_codex_keeps_disabled_and_unrelated_commands_unchanged() {
         "mcp_servers.cccc.enabled=false".into(),
     ];
     let disabled_before = disabled.clone();
-    let configured = configure_custom_codex_mcp_env_vars(&mut disabled, &BTreeMap::new(), false)
+    let configured = configure_custom_codex_mcp_env_vars(&mut disabled, &BTreeMap::new())
         .expect("disabled server is left alone");
     assert!(!configured);
     assert_eq!(disabled, disabled_before);
 
     let mut other = vec!["claude".into(), "--print".into()];
     let other_before = other.clone();
-    let configured = configure_custom_codex_mcp_env_vars(&mut other, &actor_context(), false)
+    let configured = configure_custom_codex_mcp_env_vars(&mut other, &actor_context())
         .expect("other commands are left alone");
     assert!(!configured);
     assert_eq!(other, other_before);
@@ -131,14 +111,14 @@ fn custom_codex_keeps_disabled_and_unrelated_commands_unchanged() {
         INLINE_SERVER_CONFIG.into(),
     ];
     let lookalike_before = lookalike.clone();
-    let configured = configure_custom_codex_mcp_env_vars(&mut lookalike, &actor_context(), false)
+    let configured = configure_custom_codex_mcp_env_vars(&mut lookalike, &actor_context())
         .expect("non-Codex executable is left alone");
     assert!(!configured);
     assert_eq!(lookalike, lookalike_before);
 
     let mut no_server = vec!["codex".into(), "--model".into(), "gpt-test".into()];
     let no_server_before = no_server.clone();
-    let configured = configure_custom_codex_mcp_env_vars(&mut no_server, &BTreeMap::new(), false)
+    let configured = configure_custom_codex_mcp_env_vars(&mut no_server, &BTreeMap::new())
         .expect("commands without a CCCC entry are left alone");
     assert!(!configured);
     assert_eq!(no_server, no_server_before);
@@ -152,7 +132,7 @@ fn custom_codex_rejects_protected_env_conflicts_without_exposing_values() {
         "mcp_servers.cccc={command=\"cccc\",env={CCCC_ACTOR_ID=\"other-actor-secret\"}}".into(),
     ];
     let original = command.clone();
-    let error = configure_custom_codex_mcp_env_vars(&mut command, &actor_context(), false)
+    let error = configure_custom_codex_mcp_env_vars(&mut command, &actor_context())
         .expect_err("conflicting actor ID must refuse launch");
 
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
@@ -176,7 +156,7 @@ fn custom_codex_rejects_a_caller_supplied_binding_even_when_parent_env_matches()
     let mut environment = actor_context();
     environment.insert("CCCC_MCP_BINDING_FILE".into(), binding.into());
 
-    let error = configure_custom_codex_mcp_env_vars(&mut command, &environment, false)
+    let error = configure_custom_codex_mcp_env_vars(&mut command, &environment)
         .expect_err("only the session owner can allowlist a binding");
 
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);

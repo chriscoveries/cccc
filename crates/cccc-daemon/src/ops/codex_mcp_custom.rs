@@ -16,11 +16,10 @@ struct ExplicitConfig {
 }
 
 /// Adds the CCCC context allowlist to an explicitly configured direct-Codex
-/// custom launch. The owner calls again after reserving an opted-in binding.
+/// custom launch.
 pub(crate) fn configure_custom_codex_mcp_env_vars(
     command: &mut Vec<String>,
     environment: &BTreeMap<String, String>,
-    binding_is_owner_supplied: bool,
 ) -> io::Result<bool> {
     if !direct_codex_command(command) {
         return Ok(false);
@@ -36,16 +35,8 @@ pub(crate) fn configure_custom_codex_mcp_env_vars(
             return Err(missing_context());
         }
     }
-    if binding_is_owner_supplied
-        && environment
-            .get(BINDING_ENV)
-            .is_none_or(|value| value.is_empty())
-    {
-        return Err(missing_binding());
-    }
-
     for (name, value) in config.protected_env {
-        if name == BINDING_ENV && !binding_is_owner_supplied {
+        if name == BINDING_ENV {
             return Err(conflicting_context());
         }
         let Some(expected) = environment.get(&name) else {
@@ -57,16 +48,10 @@ pub(crate) fn configure_custom_codex_mcp_env_vars(
     }
 
     let mut env_vars = config.env_vars.take().unwrap_or_default();
-    // A caller-supplied path is not a session-owner binding. Only the owner
-    // may cause Codex to forward this name to the MCP child.
-    if !binding_is_owner_supplied {
-        env_vars.retain(|name| name != BINDING_ENV);
-    }
+    // This launch does not issue a session-owner binding.
+    env_vars.retain(|name| name != BINDING_ENV);
     for name in REQUIRED_CONTEXT {
         push_unique(&mut env_vars, name);
-    }
-    if binding_is_owner_supplied {
-        push_unique(&mut env_vars, BINDING_ENV);
     }
 
     let value =
@@ -236,13 +221,6 @@ fn missing_context() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
         "Custom Codex CCCC MCP launch is missing its actor context",
-    )
-}
-
-fn missing_binding() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::NotFound,
-        "Custom Codex CCCC MCP launch is missing its owner binding",
     )
 }
 

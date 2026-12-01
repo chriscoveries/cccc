@@ -260,7 +260,7 @@ fn start(home: &HomeLayout, group: &GroupDoc, actor: &Actor) -> Result<SessionSt
     let cwd = working_directory(group, &actor)?;
     let mut env = environment::launch_env(home, group, &actor);
     if actor.runtime == ActorRuntime::Custom {
-        super::codex_mcp::configure_custom_codex_mcp_env_vars(&mut command, &env, false)
+        super::codex_mcp::configure_custom_codex_mcp_env_vars(&mut command, &env)
             .map_err(OpError::io)?;
     }
     super::runtime_mcp::prepare(home, actor.runtime, &command, &cwd, &mut env)?;
