@@ -311,20 +311,16 @@ fn authorize_tool(
     };
     if let Some(authorization) = managed {
         if group_id != authorization.group_id || actor_id != authorization.actor_id {
-            return Err("managed MCP request identity does not match the active owner binding".into());
+            return Err(
+                "managed MCP request identity does not match the active owner binding".into(),
+            );
         }
         let group = group
             .as_ref()
             .ok_or_else(|| "managed MCP Group is unavailable".to_owned())?;
         let role = crate::managed_scope::validate_context(authorization, group)?;
         if authorization.case_profile.is_some() {
-            crate::managed_scope::authorize_tool_call(
-                home,
-                authorization,
-                role,
-                name,
-                arguments,
-            )?;
+            crate::managed_scope::authorize_tool_call(home, authorization, role, name, arguments)?;
         }
     }
     if group.as_ref().is_some_and(|g| {
@@ -1342,8 +1338,14 @@ mod tests {
         .cloned()
         .expect("native peer args");
         assert_eq!(
-            super::authorize_tool(&home, "cccc_capability_import", &native_peer_args, false, None)
-                .expect_err("peer capability administration must fail"),
+            super::authorize_tool(
+                &home,
+                "cccc_capability_import",
+                &native_peer_args,
+                false,
+                None
+            )
+            .expect_err("peer capability administration must fail"),
             "cccc_capability_import is not available to peer actors"
         );
     }

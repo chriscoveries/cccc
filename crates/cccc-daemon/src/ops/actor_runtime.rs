@@ -252,8 +252,8 @@ pub(super) fn same_untrusted_workspace(original: &OpError, restart: &OpError) ->
 
 fn start(home: &HomeLayout, group: &GroupDoc, actor: &Actor) -> Result<SessionStatus, OpError> {
     let actor = environment::resolve_launch_actor(home, group, actor)?;
-    let case_profile = cccc_core::owned_mcp::CaseMcpProfile::from_group(group)
-        .map_err(OpError::io)?;
+    let case_profile =
+        cccc_core::owned_mcp::CaseMcpProfile::from_group(group).map_err(OpError::io)?;
     if case_profile.is_some() {
         if cccc_core::owned_mcp::case_custom_provider(&actor).is_none() {
             return Err(OpError::new(

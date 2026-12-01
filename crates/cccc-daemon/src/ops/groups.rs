@@ -550,10 +550,7 @@ fn update(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
         .map_err(OpError::not_found)?;
     if let Some(profile) = mcp_case_profile {
         group = group_store
-            .update_mcp_case_profile(
-                &current.group_id,
-                (profile != "none").then_some(profile),
-            )
+            .update_mcp_case_profile(&current.group_id, (profile != "none").then_some(profile))
             .map_err(OpError::io)?;
     }
     let event = append_group_event(
@@ -650,7 +647,10 @@ fn group_update_patch(request: &DaemonRequest) -> Result<serde_json::Map<String,
     }
     if let Some(profile) = patch.get("mcp_case_profile").and_then(Value::as_str) {
         let profile = profile.trim();
-        if !matches!(profile, "none" | cccc_core::owned_mcp::CaseMcpProfile::INBOX_REPLY_V1) {
+        if !matches!(
+            profile,
+            "none" | cccc_core::owned_mcp::CaseMcpProfile::INBOX_REPLY_V1
+        ) {
             return Err(OpError::new(
                 "invalid_mcp_case_profile",
                 "mcp_case_profile must be inbox-reply-v1 or none",

@@ -131,9 +131,7 @@ pub async fn authorize(
             || !uuid::Uuid::parse_str(instance)
                 .is_ok_and(|id| !id.is_nil() && id.simple().to_string() == instance)
             || address.get("contract").and_then(serde_json::Value::as_u64) != Some(1)
-            || address
-                .get("socket")
-                .and_then(serde_json::Value::as_str)
+            || address.get("socket").and_then(serde_json::Value::as_str)
                 != Some(socket_path.to_string_lossy().as_ref())
         {
             return Err(invalid("session owner address does not match the binding"));
@@ -156,8 +154,8 @@ pub async fn authorize(
             return Err(invalid("session owner socket peer identity changed"));
         }
         let mut stream = BufReader::new(stream);
-        let mut hello = serde_json::to_vec(&serde_json::json!({"op":"hello","contract":1}))
-            .map_err(invalid)?;
+        let mut hello =
+            serde_json::to_vec(&serde_json::json!({"op":"hello","contract":1})).map_err(invalid)?;
         hello.push(b'\n');
         stream.get_mut().write_all(&hello).await?;
         let hello = read_owner_frame(&mut stream).await?;
@@ -182,7 +180,9 @@ pub async fn authorize(
             return Ok(None);
         }
         if authorization_api != 1 {
-            return Err(invalid("session owner authorization capability is unsupported"));
+            return Err(invalid(
+                "session owner authorization capability is unsupported",
+            ));
         }
         let mut request = serde_json::to_vec(&RegistrationRequest::McpAuthorize {
             instance: binding.instance.clone(),
@@ -204,9 +204,9 @@ pub async fn authorize(
             {
                 Ok(Some(authorization))
             }
-            RegistrationResponse::McpAuthorized { .. } => Err(invalid(
-                "session owner authorized another MCP binding",
-            )),
+            RegistrationResponse::McpAuthorized { .. } => {
+                Err(invalid("session owner authorized another MCP binding"))
+            }
             RegistrationResponse::Failed { error } => Err(io::Error::other(format!(
                 "{}: {}",
                 error.code, error.message
@@ -290,16 +290,10 @@ pub async fn case_peer_requires_binding(home: &HomeLayout) -> io::Result<bool> {
             .filter(|pid| *pid > 1)
             .ok_or_else(|| invalid("session owner discovery record is invalid"))?;
         let socket = directory.join("control.sock");
-        if address
-            .get("owner_id")
-            .and_then(serde_json::Value::as_str)
-            != Some(&owner_id)
+        if address.get("owner_id").and_then(serde_json::Value::as_str) != Some(&owner_id)
             || instance_id.is_nil()
             || instance_id.simple().to_string() != instance
-            || address
-                .get("contract")
-                .and_then(serde_json::Value::as_u64)
-                != Some(1)
+            || address.get("contract").and_then(serde_json::Value::as_u64) != Some(1)
             || address.get("socket").and_then(serde_json::Value::as_str)
                 != Some(socket.to_string_lossy().as_ref())
         {
@@ -342,8 +336,8 @@ pub async fn case_peer_requires_binding(home: &HomeLayout) -> io::Result<bool> {
             if hello["mcp_peer_classification"] != 1 {
                 return Ok(None);
             }
-            let mut request = serde_json::to_vec(&RegistrationRequest::McpClassifyPeer)
-                .map_err(invalid)?;
+            let mut request =
+                serde_json::to_vec(&RegistrationRequest::McpClassifyPeer).map_err(invalid)?;
             request.push(b'\n');
             stream.get_mut().write_all(&request).await?;
             let response = read_owner_frame(&mut stream).await?;
@@ -357,12 +351,17 @@ pub async fn case_peer_requires_binding(home: &HomeLayout) -> io::Result<bool> {
                 } if registration == REGISTRATION_API
                     && response_owner == owner_id
                     && response_instance == instance
-                    && response_pid == pid => Ok(Some(case_actor)),
+                    && response_pid == pid =>
+                {
+                    Ok(Some(case_actor))
+                }
                 RegistrationResponse::Failed { error } => Err(io::Error::other(format!(
                     "{}: {}",
                     error.code, error.message
                 ))),
-                _ => Err(invalid("session owner returned an invalid peer classification")),
+                _ => Err(invalid(
+                    "session owner returned an invalid peer classification",
+                )),
             }
         };
         let classified = tokio::time::timeout(Duration::from_secs(3), exchange)

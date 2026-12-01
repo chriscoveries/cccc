@@ -83,7 +83,10 @@ impl Registry {
         let enrolled = GroupStore::new(home.clone())
             .and_then(|store| store.load(&actor.group_id))
             .map_err(|_| {
-                Failure::new("mcp_scope_unavailable", "case Group enrollment is unavailable")
+                Failure::new(
+                    "mcp_scope_unavailable",
+                    "case Group enrollment is unavailable",
+                )
             })?;
         let profile = CaseMcpProfile::from_group(&enrolled)
             .map_err(|error| Failure::new("mcp_scope_unavailable", error.to_string()))?;
@@ -98,9 +101,7 @@ impl Registry {
                     && configured.created_at == actor.actor_created_at
                     && configured.enabled
             })
-            .filter(|configured| {
-                cccc_core::owned_mcp::case_custom_provider(configured).is_some()
-            })
+            .filter(|configured| cccc_core::owned_mcp::case_custom_provider(configured).is_some())
             .ok_or_else(|| {
                 Failure::new(
                     "mcp_scope_unavailable",
@@ -152,7 +153,10 @@ impl Registry {
             let enrolled = GroupStore::new(home.clone())
                 .and_then(|store| store.load(&group.group_id))
                 .map_err(|_| {
-                    Failure::new("mcp_scope_unavailable", "case Group enrollment is unavailable")
+                    Failure::new(
+                        "mcp_scope_unavailable",
+                        "case Group enrollment is unavailable",
+                    )
                 })?;
             if enrolled.generation.trim().is_empty()
                 || group.group_id != enrolled.group_id
@@ -207,7 +211,7 @@ impl Registry {
             &actor.actor_id,
             &actor.actor_created_at,
         )
-            .map_err(|error| Failure::new("mcp_binding_unavailable", error.to_string()))?;
+        .map_err(|error| Failure::new("mcp_binding_unavailable", error.to_string()))?;
         // The caller holds the registry mutex until the active launch is in
         // place, so a new peer reading this publication cannot register early.
         cccc_core::fs::write_secret_json(&file, &binding)

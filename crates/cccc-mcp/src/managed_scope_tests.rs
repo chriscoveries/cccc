@@ -11,13 +11,8 @@ fn legacy_owner_fallback_is_bound_to_a_current_non_case_actor() {
     let actor = cccc_contracts::Actor::new("legacy-peer");
     cccc_core::actors::add(&mut group, actor.clone()).expect("Actor");
     store.save(&group).expect("save Group");
-    let binding = cccc_core::owned_mcp::binding_file(
-        &home,
-        &group,
-        &actor.id,
-        &actor.created_at,
-    )
-    .expect("host binding path");
+    let binding = cccc_core::owned_mcp::binding_file(&home, &group, &actor.id, &actor.created_at)
+        .expect("host binding path");
 
     let authorization = crate::legacy_non_case_authorization_for_identity(
         &home,
@@ -31,25 +26,20 @@ fn legacy_owner_fallback_is_bound_to_a_current_non_case_actor() {
     assert_eq!(authorization.actor_id, actor.id);
 
     group = store
-        .update_mcp_case_profile(
-            &group.group_id,
-            Some(CaseMcpProfile::INBOX_REPLY_V1),
-        )
+        .update_mcp_case_profile(&group.group_id, Some(CaseMcpProfile::INBOX_REPLY_V1))
         .expect("enroll case profile");
-    let case_binding = cccc_core::owned_mcp::binding_file(
-        &home,
-        &group,
-        &actor.id,
-        &actor.created_at,
-    )
-    .expect("case binding path");
-    assert!(crate::legacy_non_case_authorization_for_identity(
-        &home,
-        case_binding.as_os_str(),
-        &group.group_id,
-        &actor.id,
-    )
-    .is_err());
+    let case_binding =
+        cccc_core::owned_mcp::binding_file(&home, &group, &actor.id, &actor.created_at)
+            .expect("case binding path");
+    assert!(
+        crate::legacy_non_case_authorization_for_identity(
+            &home,
+            case_binding.as_os_str(),
+            &group.group_id,
+            &actor.id,
+        )
+        .is_err()
+    );
 }
 
 fn authorization(group: &GroupDoc, actor_id: &str) -> ManagedAuthorization {
@@ -125,16 +115,16 @@ async fn case_profile_allows_bound_inbox_and_local_reply_and_rejects_escape_requ
     let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
     let store = GroupStore::new(home.clone()).expect("Groups");
     let mut group = store.create("Case scope fixture", "").expect("case Group");
-    cccc_core::actors::add(&mut group, cccc_contracts::Actor::new("case-lead"))
-        .expect("foreman");
-    cccc_core::actors::add(&mut group, cccc_contracts::Actor::new("case-peer"))
-        .expect("peer");
+    cccc_core::actors::add(&mut group, cccc_contracts::Actor::new("case-lead")).expect("foreman");
+    cccc_core::actors::add(&mut group, cccc_contracts::Actor::new("case-peer")).expect("peer");
     group.extra.insert(
         CASE_MCP_PROFILE_KEY.into(),
         json!(CaseMcpProfile::INBOX_REPLY_V1),
     );
     store.save(&group).expect("save case Group");
-    let mut other_group = store.create("Other scope fixture", "").expect("other Group");
+    let mut other_group = store
+        .create("Other scope fixture", "")
+        .expect("other Group");
     cccc_core::actors::add(&mut other_group, cccc_contracts::Actor::new("other-peer"))
         .expect("other peer");
     store.save(&other_group).expect("save other Group");
@@ -147,9 +137,11 @@ async fn case_profile_allows_bound_inbox_and_local_reply_and_rejects_escape_requ
     )
     .await;
     assert_eq!(unbound["error"]["code"], -32001, "{unbound}");
-    assert!(unbound["error"]["message"]
-        .as_str()
-        .is_some_and(|message| message.contains("requires an active session-owner binding")));
+    assert!(
+        unbound["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("requires an active session-owner binding"))
+    );
 
     let mut local_target = cccc_contracts::Event::new("chat.message", &group.group_id);
     local_target.by = "user".into();
@@ -244,11 +236,12 @@ async fn case_profile_allows_bound_inbox_and_local_reply_and_rejects_escape_requ
     let visible_messages = inbox["result"]["structuredContent"]["messages"]
         .as_array()
         .expect("case inbox message list");
-    assert_eq!(visible_messages.len(), 1, "Connect events stay out of case MCP");
     assert_eq!(
-        visible_messages[0]["id"],
-        local_target_id
+        visible_messages.len(),
+        1,
+        "Connect events stay out of case MCP"
     );
+    assert_eq!(visible_messages[0]["id"], local_target_id);
     assert_eq!(
         inbox["result"]["structuredContent"]["cursor"]["event_id"],
         cccc_core::inbox::cursor(&home, &group.group_id, "case-peer")
@@ -287,9 +280,11 @@ async fn case_profile_allows_bound_inbox_and_local_reply_and_rejects_escape_requ
     )
     .await;
     assert_eq!(outside_group["result"]["isError"], true, "{outside_group}");
-    assert!(outside_group["result"]["structuredContent"]["error"]["message"]
-        .as_str()
-        .is_some_and(|message| message.contains("cannot change its bound group_id")));
+    assert!(
+        outside_group["result"]["structuredContent"]["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("cannot change its bound group_id"))
+    );
 
     for (id, event_id) in [(5, foreign_target_id), (6, connect_target_id)] {
         let denied = managed_call(
@@ -312,9 +307,11 @@ async fn case_profile_allows_bound_inbox_and_local_reply_and_rejects_escape_requ
     )
     .await;
     assert_eq!(send["result"]["isError"], true, "{send}");
-    assert!(send["result"]["structuredContent"]["error"]["message"]
-        .as_str()
-        .is_some_and(|message| message.contains("outside the enrolled managed MCP role scope")));
+    assert!(
+        send["result"]["structuredContent"]["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("outside the enrolled managed MCP role scope"))
+    );
 
     daemon.abort();
     let _ = daemon.await;

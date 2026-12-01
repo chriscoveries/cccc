@@ -216,10 +216,15 @@ impl Registration {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RegistrationRequest {
-    McpRegister { report: Registration },
+    McpRegister {
+        report: Registration,
+    },
     /// Ask the live session owner to confirm this registered MCP process and
     /// return the Actor scope from its active launch.
-    McpAuthorize { instance: String, launch_id: String },
+    McpAuthorize {
+        instance: String,
+        launch_id: String,
+    },
     /// Ask whether the kernel-observed peer belongs to a case Actor when a
     /// provider failed to pass its owner-issued binding to the MCP child.
     McpClassifyPeer,

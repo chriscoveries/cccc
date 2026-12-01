@@ -11,11 +11,7 @@ pub(crate) fn tool_allowed(profile: CaseMcpProfile, role: ActorRole, tool: &str)
     }
 }
 
-pub(crate) fn restrict_catalog(
-    tools: &mut Vec<Value>,
-    profile: CaseMcpProfile,
-    role: ActorRole,
-) {
+pub(crate) fn restrict_catalog(tools: &mut Vec<Value>, profile: CaseMcpProfile, role: ActorRole) {
     tools.retain(|tool| {
         tool["name"]
             .as_str()
@@ -111,7 +107,9 @@ pub(crate) fn validate_context(
         .ok_or_else(|| "managed MCP Actor has no current role".to_owned())?;
     let configured = CaseMcpProfile::from_group(group).map_err(|error| error.to_string())?;
     if configured != authorization.case_profile {
-        return Err("managed MCP case profile changed; restart the Actor to apply enrollment".into());
+        return Err(
+            "managed MCP case profile changed; restart the Actor to apply enrollment".into(),
+        );
     }
     if authorization.case_profile.is_some() && group.generation.trim().is_empty() {
         return Err("managed MCP case profile requires a Group generation".into());
@@ -137,7 +135,10 @@ pub(crate) fn validate_reply_target(
         "idempotency_key",
         "quote_text",
     ];
-    if let Some(key) = arguments.keys().find(|key| !allowed.contains(&key.as_str())) {
+    if let Some(key) = arguments
+        .keys()
+        .find(|key| !allowed.contains(&key.as_str()))
+    {
         return Err(format!("managed case replies cannot set {key}"));
     }
     let event_id = match (
@@ -225,7 +226,9 @@ pub(crate) fn authorize_tool_call(
         return Ok(());
     };
     if !tool_allowed(profile, role, name) {
-        return Err(format!("{name} is outside the enrolled managed MCP role scope"));
+        return Err(format!(
+            "{name} is outside the enrolled managed MCP role scope"
+        ));
     }
     let allowed = match name {
         "cccc_inbox_read" => &["group_id", "actor_id", "by", "limit"][..],
@@ -244,7 +247,10 @@ pub(crate) fn authorize_tool_call(
         ][..],
         _ => &[][..],
     };
-    if let Some(key) = arguments.keys().find(|key| !allowed.contains(&key.as_str())) {
+    if let Some(key) = arguments
+        .keys()
+        .find(|key| !allowed.contains(&key.as_str()))
+    {
         return Err(format!("managed case tool cannot set {key}"));
     }
     if name == "cccc_message_reply" {
@@ -273,8 +279,9 @@ pub(crate) fn validate_explicit_identity(
     Ok(())
 }
 
-pub(crate) fn context_profile_from_group(group: &GroupDoc) -> Result<Option<CaseMcpProfile>, String> {
-    CaseMcpProfile::from_group(group).map_err(|error| {
-        format!("invalid {CASE_MCP_PROFILE_KEY} host policy: {error}")
-    })
+pub(crate) fn context_profile_from_group(
+    group: &GroupDoc,
+) -> Result<Option<CaseMcpProfile>, String> {
+    CaseMcpProfile::from_group(group)
+        .map_err(|error| format!("invalid {CASE_MCP_PROFILE_KEY} host policy: {error}"))
 }

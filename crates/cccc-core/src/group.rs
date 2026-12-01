@@ -209,9 +209,9 @@ impl GroupStore {
         group_id: &str,
         profile: Option<&str>,
     ) -> io::Result<GroupDoc> {
-        if profile.is_some_and(|profile| {
-            profile != crate::owned_mcp::CaseMcpProfile::INBOX_REPLY_V1
-        }) {
+        if profile
+            .is_some_and(|profile| profile != crate::owned_mcp::CaseMcpProfile::INBOX_REPLY_V1)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "unsupported managed MCP case profile",

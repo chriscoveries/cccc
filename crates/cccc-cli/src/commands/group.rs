@@ -181,14 +181,13 @@ mod tests {
 
     #[test]
     fn group_update_emits_only_the_canonical_patch_shape() {
-        let request =
-            group_update_request(
-                "g_test",
-                "user",
-                Some("title".into()),
-                Some(String::new()),
-                Some("inbox-reply-v1".into()),
-            );
+        let request = group_update_request(
+            "g_test",
+            "user",
+            Some("title".into()),
+            Some(String::new()),
+            Some("inbox-reply-v1".into()),
+        );
         assert_eq!(
             request,
             json!({

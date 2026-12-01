@@ -94,17 +94,11 @@ fn configure_case_claude_mcp(
         let value = environment
             .get(name)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                std::io::Error::other(
-                    "case Claude MCP owner context is incomplete",
-                )
-            })?;
+            .ok_or_else(|| std::io::Error::other("case Claude MCP owner context is incomplete"))?;
         server_environment.insert(name.into(), Value::String(value.clone()));
     }
     command[config_index] = serde_json::to_string(&config)
-        .map_err(|_| {
-            std::io::Error::other("case Claude MCP config could not be encoded")
-        })?;
+        .map_err(|_| std::io::Error::other("case Claude MCP config could not be encoded"))?;
     Ok(true)
 }
 
@@ -131,10 +125,10 @@ fn configure_case_codex_binding(
             && let Some((key, value)) = command[index + 1].split_once('=')
             && key == "mcp_servers.cccc.env_vars"
         {
-            env_vars = Some(
-                serde_json::from_str::<Vec<String>>(value)
-                    .map_err(|_| std::io::Error::other("case Codex MCP env allowlist is invalid"))?,
-            );
+            env_vars =
+                Some(serde_json::from_str::<Vec<String>>(value).map_err(|_| {
+                    std::io::Error::other("case Codex MCP env allowlist is invalid")
+                })?);
         }
         index += 1;
     }
@@ -152,10 +146,7 @@ fn configure_case_codex_binding(
     env_vars.push(binding_name.into());
     let value = serde_json::to_string(&env_vars).map_err(std::io::Error::other)?;
     let override_value = format!("mcp_servers.cccc.env_vars={value}");
-    command.splice(
-        end..end,
-        ["-c".into(), override_value],
-    );
+    command.splice(end..end, ["-c".into(), override_value]);
     Ok(())
 }
 
@@ -578,8 +569,10 @@ impl Backend {
                     "CCCC_HOME".into(),
                     home.root().to_string_lossy().into_owned(),
                 );
-                spec.env.insert("CCCC_GROUP_ID".into(), actor.group_id.clone());
-                spec.env.insert("CCCC_ACTOR_ID".into(), actor.actor_id.clone());
+                spec.env
+                    .insert("CCCC_GROUP_ID".into(), actor.group_id.clone());
+                spec.env
+                    .insert("CCCC_ACTOR_ID".into(), actor.actor_id.clone());
                 spec.env.insert(
                     cccc_core::owned_mcp::BINDING_FILE_ENV.into(),
                     path.to_string_lossy().into_owned(),
@@ -1456,8 +1449,7 @@ mod tests {
         let mut command = vec![
             "codex".into(),
             "-c".into(),
-            "mcp_servers.cccc={command=\"cccc\",args=[\"mcp\"],env_vars=[\"CUSTOM_TOKEN\"]}"
-                .into(),
+            "mcp_servers.cccc={command=\"cccc\",args=[\"mcp\"],env_vars=[\"CUSTOM_TOKEN\"]}".into(),
             "--".into(),
             "prompt".into(),
         ];
@@ -1471,13 +1463,11 @@ mod tests {
             ),
         ]);
 
-        assert!(crate::ops::codex_mcp::configure_custom_codex_mcp_env_vars(
-            &mut command,
-            &environment,
-        )
-        .expect("actor context allowlist"));
-        configure_case_codex_binding(&mut command, &environment)
-            .expect("owner binding allowlist");
+        assert!(
+            crate::ops::codex_mcp::configure_custom_codex_mcp_env_vars(&mut command, &environment,)
+                .expect("actor context allowlist")
+        );
+        configure_case_codex_binding(&mut command, &environment).expect("owner binding allowlist");
 
         let separator = command
             .iter()
@@ -1577,11 +1567,7 @@ mod tests {
             ),
         ]);
         let config = json!({"mcpServers":{"cccc":{"command":"cccc","args":["mcp"]}}});
-        let mut missing_strict = vec![
-            "claude".into(),
-            "--mcp-config".into(),
-            config.to_string(),
-        ];
+        let mut missing_strict = vec!["claude".into(), "--mcp-config".into(), config.to_string()];
         assert!(configure_case_claude_mcp(&mut missing_strict, &environment).is_err());
 
         let mut duplicate_config = vec![
@@ -1828,9 +1814,11 @@ mod tests {
         let start = make_start("codex");
         backend.validate(&start).expect("eligible direct launch");
         backend.reserve(&start).expect("owner binding reservation");
-        assert!(backend
-            .mcp_binding_file(&actor.group_id, &actor.actor_id)
-            .is_some());
+        assert!(
+            backend
+                .mcp_binding_file(&actor.group_id, &actor.actor_id)
+                .is_some()
+        );
         assert_eq!(
             backend
                 .validate(&make_start("bash"))

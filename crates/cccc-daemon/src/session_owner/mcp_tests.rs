@@ -272,9 +272,11 @@ fn failed_publication_does_not_reserve_a_launch() {
 fn unbound_non_case_mcp_peer_keeps_the_ordinary_path() {
     let (_temp, mut registry) = registry();
     let peer = NativeHost::capture(std::process::id()).expect("native fixture peer");
-    assert!(!registry
-        .classify_peer(&peer)
-        .expect("non-case peer classification"));
+    assert!(
+        !registry
+            .classify_peer(&peer)
+            .expect("non-case peer classification")
+    );
 }
 
 #[test]
@@ -397,7 +399,10 @@ fn case_pty_authorization_requires_the_registered_process_and_active_launch() {
     assert_eq!(authorization.group_generation, group.generation);
     assert_eq!(authorization.actor_id, actor_doc.id);
     assert_eq!(authorization.actor_created_at, actor_doc.created_at);
-    assert_eq!(authorization.case_profile, Some(CaseMcpProfile::InboxReplyV1));
+    assert_eq!(
+        authorization.case_profile,
+        Some(CaseMcpProfile::InboxReplyV1)
+    );
 
     let mut wrong_launch = binding.launch_id.clone();
     wrong_launch.push('x');

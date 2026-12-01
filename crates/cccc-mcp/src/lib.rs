@@ -12,8 +12,8 @@ mod history_projection;
 mod local_patch;
 mod local_sessions;
 mod local_tools;
-mod mapping;
 mod managed_scope;
+mod mapping;
 mod native_session;
 mod owned_registration;
 mod repo;
@@ -33,8 +33,8 @@ mod repo_tests;
 
 use anyhow::Result;
 use cccc_client::DaemonClient;
-use cccc_core::{CORE_TOOL_NAMES, HomeLayout};
 use cccc_core::owned_mcp::{Binding, CaseMcpProfile, ManagedAuthorization};
+use cccc_core::{CORE_TOOL_NAMES, HomeLayout};
 use serde_json::{Map, Value, json};
 use std::fmt;
 use std::time::Duration;
@@ -238,11 +238,9 @@ async fn run_stdio_loop(
                     -32001,
                     "case MCP requires its active owner-issued binding; restart the Actor to restore it",
                 ),
-                Err(_) => protocol_error(
-                    id,
-                    -32001,
-                    "managed MCP peer classification failed closed",
-                ),
+                Err(_) => {
+                    protocol_error(id, -32001, "managed MCP peer classification failed closed")
+                }
                 Ok(false) => match native.as_mut() {
                     Some(native) => native.handle(home, &client, &request).await,
                     None => handle(home, &client, &request, None).await,
@@ -529,13 +527,9 @@ fn legacy_non_case_authorization_for_identity(
     if cccc_core::actors::effective_role(&group, &actor.id).is_none() {
         return Err("the host Actor has no current role in the bound Group".into());
     }
-    let expected_binding = cccc_core::owned_mcp::binding_file(
-        home,
-        &group,
-        actor_id,
-        &actor.created_at,
-    )
-    .map_err(|_| "the bound Actor identity is unavailable".to_owned())?;
+    let expected_binding =
+        cccc_core::owned_mcp::binding_file(home, &group, actor_id, &actor.created_at)
+            .map_err(|_| "the bound Actor identity is unavailable".to_owned())?;
     if std::path::Path::new(binding_file) != expected_binding {
         return Err("the older session owner binding does not match the host Actor".into());
     }
@@ -574,8 +568,7 @@ fn validate_case_context(
     let actor_id = context
         .map(|context| context.actor_id.to_owned())
         .or_else(|| {
-            cccc_core::home::context_var("CCCC_ACTOR_ID")
-                .filter(|value| !value.trim().is_empty())
+            cccc_core::home::context_var("CCCC_ACTOR_ID").filter(|value| !value.trim().is_empty())
         })
         .or_else(|| {
             arguments
@@ -715,9 +708,9 @@ async fn visible_tools_with_context(
             home,
             context,
             catalog
-            .into_iter()
-            .filter(|tool| tool["name"] == "cccc_voice_secretary_task")
-            .collect(),
+                .into_iter()
+                .filter(|tool| tool["name"] == "cccc_voice_secretary_task")
+                .collect(),
         );
     }
     catalog.retain(|tool| {
