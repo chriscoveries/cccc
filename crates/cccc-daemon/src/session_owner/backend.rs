@@ -1817,10 +1817,15 @@ mod tests {
         backend.validate(&start).expect("eligible direct launch");
         assert_eq!(
             backend
-                .validate(&make_start("bash"))
+                .reserve(&make_start("bash"))
                 .expect_err("a wrapper is not the enrolled provider route")
                 .code,
-            "actor_mismatch"
+            "mcp_scope_unavailable"
+        );
+        assert!(
+            backend
+                .mcp_binding_file(&actor.group_id, &actor.actor_id)
+                .is_none()
         );
         backend.reserve(&start).expect("owner binding reservation");
         assert!(
