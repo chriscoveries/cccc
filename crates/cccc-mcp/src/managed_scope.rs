@@ -177,9 +177,7 @@ pub(crate) fn validate_reply_target(
         .map_err(|error| error.to_string())?;
     let target = ledger::inspect_status(&path, |events, actor_generations, event_positions| {
         let target = events.iter().find(|event| event.id == event_id).cloned();
-        let Some(target) = target else {
-            return None;
-        };
+        let target = target?;
         let current_actor_event = inbox::actor_generation_contains(
             actor_generations,
             event_positions,
