@@ -237,9 +237,7 @@ async fn run_stdio_loop(
                                 Ok(true) => Some(
                                     "case MCP requires its active owner-issued binding; restart the Actor to restore it",
                                 ),
-                                Err(_) => {
-                                    Some("managed MCP peer classification failed closed")
-                                }
+                                Err(_) => Some("managed MCP peer classification failed closed"),
                             }
                         } else {
                             None
