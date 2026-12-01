@@ -719,7 +719,7 @@ printf '[]\n'
     fn list_output_accepts_only_valid_young_session_ids() {
         let output = json!([
             {"id":"amber-fox","last_activity_at":101},
-            {"id":"older-cat","last_activity_at":99},
+            {"id":"older-cat","last_activity_at":98},
             {"id":"bad id","last_activity_at":102},
             {"id":"amber-fox","last_activity_at":103}
         ])
