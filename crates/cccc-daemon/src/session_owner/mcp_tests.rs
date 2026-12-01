@@ -317,7 +317,7 @@ fn case_pty_authorization_requires_the_registered_process_and_active_launch() {
     };
     let launch = cccc_runtime::ActorLaunch {
         runtime: cccc_contracts::ActorRuntime::Custom,
-        submit: actor_doc.submit.clone(),
+        submit: actor_doc.submit,
     };
     registry
         .reserve_case_pty(&actor, &spec, &launch)
@@ -353,7 +353,7 @@ fn case_pty_authorization_requires_the_registered_process_and_active_launch() {
         },
         cccc_runtime::ActorLaunch {
             runtime: cccc_contracts::ActorRuntime::Custom,
-            submit: actor_doc.submit.clone(),
+            submit: actor_doc.submit,
         },
     )
     .expect("start fixture Custom PTY");
