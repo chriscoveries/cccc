@@ -358,7 +358,7 @@ pub(super) fn request(
     )
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn isolated_devin(test: &str) -> bool {
     const CHILD: &str = "CCCC_TEST_DEVIN_SESSION_RESUME";
     if std::env::var(CHILD).ok().as_deref() == Some(test) {
@@ -388,7 +388,7 @@ fn isolated_devin(test: &str) -> bool {
     true
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn fake_devin_runtime(temp: &tempfile::TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let bin = temp.path().join("fake-devin-bin");
@@ -419,7 +419,13 @@ for arg in "$@"; do
 done
 if [ "$resume" -eq 0 ]; then
     now=$(date +%s)
-    printf '[{"id":"fake-%s","last_activity_at":%s}]\n' "$count" "$now" > "$state/list.json"
+    store=${DEVIN_SESSIONS_DIR:?missing session store}/cli
+    mkdir -p "$store/session_locks"
+    # The store may also list another launch in the same workspace. Only
+    # this one holds a matching lock plus database descriptor.
+    exec 3>"$store/sessions.db"
+    exec 4>"$store/session_locks/fake-$count.lock"
+    printf '[{"id":"foreign-%s","last_activity_at":%s},{"id":"fake-%s","last_activity_at":%s}]\n' "$count" "$now" "$count" "$now" > "$state/list.json"
 fi
 sleep 60
 "#,
@@ -432,7 +438,7 @@ sleep 60
     (script, state)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn add_fake_devin_actor(
     store: &GroupStore,
     group_id: &str,
@@ -480,7 +486,7 @@ fn add_fake_devin_actor(
         .expect("actor");
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn wait_for_condition(description: &str, mut ready: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     while !ready() {
@@ -489,7 +495,7 @@ fn wait_for_condition(description: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn existing_receipt(store: &GroupStore, group_id: &str) -> Option<serde_json::Value> {
     cccc_core::fs::read_json(
         store
@@ -500,12 +506,12 @@ fn existing_receipt(store: &GroupStore, group_id: &str) -> Option<serde_json::Va
     .ok()
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn receipt(store: &GroupStore, group_id: &str) -> serde_json::Value {
     existing_receipt(store, group_id).expect("Devin session receipt")
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn devin_managed_restart_resumes_captured_session_and_new_session_stays_fresh() {
     if isolated_devin("devin_managed_restart_resumes_captured_session_and_new_session_stays_fresh")
@@ -561,7 +567,7 @@ fn devin_managed_restart_resumes_captured_session_and_new_session_stays_fresh() 
     let _ = cccc_runtime::stop(&group_id, "peer1");
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn devin_wrong_store_identity_starts_fresh_instead_of_resuming() {
     if isolated_devin("devin_wrong_store_identity_starts_fresh_instead_of_resuming") {

@@ -2,7 +2,9 @@
 //! The supported observation surface is the CLI itself: `devin list --format
 //! json` reads the same session store the launch uses. The probe keeps the
 //! launch's privilege wrapper (for example `sudo ... managed-devin`) so the
-//! listing is taken as the runtime user, not as the CCCC daemon.
+//! listing is taken as the runtime user, not as the CCCC daemon. A listing
+//! is store-wide, so it only corroborates the session lock held by the live
+//! managed launch.
 use super::{
     command_fingerprint, model_from_command, read, resume_enabled, string, workspace_path, write,
     write_recorded,
@@ -14,6 +16,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MANAGED_RECORD_VERSION: u64 = 2;
@@ -21,6 +24,10 @@ const MANAGED_TRANSPORT: &str = "devin_pty";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(45);
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(750);
+
+// A pending capture must not recreate a receipt after explicit new-session
+// has stopped the previous process and removed its receipt.
+pub(super) static CAPTURE_COMMIT: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Probe {
@@ -54,6 +61,10 @@ fn provider_index(command: &[String]) -> Option<usize> {
         }
     }
     None
+}
+
+pub(crate) const fn resumable_platform() -> bool {
+    cfg!(target_os = "linux")
 }
 
 /// Build a `list --format json` invocation through the same command prefix as
@@ -115,7 +126,7 @@ pub(crate) fn prepare_managed(
     base_command: &[String],
     environment: &BTreeMap<String, String>,
 ) -> io::Result<Option<String>> {
-    if !resume_enabled() || has_resume_override(base_command) {
+    if !resumable_platform() || !resume_enabled() || has_resume_override(base_command) {
         return Ok(None);
     }
     let Some(resume_probe) = probe(base_command) else {
@@ -149,7 +160,10 @@ pub(crate) fn prepare_managed(
         None
     };
     if let Some(reason) = unusable {
-        if string(&document, "last_resume_error") != reason {
+        if string(&document, "last_resume_error") != reason
+            || document.get("resume_eligible").and_then(Value::as_bool) != Some(false)
+        {
+            document.insert("resume_eligible".into(), json!(false));
             document.insert("last_resume_error".into(), json!(reason));
             document.insert("updated_at".into(), json!(utc_now()));
             write(home, group_id, actor_id, &document)?;
@@ -259,16 +273,9 @@ fn list_sessions(
     let output =
         cccc_runtime::capture_command_blocking(&mut process, None, PROBE_TIMEOUT, 1_000_000)?;
     if output.status.code() != Some(0) {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
         return Err(io::Error::other(format!(
-            "devin list probe failed (status {:?}): {}",
-            output.status.code(),
-            if stderr.trim().is_empty() {
-                stdout.trim()
-            } else {
-                stderr.trim()
-            }
+            "devin list probe exited with status {:?}",
+            output.status.code()
         )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -287,55 +294,95 @@ pub(crate) fn capture_baseline(
     listed_ids(&output)
 }
 
-/// Poll the provider store briefly after a fresh launch. Exactly one young
-/// session absent from the pre-launch baseline is binding evidence; zero means
-/// the UI has not materialized it yet, while several mean another Devin launch
-/// shares this cwd/store and CCCC must not guess. The winner is written with
-/// the usual replacement annotation.
+#[cfg(target_os = "linux")]
+mod live_lock;
+
+/// Corroborate the listed ID with the session lock and database descriptors
+/// of the managed PTY's process tree. Platforms without this observation
+/// retain explicit CLI resume.
+fn attributed_session(pid: u32, candidates: &[String]) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        live_lock::attributed_session(pid, candidates)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, candidates);
+        None
+    }
+}
+
+/// A new list row only narrows the candidates. A second CLI in the same store
+/// and workspace can produce a row before this PTY has opened its own session.
 pub(crate) fn capture_fresh(
     home: HomeLayout,
-    group_id: String,
-    actor_id: String,
-    cwd: &Path,
+    launch: cccc_runtime::SessionStatus,
     base_command: Vec<String>,
     environment: BTreeMap<String, String>,
     probe: Probe,
     baseline: BTreeSet<String>,
     started_epoch: u64,
-    launch_started_at: String,
 ) {
-    let cwd = cwd.to_path_buf();
+    let Some(pid) = launch.pid else {
+        return;
+    };
     std::thread::spawn(move || {
+        let cccc_runtime::SessionStatus {
+            group_id,
+            actor_id,
+            cwd,
+            started_at,
+            actor_generation,
+            ..
+        } = launch;
+        let still_this_launch = || {
+            super::super::actor_runtime::status(&group_id, &actor_id).is_some_and(|status| {
+                status.running
+                    && status.pid == Some(pid)
+                    && status.started_at == started_at
+                    && status.actor_generation == actor_generation
+            })
+        };
         let started = std::time::Instant::now();
         let mut last_error = String::new();
         while started.elapsed() < CAPTURE_TIMEOUT {
-            let still_this_launch = super::super::actor_runtime::status(&group_id, &actor_id)
-                .is_some_and(|status| status.running && status.started_at == launch_started_at);
-            if !still_this_launch {
+            if !still_this_launch() {
                 return;
             }
             match list_sessions(&probe, &cwd, &environment)
                 .and_then(|output| sessions(&output, started_epoch, &baseline))
             {
-                Ok(ids) if ids.len() == 1 => {
-                    if let Err(error) = record_managed(
+                Ok(ids) if !ids.is_empty() => {
+                    let Some(session_id) = attributed_session(pid, &ids) else {
+                        last_error =
+                            "no uniquely attributed Devin session in the managed process tree"
+                                .into();
+                        std::thread::sleep(CAPTURE_INTERVAL);
+                        continue;
+                    };
+                    let Ok(commit) = CAPTURE_COMMIT.lock() else {
+                        return;
+                    };
+                    if !still_this_launch() {
+                        return;
+                    }
+                    let recorded = record_managed(
                         &home,
                         &group_id,
                         &actor_id,
                         &cwd,
                         &base_command,
                         &environment,
-                        &ids[0],
-                    ) {
-                        tracing::warn!(%error, %group_id, %actor_id, "failed to record Devin session receipt");
+                        &session_id,
+                    );
+                    drop(commit);
+                    match recorded {
+                        Ok(()) => super::announce_replaced(&home, &group_id, &actor_id),
+                        Err(error) => {
+                            tracing::warn!(%error, %group_id, %actor_id, "failed to record Devin session receipt");
+                        }
                     }
                     return;
-                }
-                Ok(ids) if ids.len() > 1 => {
-                    last_error = format!(
-                        "Devin session capture is ambiguous in this store and workspace ({} new sessions)",
-                        ids.len()
-                    );
                 }
                 Ok(_) => {}
                 Err(error) => last_error = error.to_string(),
@@ -477,10 +524,11 @@ mod tests {
         ] {
             assert!(has_resume_override(&override_command));
         }
-        assert!(!has_resume_override(&command));
+        assert!(has_resume_override(&command));
+        assert!(!has_resume_override(&["devin".into(), "--".into(), "-r".into()]));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn missing_or_unusable_saved_ids_are_reported_without_resuming() {
         use cccc_core::GroupStore;
@@ -582,7 +630,7 @@ printf '%s\n' '[{"id":"amber-fox","last_activity_at":1}]'
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_saved_id_absent_from_the_store_is_reported_without_resuming() {
         use cccc_core::GroupStore;

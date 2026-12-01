@@ -381,7 +381,11 @@ fn start(home: &HomeLayout, group: &GroupDoc, actor: &Actor) -> Result<SessionSt
     let _start_permit = crate::runtime_start_gate::permit(home)
         .map_err(|message| OpError::new("runtime_shutting_down", message))?;
     let command = cccc_runtime::resolve_command_executable(&command, &env);
-    let devin_probe = if actor.runtime == ActorRuntime::Devin && !devin_resumed && !devin_override {
+    let devin_probe = if actor.runtime == ActorRuntime::Devin
+        && super::runtime_session::devin::resumable_platform()
+        && !devin_resumed
+        && !devin_override
+    {
         super::runtime_session::devin::probe(&command)
     } else {
         None
@@ -395,7 +399,6 @@ fn start(home: &HomeLayout, group: &GroupDoc, actor: &Actor) -> Result<SessionSt
             .ok()
     });
     let devin_started_epoch = super::runtime_session::devin::unix_epoch_now();
-    let devin_capture_cwd = cwd.clone();
     let devin_capture_env = env.clone();
     let history =
         terminal_history::config(home, &group.group_id, &actor.id).map_err(OpError::io)?;
@@ -443,15 +446,12 @@ fn start(home: &HomeLayout, group: &GroupDoc, actor: &Actor) -> Result<SessionSt
     {
         super::runtime_session::devin::capture_fresh(
             home.clone(),
-            group.group_id.clone(),
-            actor.id.clone(),
-            &devin_capture_cwd,
+            status.clone(),
             command,
             devin_capture_env,
             probe,
             baseline,
             devin_started_epoch,
-            status.started_at.clone(),
         );
     }
     Ok(status)
