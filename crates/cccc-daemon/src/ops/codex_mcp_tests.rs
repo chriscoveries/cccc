@@ -1,5 +1,6 @@
 use super::launcher::{prepend_executable_dir, resolve_on_path, valid_public_launcher};
 use super::overrides::{append_global_user_mcp_overrides, append_mcp_overrides};
+use super::{configure_actor_mcp, missing_actor_binding};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -20,6 +21,7 @@ fn actor_mcp_overrides_are_scoped_and_precede_app_server() {
         Path::new("/tmp/cccc bin/cccc"),
         "g_test",
         "backend",
+        Path::new("/tmp/cccc home/groups/g_test/state/mcp-bindings/actor.json"),
     );
 
     let app_server = command
@@ -32,6 +34,12 @@ fn actor_mcp_overrides_are_scoped_and_precede_app_server() {
     assert!(overrides.contains(&"mcp_servers.cccc.env.CCCC_HOME=\"/tmp/cccc home\"".into()));
     assert!(overrides.contains(&"mcp_servers.cccc.env.CCCC_GROUP_ID=\"g_test\"".into()));
     assert!(overrides.contains(&"mcp_servers.cccc.env.CCCC_ACTOR_ID=\"backend\"".into()));
+    assert!(overrides.contains(
+        &"mcp_servers.cccc.env.CCCC_MCP_BINDING_FILE=\"/tmp/cccc home/groups/g_test/state/mcp-bindings/actor.json\"".into()
+    ));
+    assert!(overrides.contains(
+        &"mcp_servers.cccc.env_vars=[\"CCCC_HOME\",\"CCCC_GROUP_ID\",\"CCCC_ACTOR_ID\",\"CCCC_MCP_BINDING_FILE\"]".into()
+    ));
     assert_eq!(
         &command[app_server..],
         ["app-server", "--listen", "ws://127.0.0.1:0"]
@@ -53,6 +61,7 @@ fn actor_mcp_overrides_stay_before_a_prompt_tail() {
         Path::new("/tmp/cccc"),
         "g_test",
         "peer",
+        Path::new("/tmp/home/groups/g_test/state/mcp-bindings/peer.json"),
     );
 
     let separator = command
@@ -65,6 +74,67 @@ fn actor_mcp_overrides_stay_before_a_prompt_tail() {
             .iter()
             .any(|item| item.starts_with("mcp_servers.cccc.command="))
     );
+}
+
+#[test]
+fn managed_actor_mcp_requires_a_binding_before_mutating_launch() {
+    let mut command = vec!["codex".into(), "app-server".into()];
+    let original_command = command.clone();
+    let mut env = BTreeMap::from([("CUSTOM_TOKEN".into(), "keep-private".into())]);
+    let original_env = env.clone();
+
+    let error = configure_actor_mcp(
+        &mut command,
+        &mut env,
+        Path::new("/tmp/home"),
+        Path::new("/tmp/bin/cccc"),
+        "g_test",
+        "peer",
+        None,
+    )
+    .expect_err("missing binding must refuse the managed launch");
+
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(error.to_string(), missing_actor_binding().to_string());
+    assert_eq!(command, original_command);
+    assert_eq!(env, original_env);
+}
+
+#[test]
+fn managed_actor_mcp_allowlists_only_scoped_context_without_other_environment() {
+    let binding = Path::new("/tmp/home/groups/g_test/state/mcp-bindings/peer.json");
+    let mut command = vec!["codex".into(), "app-server".into()];
+    let mut env = BTreeMap::from([("CUSTOM_TOKEN".into(), "must-not-be-allowlisted".into())]);
+
+    configure_actor_mcp(
+        &mut command,
+        &mut env,
+        Path::new("/tmp/home"),
+        Path::new("/tmp/bin/cccc"),
+        "g_test",
+        "peer",
+        Some(binding),
+    )
+    .expect("bound managed launch");
+
+    assert_eq!(env["CCCC_HOME"], "/tmp/home");
+    assert_eq!(env["CCCC_GROUP_ID"], "g_test");
+    assert_eq!(env["CCCC_ACTOR_ID"], "peer");
+    assert_eq!(
+        env["CCCC_MCP_BINDING_FILE"].as_str(),
+        binding.to_string_lossy().as_ref()
+    );
+    assert_eq!(env["CUSTOM_TOKEN"], "must-not-be-allowlisted");
+    let env_vars = command
+        .windows(2)
+        .find(|pair| pair[0] == "-c" && pair[1].starts_with("mcp_servers.cccc.env_vars="))
+        .expect("scoped env_vars override");
+    assert_eq!(
+        env_vars[1],
+        "mcp_servers.cccc.env_vars=[\"CCCC_HOME\",\"CCCC_GROUP_ID\",\"CCCC_ACTOR_ID\",\"CCCC_MCP_BINDING_FILE\"]"
+    );
+    assert!(!env_vars[1].contains("CUSTOM_TOKEN"));
+    assert!(!format!("{command:?}").contains("must-not-be-allowlisted"));
 }
 
 #[test]

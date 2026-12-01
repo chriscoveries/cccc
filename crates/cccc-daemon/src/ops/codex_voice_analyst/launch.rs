@@ -289,18 +289,13 @@ impl AnalystSession {
             )
         })?;
         let mut command = prepared.app_server;
-        if !super::super::codex_mcp::configure_mcp_only(
+        super::super::codex_mcp::configure_mcp_only(
             home,
             &config.group_id,
             &config.actor_id,
             &mut command,
             &mut env,
-        ) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "CCCC executable is unavailable for Codex Actor MCP binding",
-            ));
-        }
+        )?;
         let session = Self::launch_prepared(
             binding,
             prepared.remote_tui_prefix,

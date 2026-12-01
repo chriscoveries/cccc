@@ -1,5 +1,7 @@
 use cccc_core::HomeLayout;
 use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
 
 #[path = "codex_mcp_launcher.rs"]
 mod launcher;
@@ -14,30 +16,61 @@ pub(crate) fn configure_mcp_only(
     actor_id: &str,
     command: &mut Vec<String>,
     env: &mut BTreeMap<String, String>,
-) -> bool {
-    let Some(executable) = configure_actor_cli(env) else {
-        return false;
-    };
-    append_mcp_overrides(command, home.root(), &executable, group_id, actor_id);
-    if let Some(file) = crate::session_owner::mcp_binding_file(group_id, actor_id) {
-        overrides::insert_before_prompt_tail(
-            command,
-            [
-                "-c".into(),
-                format!(
-                    "mcp_servers.cccc.env.{}={}",
-                    cccc_core::owned_mcp::BINDING_FILE_ENV,
-                    serde_json::to_string(&file.to_string_lossy())
-                        .expect("binding file JSON string")
-                ),
-            ],
-        );
-    }
-    env.insert(
-        "CCCC_HOME".into(),
-        home.root().to_string_lossy().into_owned(),
+) -> io::Result<()> {
+    let binding_file = crate::session_owner::mcp_binding_file(group_id, actor_id)
+        .ok_or_else(missing_actor_binding)?;
+    cccc_core::owned_mcp::Binding::read_file(&binding_file).map_err(|_| missing_actor_binding())?;
+    let executable = configure_actor_cli(env).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "CCCC executable is unavailable for Codex Actor MCP binding",
+        )
+    })?;
+    configure_actor_mcp(
+        command,
+        env,
+        home.root(),
+        &executable,
+        group_id,
+        actor_id,
+        Some(&binding_file),
+    )?;
+    Ok(())
+}
+
+fn configure_actor_mcp(
+    command: &mut Vec<String>,
+    env: &mut BTreeMap<String, String>,
+    home: &Path,
+    executable: &Path,
+    group_id: &str,
+    actor_id: &str,
+    binding_file: Option<&Path>,
+) -> io::Result<()> {
+    let binding_file = binding_file.ok_or_else(missing_actor_binding)?;
+    append_mcp_overrides(
+        command,
+        home,
+        executable,
+        group_id,
+        actor_id,
+        binding_file,
     );
-    true
+    env.insert("CCCC_HOME".into(), home.to_string_lossy().into_owned());
+    env.insert("CCCC_GROUP_ID".into(), group_id.into());
+    env.insert("CCCC_ACTOR_ID".into(), actor_id.into());
+    env.insert(
+        cccc_core::owned_mcp::BINDING_FILE_ENV.into(),
+        binding_file.to_string_lossy().into_owned(),
+    );
+    Ok(())
+}
+
+fn missing_actor_binding() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "managed Codex Actor has no valid CCCC MCP binding",
+    )
 }
 
 pub(crate) fn configure_global_user_mcp(
