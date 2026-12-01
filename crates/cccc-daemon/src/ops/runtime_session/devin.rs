@@ -246,8 +246,7 @@ fn sessions(
         let id = row["id"].as_str().unwrap_or_default();
         let young = row["last_activity_at"]
             .as_u64()
-            .map(|activity| activity.saturating_add(1) >= started_epoch)
-            .unwrap_or(true);
+            .is_none_or(|activity| activity.saturating_add(1) >= started_epoch);
         // The timestamp has second resolution. Allow one second of clock/skew
         // around process creation, and always reject a conversation already
         // present before this launch: last_activity_at alone cannot tell a
@@ -525,7 +524,11 @@ mod tests {
             assert!(has_resume_override(&override_command));
         }
         assert!(has_resume_override(&command));
-        assert!(!has_resume_override(&["devin".into(), "--".into(), "-r".into()]));
+        assert!(!has_resume_override(&[
+            "devin".into(),
+            "--".into(),
+            "-r".into()
+        ]));
     }
 
     #[cfg(target_os = "linux")]
