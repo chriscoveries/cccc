@@ -337,6 +337,7 @@ impl Context {
                 actor_id: &actor.id,
                 binding: None,
                 native_binding: Some(&binding),
+                managed: None,
             }),
             false,
         )
@@ -1607,6 +1608,7 @@ mod tests {
                     actor_id: "native-peer",
                     binding: None,
                     native_binding: Some(&binding),
+                    managed: None,
                 }),
                 false,
             )

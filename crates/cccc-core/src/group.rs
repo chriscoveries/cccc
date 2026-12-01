@@ -201,6 +201,48 @@ impl GroupStore {
         Ok(group)
     }
 
+    /// Host-user-only MCP enrollment metadata. Actor ports do not expose this
+    /// setting; clearing it requires the same explicit user action as enabling
+    /// the case profile.
+    pub fn update_mcp_case_profile(
+        &self,
+        group_id: &str,
+        profile: Option<&str>,
+    ) -> io::Result<GroupDoc> {
+        if profile
+            .is_some_and(|profile| profile != crate::owned_mcp::CaseMcpProfile::INBOX_REPLY_V1)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported managed MCP case profile",
+            ));
+        }
+        let group = with_exclusive_lock(&self.group_lock_path(group_id)?, || {
+            let mut group = self.load(group_id)?;
+            match profile {
+                Some(profile) => {
+                    group.extra.insert(
+                        crate::owned_mcp::CASE_MCP_PROFILE_KEY.into(),
+                        serde_json::Value::String(profile.into()),
+                    );
+                }
+                None => {
+                    group.extra.remove(crate::owned_mcp::CASE_MCP_PROFILE_KEY);
+                }
+            }
+            group.updated_at = utc_now();
+            self.save_unlocked(&group)?;
+            Ok(group)
+        })?;
+        Registry::mutate(&self.home, |registry| {
+            if let Some(meta) = registry.groups.get_mut(group_id) {
+                meta.updated_at.clone_from(&group.updated_at);
+            }
+            Ok(())
+        })?;
+        Ok(group)
+    }
+
     pub fn delete(&self, group_id: &str) -> io::Result<bool> {
         crate::group_delete::delete(self, group_id)
     }

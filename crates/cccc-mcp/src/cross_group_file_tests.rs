@@ -62,6 +62,7 @@ async fn file_send_with_only_a_destination_group_delivers_the_file_locally() {
         .clone(),
         Some(crate::RequestContext {
             native_binding: None,
+            managed: None,
             binding: None,
             group_id: &source.group_id,
             actor_id: "worker",

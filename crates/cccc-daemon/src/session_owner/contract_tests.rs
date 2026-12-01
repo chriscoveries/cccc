@@ -45,6 +45,8 @@ fn a_contract_1_hello_is_read_without_loss() {
         build,
         accepting_starts,
         mcp_registration,
+        mcp_peer_classification,
+        mcp_authorization,
     } = reread::<Response>(&json(HELLO)).expect("contract 1 Hello")
     else {
         panic!("not a Hello");
@@ -55,6 +57,8 @@ fn a_contract_1_hello_is_read_without_loss() {
     );
     assert!(accepting_starts);
     assert_eq!(mcp_registration, 1);
+    assert_eq!(mcp_peer_classification, 0);
+    assert_eq!(mcp_authorization, 0);
     // The controller compares this key with its own build before reusing the
     // owner for a new launch.
     assert!(build["source_id"].as_str().is_some_and(|id| id.len() == 64));

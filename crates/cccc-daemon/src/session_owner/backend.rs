@@ -10,6 +10,146 @@ use std::sync::{Arc, Condvar, Mutex};
 
 type Key = (String, String);
 
+fn configure_case_claude_mcp(
+    command: &mut [String],
+    environment: &BTreeMap<String, String>,
+) -> std::io::Result<bool> {
+    let provider = command
+        .first()
+        .and_then(|program| std::path::Path::new(program).file_stem())
+        .and_then(|name| name.to_str());
+    if provider != Some("claude") {
+        return Ok(false);
+    }
+
+    let end = command
+        .iter()
+        .position(|argument| argument == "--")
+        .unwrap_or(command.len());
+    let mut strict_count = 0;
+    let mut config_index = None;
+    let mut index = 1;
+    while index < end {
+        match command[index].as_str() {
+            "--strict-mcp-config" => strict_count += 1,
+            "--mcp-config" => {
+                if config_index.replace(index + 1).is_some() || index + 1 >= end {
+                    return Err(std::io::Error::other(
+                        "case MCP requires one inline Claude --mcp-config value",
+                    ));
+                }
+                index += 1;
+            }
+            argument if argument.starts_with("--mcp-config=") => {
+                return Err(std::io::Error::other(
+                    "case MCP requires the reviewed separated Claude --mcp-config form",
+                ));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if strict_count != 1 {
+        return Err(std::io::Error::other(
+            "case MCP requires exactly one --strict-mcp-config flag",
+        ));
+    }
+    let config_index = config_index.ok_or_else(|| {
+        std::io::Error::other("case MCP requires one inline Claude --mcp-config value")
+    })?;
+    let mut config: Value = serde_json::from_str(&command[config_index])
+        .map_err(|_| std::io::Error::other("case Claude MCP config is not valid inline JSON"))?;
+    let server = config
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .and_then(|servers| servers.get_mut("cccc"))
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| {
+            std::io::Error::other("case Claude MCP config must contain an object mcpServers.cccc")
+        })?;
+    let server_command = server
+        .get("command")
+        .and_then(Value::as_str)
+        .and_then(|program| std::path::Path::new(program).file_stem())
+        .and_then(|name| name.to_str());
+    let server_args = server.get("args").and_then(Value::as_array);
+    if server_command != Some("cccc")
+        || server_args.is_none_or(|args| args.len() != 1 || args[0] != "mcp")
+    {
+        return Err(std::io::Error::other(
+            "case Claude MCP entry must invoke the direct CCCC MCP command",
+        ));
+    }
+    let server_environment = server
+        .entry("env")
+        .or_insert_with(|| Value::Object(Default::default()))
+        .as_object_mut()
+        .ok_or_else(|| std::io::Error::other("case Claude MCP env must be an object"))?;
+    for name in [
+        "CCCC_HOME",
+        "CCCC_GROUP_ID",
+        "CCCC_ACTOR_ID",
+        cccc_core::owned_mcp::BINDING_FILE_ENV,
+    ] {
+        let value = environment
+            .get(name)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| std::io::Error::other("case Claude MCP owner context is incomplete"))?;
+        server_environment.insert(name.into(), Value::String(value.clone()));
+    }
+    command[config_index] = serde_json::to_string(&config)
+        .map_err(|_| std::io::Error::other("case Claude MCP config could not be encoded"))?;
+    Ok(true)
+}
+
+fn configure_case_codex_binding(
+    command: &mut Vec<String>,
+    environment: &BTreeMap<String, String>,
+) -> std::io::Result<()> {
+    if environment
+        .get(cccc_core::owned_mcp::BINDING_FILE_ENV)
+        .is_none_or(|value| value.is_empty())
+    {
+        return Err(std::io::Error::other(
+            "case Codex owner binding is unavailable",
+        ));
+    }
+    let end = command
+        .iter()
+        .position(|argument| argument == "--")
+        .unwrap_or(command.len());
+    let mut env_vars = None;
+    let mut index = 1;
+    while index + 1 < end {
+        if matches!(command[index].as_str(), "-c" | "--config")
+            && let Some((key, value)) = command[index + 1].split_once('=')
+            && key == "mcp_servers.cccc.env_vars"
+        {
+            env_vars =
+                Some(serde_json::from_str::<Vec<String>>(value).map_err(|_| {
+                    std::io::Error::other("case Codex MCP env allowlist is invalid")
+                })?);
+        }
+        index += 1;
+    }
+    let mut env_vars = env_vars
+        .ok_or_else(|| std::io::Error::other("case Codex MCP env allowlist is unavailable"))?;
+    for name in ["CCCC_HOME", "CCCC_GROUP_ID", "CCCC_ACTOR_ID"] {
+        if !env_vars.iter().any(|entry| entry == name) {
+            return Err(std::io::Error::other(
+                "case Codex MCP actor context is not allowlisted",
+            ));
+        }
+    }
+    let binding_name = cccc_core::owned_mcp::BINDING_FILE_ENV;
+    env_vars.retain(|entry| entry != binding_name);
+    env_vars.push(binding_name.into());
+    let value = serde_json::to_string(&env_vars).map_err(std::io::Error::other)?;
+    let override_value = format!("mcp_servers.cccc.env_vars={value}");
+    command.splice(end..end, ["-c".into(), override_value]);
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct Backend {
     pub(super) browsers: super::browser_backend::Browsers,
@@ -47,6 +187,10 @@ impl Backend {
         self.mcp.lock().ok()?.file(group, actor)
     }
 
+    fn case_mcp_binding_file(&self, group: &str, actor: &str) -> Option<std::path::PathBuf> {
+        self.mcp.lock().ok()?.case_file(group, actor)
+    }
+
     #[cfg(test)]
     pub(super) fn mcp_binding(
         &self,
@@ -65,6 +209,28 @@ impl Backend {
             .lock()
             .map_err(|_| poisoned())?
             .register(native, report)
+    }
+
+    pub(super) fn authorize_mcp(
+        &self,
+        native: &cccc_core::local_sessions::NativeHost,
+        instance: &str,
+        launch_id: &str,
+    ) -> Result<cccc_core::owned_mcp::ManagedAuthorization, Failure> {
+        self.mcp
+            .lock()
+            .map_err(|_| poisoned())?
+            .authorize(native, instance, launch_id)
+    }
+
+    pub(super) fn classify_mcp_peer(
+        &self,
+        native: &cccc_core::local_sessions::NativeHost,
+    ) -> Result<bool, Failure> {
+        self.mcp
+            .lock()
+            .map_err(|_| poisoned())?
+            .classify_peer(native)
     }
     pub(super) fn owner_snapshot(&self) -> Result<super::protocol::OwnerSnapshot, Failure> {
         Ok(super::protocol::OwnerSnapshot {
@@ -307,13 +473,12 @@ impl Backend {
                 self.browsers.reserve(mutation)?;
             }
             Mutation::Start { actor, launch } => {
-                if let PreparedLaunch::Managed {
-                    group,
-                    actor: configured,
-                    ..
-                } = &**launch
-                {
-                    self.mcp.lock().map_err(|_| poisoned())?.reserve(
+                match &**launch {
+                    PreparedLaunch::Managed {
+                        group,
+                        actor: configured,
+                        ..
+                    } => self.mcp.lock().map_err(|_| poisoned())?.reserve(
                         actor,
                         group,
                         matches!(
@@ -321,7 +486,13 @@ impl Backend {
                             cccc_contracts::ActorRuntime::Codex
                                 | cccc_contracts::ActorRuntime::Claude
                         ),
-                    )?;
+                    )?,
+                    PreparedLaunch::Pty { spec, launch, .. } => self
+                        .mcp
+                        .lock()
+                        .map_err(|_| poisoned())?
+                        .reserve_case_pty(actor, spec, launch)?,
+                    PreparedLaunch::DeepSeek { .. } => {}
                 }
                 let actor_key = key(actor);
                 self.actors
@@ -386,9 +557,57 @@ impl Backend {
     pub(super) fn execute_in_epoch(
         &self,
         home: &HomeLayout,
-        mutation: Mutation,
+        mut mutation: Mutation,
         epoch: u64,
     ) -> Result<Value, Failure> {
+        if let Mutation::Start { actor, launch } = &mut mutation
+            && let PreparedLaunch::Pty { spec, .. } = &mut **launch
+        {
+            spec.env.remove(cccc_core::owned_mcp::BINDING_FILE_ENV);
+            if let Some(path) = self.case_mcp_binding_file(&actor.group_id, &actor.actor_id) {
+                spec.env.insert(
+                    "CCCC_HOME".into(),
+                    home.root().to_string_lossy().into_owned(),
+                );
+                spec.env
+                    .insert("CCCC_GROUP_ID".into(), actor.group_id.clone());
+                spec.env
+                    .insert("CCCC_ACTOR_ID".into(), actor.actor_id.clone());
+                spec.env.insert(
+                    cccc_core::owned_mcp::BINDING_FILE_ENV.into(),
+                    path.to_string_lossy().into_owned(),
+                );
+                let provider = spec
+                    .command
+                    .first()
+                    .and_then(|program| std::path::Path::new(program).file_stem())
+                    .and_then(|name| name.to_str());
+                if provider == Some("codex") {
+                    let enabled = crate::ops::configure_custom_codex_mcp_env_vars(
+                        &mut spec.command,
+                        &spec.env,
+                    )
+                    .map_err(io_failure)?;
+                    if !enabled {
+                        return Err(Failure::new(
+                            "mcp_transport_unavailable",
+                            "case MCP requires an enabled explicit Codex cccc server",
+                        ));
+                    }
+                    configure_case_codex_binding(&mut spec.command, &spec.env)
+                        .map_err(io_failure)?;
+                } else if provider == Some("claude") {
+                    let configured = configure_case_claude_mcp(&mut spec.command, &spec.env)
+                        .map_err(io_failure)?;
+                    if !configured {
+                        return Err(Failure::new(
+                            "mcp_transport_unavailable",
+                            "case MCP requires an enabled explicit Claude cccc server",
+                        ));
+                    }
+                }
+            }
+        }
         let _stop_completion = match &mutation {
             Mutation::Stop { actor } => Some(StopCompletion {
                 backend: self,
@@ -1226,6 +1445,154 @@ mod tests {
     use super::*;
 
     #[test]
+    fn case_codex_binding_is_added_only_after_the_owner_supplies_it() {
+        let mut command = vec![
+            "codex".into(),
+            "-c".into(),
+            "mcp_servers.cccc={command=\"cccc\",args=[\"mcp\"],env_vars=[\"CUSTOM_TOKEN\"]}".into(),
+            "--".into(),
+            "prompt".into(),
+        ];
+        let environment = BTreeMap::from([
+            ("CCCC_HOME".into(), "/case/home".into()),
+            ("CCCC_GROUP_ID".into(), "case-group".into()),
+            ("CCCC_ACTOR_ID".into(), "case-actor".into()),
+            (
+                cccc_core::owned_mcp::BINDING_FILE_ENV.into(),
+                "/case/owner-binding.json".into(),
+            ),
+        ]);
+
+        assert!(
+            crate::ops::configure_custom_codex_mcp_env_vars(&mut command, &environment)
+                .expect("actor context allowlist")
+        );
+        configure_case_codex_binding(&mut command, &environment).expect("owner binding allowlist");
+
+        let separator = command
+            .iter()
+            .position(|argument| argument == "--")
+            .expect("prompt separator");
+        assert_eq!(&command[separator..], ["--", "prompt"]);
+        let binding_override = command
+            .windows(2)
+            .filter(|pair| pair[0] == "-c" && pair[1].starts_with("mcp_servers.cccc.env_vars="))
+            .next_back()
+            .expect("final MCP env override");
+        assert_eq!(
+            binding_override[1],
+            concat!(
+                "mcp_servers.cccc.env_vars=[\"CUSTOM_TOKEN\",\"CCCC_HOME\",",
+                "\"CCCC_GROUP_ID\",\"CCCC_ACTOR_ID\",\"CCCC_MCP_BINDING_FILE\"]"
+            )
+        );
+    }
+
+    #[test]
+    fn case_claude_binding_merges_only_the_reviewed_inline_server_environment() {
+        let config = json!({
+            "mcpServers": {
+                "cccc": {
+                    "command": "/opt/bin/cccc",
+                    "args": ["mcp"],
+                    "transport": "stdio",
+                    "env": {
+                        "UNRELATED": "retained",
+                        "CCCC_GROUP_ID": "stale-group"
+                    },
+                    "tools": ["*"]
+                },
+                "other": {"command": "other-mcp", "args": []}
+            },
+            "otherConfig": {"retained": true}
+        });
+        let settings = r#"{"permissions":{"allow":["Bash(git status)"]}}"#;
+        let permission_mode = "default";
+        let mut command = vec![
+            "claude".into(),
+            "--strict-mcp-config".into(),
+            "--mcp-config".into(),
+            config.to_string(),
+            "--settings".into(),
+            settings.into(),
+            "--permission-mode".into(),
+            permission_mode.into(),
+            "--".into(),
+            "prompt".into(),
+        ];
+        let environment = BTreeMap::from([
+            ("CCCC_HOME".into(), "/case/home".into()),
+            ("CCCC_GROUP_ID".into(), "case-group".into()),
+            ("CCCC_ACTOR_ID".into(), "case-actor".into()),
+            (
+                cccc_core::owned_mcp::BINDING_FILE_ENV.into(),
+                "/case/owner-binding.json".into(),
+            ),
+        ]);
+
+        assert!(configure_case_claude_mcp(&mut command, &environment).expect("inline config"));
+        assert_eq!(command[1], "--strict-mcp-config");
+        assert_eq!(command[4], "--settings");
+        assert_eq!(command[5], settings);
+        assert_eq!(command[6], "--permission-mode");
+        assert_eq!(command[7], permission_mode);
+        assert_eq!(command[8], "--");
+        assert_eq!(command[9], "prompt");
+        let merged: Value = serde_json::from_str(&command[3]).expect("merged JSON");
+        assert_eq!(merged["mcpServers"]["other"], config["mcpServers"]["other"]);
+        assert_eq!(merged["otherConfig"], config["otherConfig"]);
+        assert_eq!(merged["mcpServers"]["cccc"]["transport"], "stdio");
+        assert_eq!(merged["mcpServers"]["cccc"]["tools"], json!(["*"]));
+        assert_eq!(
+            merged["mcpServers"]["cccc"]["env"],
+            json!({
+                "UNRELATED": "retained",
+                "CCCC_HOME": "/case/home",
+                "CCCC_GROUP_ID": "case-group",
+                "CCCC_ACTOR_ID": "case-actor",
+                "CCCC_MCP_BINDING_FILE": "/case/owner-binding.json"
+            })
+        );
+    }
+
+    #[test]
+    fn case_claude_binding_rejects_unreviewed_or_ambiguous_mcp_routes() {
+        let environment = BTreeMap::from([
+            ("CCCC_HOME".into(), "/case/home".into()),
+            ("CCCC_GROUP_ID".into(), "case-group".into()),
+            ("CCCC_ACTOR_ID".into(), "case-actor".into()),
+            (
+                cccc_core::owned_mcp::BINDING_FILE_ENV.into(),
+                "/case/owner-binding.json".into(),
+            ),
+        ]);
+        let config = json!({"mcpServers":{"cccc":{"command":"cccc","args":["mcp"]}}});
+        let mut missing_strict = vec!["claude".into(), "--mcp-config".into(), config.to_string()];
+        assert!(configure_case_claude_mcp(&mut missing_strict, &environment).is_err());
+
+        let mut duplicate_config = vec![
+            "claude".into(),
+            "--strict-mcp-config".into(),
+            "--mcp-config".into(),
+            config.to_string(),
+            "--mcp-config".into(),
+            config.to_string(),
+        ];
+        assert!(configure_case_claude_mcp(&mut duplicate_config, &environment).is_err());
+
+        let wrapper = json!({
+            "mcpServers":{"cccc":{"command":"wrapper","args":["cccc","mcp"]}}
+        });
+        let mut wrapped_server = vec![
+            "claude".into(),
+            "--strict-mcp-config".into(),
+            "--mcp-config".into(),
+            wrapper.to_string(),
+        ];
+        assert!(configure_case_claude_mcp(&mut wrapped_server, &environment).is_err());
+    }
+
+    #[test]
     fn stop_all_can_finish_another_member_while_one_launch_is_still_pending() {
         let temp = tempfile::tempdir().expect("isolated stop fixture");
         let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
@@ -1307,6 +1674,8 @@ mod tests {
             "title":"launch provenance", "created_at":"created", "updated_at":"created"
         }))
         .expect("group");
+        let store = cccc_core::GroupStore::new(home.clone()).expect("Groups");
+        store.save(&group).expect("persist ordinary Group");
         let actor = ActorRef {
             group_id: group.group_id.clone(),
             actor_id: "member".into(),
@@ -1384,6 +1753,85 @@ mod tests {
             backend
                 .mcp_binding_file(&actor.group_id, &actor.actor_id)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn case_mcp_binding_is_reserved_only_for_the_enrolled_direct_custom_pty() {
+        use cccc_core::owned_mcp::{CASE_MCP_PROFILE_KEY, CaseMcpProfile};
+
+        let temp = tempfile::tempdir().expect("isolated case fixture");
+        let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+        let store = cccc_core::GroupStore::new(home.clone()).expect("Groups");
+        let mut group = store.create("Case scope", "").expect("case Group");
+        let mut configured = cccc_contracts::Actor::new("case-peer");
+        configured.runtime = cccc_contracts::ActorRuntime::Custom;
+        configured.command = vec!["codex".into()];
+        cccc_core::actors::add(&mut group, configured.clone()).expect("case peer");
+        group.extra.insert(
+            CASE_MCP_PROFILE_KEY.into(),
+            json!(CaseMcpProfile::INBOX_REPLY_V1),
+        );
+        store.save(&group).expect("save Group");
+        group = store
+            .update_mcp_case_profile(&group.group_id, Some(CaseMcpProfile::INBOX_REPLY_V1))
+            .expect("enroll case profile");
+        let actor = ActorRef {
+            group_id: group.group_id.clone(),
+            actor_id: configured.id.clone(),
+            actor_created_at: configured.created_at.clone(),
+            generation: None,
+        };
+        let make_start = |command: &str| Mutation::Start {
+            actor: actor.clone(),
+            launch: Box::new(PreparedLaunch::Pty {
+                spec: cccc_runtime::LaunchSpec {
+                    group_id: group.group_id.clone(),
+                    actor_id: configured.id.clone(),
+                    runner: cccc_contracts::RunnerKind::Pty,
+                    command: vec![command.into()],
+                    cwd: temp.path().into(),
+                    env: Default::default(),
+                    cols: 80,
+                    rows: 24,
+                },
+                history: cccc_runtime::HistoryConfig {
+                    path: temp.path().join("history"),
+                    max_bytes: 4096,
+                    hot_bytes: 4096,
+                    persist: false,
+                },
+                launch: cccc_runtime::ActorLaunch {
+                    runtime: cccc_contracts::ActorRuntime::Custom,
+                    submit: configured.submit,
+                },
+                preamble: String::new(),
+            }),
+        };
+        let backend = Backend::with_owner(
+            home,
+            uuid::Uuid::new_v4().simple().to_string(),
+            uuid::Uuid::new_v4().simple().to_string(),
+        );
+        let start = make_start("codex");
+        backend.validate(&start).expect("eligible direct launch");
+        assert_eq!(
+            backend
+                .reserve(&make_start("bash"))
+                .expect_err("a wrapper is not the enrolled provider route")
+                .code,
+            "mcp_scope_unavailable"
+        );
+        assert!(
+            backend
+                .mcp_binding_file(&actor.group_id, &actor.actor_id)
+                .is_none()
+        );
+        backend.reserve(&start).expect("owner binding reservation");
+        assert!(
+            backend
+                .mcp_binding_file(&actor.group_id, &actor.actor_id)
+                .is_some()
         );
     }
 

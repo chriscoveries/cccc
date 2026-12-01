@@ -3,6 +3,10 @@ use cccc_core::GroupDoc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 pub(super) const CONTRACT: u32 = 1;
 pub(super) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -174,6 +178,11 @@ pub(super) enum Request {
     McpRegister {
         report: cccc_core::owned_mcp::Registration,
     },
+    McpAuthorize {
+        instance: String,
+        launch_id: String,
+    },
+    McpClassifyPeer,
     Hello {
         contract: u32,
     },
@@ -223,13 +232,30 @@ pub(super) enum Response {
         pid: u32,
         build: Value,
         accepting_starts: bool,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_zero")]
         mcp_registration: u32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        mcp_peer_classification: u32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        mcp_authorization: u32,
     },
     McpRegistered {
         registration: u32,
         instance: String,
         launch_id: String,
+    },
+    McpAuthorized {
+        registration: u32,
+        instance: String,
+        launch_id: String,
+        authorization: cccc_core::owned_mcp::ManagedAuthorization,
+    },
+    McpPeerClassified {
+        registration: u32,
+        owner_id: String,
+        instance: String,
+        pid: u32,
+        case_actor: bool,
     },
     Acquired {
         epoch: u64,

@@ -75,6 +75,7 @@ pub(crate) fn launch_managed(
             actor: actor.clone(),
             host_environment,
         },
+        false,
     )?;
     Ok(())
 }
@@ -97,6 +98,9 @@ pub(crate) fn launch_pty(
         actor_created_at: configured.created_at.clone(),
         generation: None,
     };
+    let case_mcp = cccc_core::owned_mcp::CaseMcpProfile::from_group(group)
+        .map_err(io::Error::other)?
+        .is_some();
     let preamble = crate::ops::actor_delivery_preamble::render(home, group, configured);
     super::controller::start(
         home,
@@ -107,6 +111,7 @@ pub(crate) fn launch_pty(
             launch,
             preamble,
         },
+        case_mcp,
     )?
     .terminal
     .ok_or_else(|| io::Error::other("PTY launch returned no terminal status"))
@@ -129,6 +134,7 @@ pub(crate) fn launch_deepseek(
             cwd: cwd.to_path_buf(),
             private_values,
         },
+        false,
     )?;
     Ok(())
 }

@@ -28,6 +28,13 @@ address identifies the owner ID, random live instance, contract version, PID
 and socket. A client verifies all live handshake identities, not just a path
 or a product-version label. Ordinary reads never create a replacement owner.
 
+Hello may advertise `mcp_peer_classification=1`. The corresponding
+`McpClassifyPeer` request contains no PID or Actor fields: the owner checks the
+kernel-observed socket peer against its active case Custom PTY process trees
+and reports only whether that peer requires an owner-issued MCP binding. This
+classification can refuse an unbound peer; it never grants Group, Actor or
+tool authority. The ordinary binding exchange remains required for case tools.
+
 This has the same local trust boundary as daemon IPC: processes of the same
 OS user are trusted. The private channel must not become available to another
 local user or a network peer. It is not an additional authorization boundary

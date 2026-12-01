@@ -24,6 +24,7 @@ mod backlog;
 pub(crate) mod capabilities;
 mod chet_history;
 mod codex_mcp;
+pub(crate) use codex_mcp::configure_custom_codex_mcp_env_vars;
 pub(crate) mod codex_voice_analyst;
 pub(crate) mod codex_voice_controller;
 pub(crate) mod codex_voice_lifecycle;

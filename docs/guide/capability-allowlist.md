@@ -42,6 +42,44 @@ Runtime blocklist model:
 2. `scope=global`: only user can block/unblock capabilities globally
 3. block action immediately revokes bindings and runtime tool visibility (relist/reconnect required)
 
+## Case-scoped MCP profile
+
+The host user can enroll a Group in the closed `inbox-reply-v1` MCP profile.
+Every Actor in the Group must use a direct Custom Codex or Claude command, have
+a current Group role, and have no external session. Stop the Actors before
+enrollment so each restart receives a fresh owner binding:
+
+```sh
+cccc group stop --group <group-id>
+cccc group update --group <group-id> --mcp-case-profile inbox-reply-v1
+cccc group start --group <group-id>
+```
+
+The profile gives each current foreman or peer only `cccc_inbox_read` and
+`cccc_message_reply`. `cccc_inbox_read` projects only local messages from the
+enrolled Group's own ledger; Connect and cross-Group provenance is omitted. Its
+cursor still follows the daemon's normal consume boundary, including any
+filtered external delivery, so operators who need those messages to remain
+unread must disable incoming external routing for the case Group. The tool
+never queries another Group. Each CCCC MCP process must register with the live session
+owner, which checks its active launch binding for every tool request. A binding
+file is only a locator; it does not supply the Group or Actor authority. The
+owner also verifies the MCP process is a live descendant of that Actor's
+registered Custom PTY at registration and authorization time. If the owner
+cannot verify the active PTY or process ancestry, case MCP access fails closed.
+Enrollment starts only under a session owner that advertises both case
+authorization and missing-binding peer classification; older owners can keep
+ordinary PTYs but cannot host an enrolled case Actor. The ordinary non-case MCP
+path remains available with a verified legacy owner registration.
+Replies must target a current same-Group message addressed to that Actor. The
+server rejects caller-selected recipients, cross-Group routes, and
+Connect-relayed events. An Actor without an active owner binding cannot use
+case MCP tools. The profile does not authorize shell commands or change the
+runtime's process sandbox or permission settings. Clear enrollment with
+`cccc group update --group <group-id> --mcp-case-profile none`; the update is
+refused while an Actor is running, and the next launch receives the unscoped
+MCP catalog.
+
 ## 3. Runtime Discovery Model
 
 Search uses the built-in capabilities and locally stored catalog records, including

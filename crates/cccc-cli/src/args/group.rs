@@ -22,7 +22,7 @@ pub enum GroupAction {
         /// Target Group ID.
         group_id: String,
     },
-    /// Update the Group title or topic.
+    /// Update the Group title, topic or case MCP profile.
     Update {
         /// Target Group ID; omit to use the current Group.
         #[arg(long = "group")]
@@ -33,6 +33,9 @@ pub enum GroupAction {
         /// Short description of the Group purpose.
         #[arg(long)]
         topic: Option<String>,
+        /// Case MCP profile: inbox-reply-v1, or none to clear it.
+        #[arg(long)]
+        mcp_case_profile: Option<String>,
         /// Author identity: user or an agent ID.
         #[arg(long, default_value = "user")]
         by: String,

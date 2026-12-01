@@ -96,7 +96,19 @@ async fn call_scoped(
         return Err(format!("IM provenance is host-owned: {key}").into());
     }
     crate::tools::apply_default_action(name, &mut arguments);
+    if requests_case_profile_update(name, &arguments) {
+        return Err(
+            "mcp_case_profile_host_only: use the user-only `cccc group update --mcp-case-profile` command"
+                .into(),
+        );
+    }
     remove_untrusted_authority(&mut arguments);
+    if let Some(authorization) = context
+        .and_then(|context| context.managed)
+        .filter(|authorization| authorization.case_profile.is_some())
+    {
+        crate::managed_scope::validate_explicit_identity(authorization, &arguments)?;
+    }
     add_runtime_context(home, &mut arguments);
     arguments.remove("_cccc_web_binding");
     arguments.remove("_cccc_native_binding");
@@ -130,7 +142,13 @@ async fn call_scoped(
     if name == "cccc_task" {
         prepare_task_arguments(home, &mut arguments)?;
     }
-    authorize_tool(home, name, &arguments, via_capability_use)?;
+    authorize_tool(
+        home,
+        name,
+        &arguments,
+        via_capability_use,
+        context.and_then(|context| context.managed),
+    )?;
     if name == "cccc_capability_use" {
         return capability_use(home, client, arguments, context).await;
     }
@@ -256,11 +274,23 @@ async fn call_scoped(
     })
 }
 
+fn requests_case_profile_update(name: &str, arguments: &Map<String, Value>) -> bool {
+    if name != "cccc_group" || arguments.get("action").and_then(Value::as_str) != Some("update") {
+        return false;
+    }
+    arguments.contains_key("mcp_case_profile")
+        || arguments
+            .get("patch")
+            .and_then(Value::as_object)
+            .is_some_and(|patch| patch.contains_key("mcp_case_profile"))
+}
+
 fn authorize_tool(
     home: &HomeLayout,
     name: &str,
     arguments: &Map<String, Value>,
     via_capability_use: bool,
+    managed: Option<&cccc_core::owned_mcp::ManagedAuthorization>,
 ) -> Result<(), String> {
     let actor_id = arguments
         .get("by")
@@ -279,6 +309,20 @@ fn authorize_tool(
                 .map_err(|error| error.to_string())?,
         )
     };
+    if let Some(authorization) = managed {
+        if group_id != authorization.group_id || actor_id != authorization.actor_id {
+            return Err(
+                "managed MCP request identity does not match the active owner binding".into(),
+            );
+        }
+        let group = group
+            .as_ref()
+            .ok_or_else(|| "managed MCP Group is unavailable".to_owned())?;
+        let role = crate::managed_scope::validate_context(authorization, group)?;
+        if authorization.case_profile.is_some() {
+            crate::managed_scope::authorize_tool_call(home, authorization, role, name, arguments)?;
+        }
+    }
     if group.as_ref().is_some_and(|g| {
         g.actors
             .iter()
@@ -1068,10 +1112,38 @@ mod tests {
     use super::{
         apply_actor_context, apply_request_context, help_markdown, is_message_operation,
         is_task_mail_boundary, postprocess_task_result, prepare_task_arguments,
-        remove_untrusted_authority, runtime_group_id, with_post_message_context,
+        remove_untrusted_authority, requests_case_profile_update, runtime_group_id,
+        with_post_message_context,
     };
     use crate::RequestContext;
     use serde_json::{Map, Value, json};
+
+    #[test]
+    fn case_profile_enrollment_is_not_available_through_mcp() {
+        let direct = json!({
+            "action":"update",
+            "mcp_case_profile":"inbox-reply-v1"
+        });
+        let patch = json!({
+            "action":"update",
+            "patch":{"title":"Case","mcp_case_profile":"none"}
+        });
+        let ordinary = json!({"action":"update","patch":{"title":"Case"}});
+        for value in [direct, patch.clone()] {
+            assert!(requests_case_profile_update(
+                "cccc_group",
+                value.as_object().expect("arguments")
+            ));
+        }
+        assert!(!requests_case_profile_update(
+            "cccc_group",
+            ordinary.as_object().expect("arguments")
+        ));
+        assert!(!requests_case_profile_update(
+            "cccc_actor",
+            patch.as_object().expect("arguments")
+        ));
+    }
 
     #[tokio::test]
     async fn message_tools_reject_model_supplied_im_provenance() {
@@ -1225,13 +1297,13 @@ mod tests {
         .as_object()
         .cloned()
         .expect("foreman args");
-        assert!(super::authorize_tool(&home, "cccc_repo", &foreman_args, false).is_ok());
+        assert!(super::authorize_tool(&home, "cccc_repo", &foreman_args, false, None).is_ok());
         assert_eq!(
-            super::authorize_tool(&home, "cccc_actor", &foreman_args, false)
+            super::authorize_tool(&home, "cccc_actor", &foreman_args, false, None)
                 .expect_err("direct management call must fail"),
             "cccc_actor is not available to Web Model actors"
         );
-        assert!(super::authorize_tool(&home, "cccc_actor", &foreman_args, true).is_ok());
+        assert!(super::authorize_tool(&home, "cccc_actor", &foreman_args, true, None).is_ok());
 
         let mut peer_group = store.create("web model peer", "").expect("group");
         cccc_core::actors::add(
@@ -1250,14 +1322,14 @@ mod tests {
             .cloned()
             .expect("peer args");
         assert_eq!(
-            super::authorize_tool(&home, "cccc_actor", &peer_args, true)
+            super::authorize_tool(&home, "cccc_actor", &peer_args, true, None)
                 .expect_err("peer management call must fail"),
             "cccc_actor requires a Web Model foreman actor"
         );
         // Automation is decided per change by the daemon, so a Web Model peer may reach
         // it through capability use, though not by naming it directly.
-        assert!(super::authorize_tool(&home, "cccc_automation", &peer_args, true).is_ok());
-        assert!(super::authorize_tool(&home, "cccc_automation", &peer_args, false).is_err());
+        assert!(super::authorize_tool(&home, "cccc_automation", &peer_args, true, None).is_ok());
+        assert!(super::authorize_tool(&home, "cccc_automation", &peer_args, false, None).is_err());
         let native_peer_args = json!({
             "group_id":peer_group.group_id,
             "by":"native-peer"
@@ -1266,8 +1338,14 @@ mod tests {
         .cloned()
         .expect("native peer args");
         assert_eq!(
-            super::authorize_tool(&home, "cccc_capability_import", &native_peer_args, false,)
-                .expect_err("peer capability administration must fail"),
+            super::authorize_tool(
+                &home,
+                "cccc_capability_import",
+                &native_peer_args,
+                false,
+                None
+            )
+            .expect_err("peer capability administration must fail"),
             "cccc_capability_import is not available to peer actors"
         );
     }
@@ -1306,6 +1384,7 @@ mod tests {
         let context = |group_id| {
             Some(RequestContext {
                 native_binding: None,
+                managed: None,
                 binding: None,
                 group_id,
                 actor_id: "user",
@@ -1762,6 +1841,7 @@ mod tests {
 
         let context = Some(RequestContext {
             native_binding: None,
+            managed: None,
             binding: None,
             group_id: &group.group_id,
             actor_id: "user",
@@ -1865,6 +1945,7 @@ mod tests {
 
         let context = Some(RequestContext {
             native_binding: None,
+            managed: None,
             binding: None,
             group_id: &group.group_id,
             actor_id: "lead",
@@ -2065,6 +2146,7 @@ mod tests {
             &mut args,
             RequestContext {
                 native_binding: None,
+                managed: None,
                 binding: None,
                 group_id: "bound-group",
                 actor_id: "bound-actor",
@@ -2096,6 +2178,7 @@ mod tests {
                     group_id: "bound-group",
                     actor_id: "alpha",
                     native_binding: None,
+                    managed: None,
                     binding: None,
                 },
             );
@@ -2431,6 +2514,7 @@ mod tests {
                 let context = || {
                     Some(RequestContext {
                         native_binding: None,
+                        managed: None,
                         binding: None,
                         group_id: &group.group_id,
                         actor_id: "user",
