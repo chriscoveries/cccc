@@ -236,7 +236,7 @@ pub async fn authorize(
 pub async fn case_peer_requires_binding(home: &HomeLayout) -> io::Result<bool> {
     use std::os::unix::fs::FileTypeExt;
     use std::time::Duration;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
     let owners = home.daemon_dir().join("session-owners");
