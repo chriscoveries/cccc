@@ -45,18 +45,18 @@ fn custom_codex_merges_scoped_context_into_explicit_inline_server_config() {
         .position(|argument| argument == "--")
         .expect("prompt separator");
     assert_eq!(&command[separator..], ["--", "prompt text"]);
-    let override = command
+    let env_vars_override = command
         .windows(2)
         .find(|pair| pair[0] == "-c" && pair[1].starts_with("mcp_servers.cccc.env_vars="))
         .expect("context override");
     assert_eq!(
-        override[1],
+        env_vars_override[1],
         concat!(
             "mcp_servers.cccc.env_vars=[\"CUSTOM_TOKEN\",\"CCCC_GROUP_ID\",",
             "\"CCCC_HOME\",\"CCCC_ACTOR_ID\"]"
         )
     );
-    assert!(!override[1].contains("CUSTOM_TOKEN=\"parent-secret\""));
+    assert!(!env_vars_override[1].contains("CUSTOM_TOKEN=\"parent-secret\""));
 }
 
 #[test]
