@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) mod antigravity;
 mod claude;
+pub(crate) mod devin;
 mod grok;
 #[cfg(test)]
 mod grok_tests;
