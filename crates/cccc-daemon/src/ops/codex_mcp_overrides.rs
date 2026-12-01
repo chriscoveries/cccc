@@ -1,28 +1,16 @@
 use std::path::Path;
 
-const ACTOR_MCP_ENV_VARS: [&str; 4] = [
-    "CCCC_HOME",
-    "CCCC_GROUP_ID",
-    "CCCC_ACTOR_ID",
-    cccc_core::owned_mcp::BINDING_FILE_ENV,
-];
-
 pub(super) fn append_mcp_overrides(
     command: &mut Vec<String>,
     home: &Path,
     executable: &Path,
     group_id: &str,
     actor_id: &str,
-    binding_file: &Path,
 ) {
     let executable_toml = toml_string(executable);
     let home = toml_string(home);
     let group_id = serde_json::to_string(group_id).unwrap_or_else(|_| "\"\"".into());
     let actor_id = serde_json::to_string(actor_id).unwrap_or_else(|_| "\"\"".into());
-    let binding_file = toml_string(binding_file);
-    // Codex passes only names listed here from the managed session to its MCP child.
-    let env_vars = serde_json::to_string(&ACTOR_MCP_ENV_VARS)
-        .expect("Codex MCP environment names are JSON strings");
     insert_before_prompt_tail(
         command,
         [
@@ -36,13 +24,6 @@ pub(super) fn append_mcp_overrides(
             format!("mcp_servers.cccc.env.CCCC_GROUP_ID={group_id}"),
             "-c".into(),
             format!("mcp_servers.cccc.env.CCCC_ACTOR_ID={actor_id}"),
-            "-c".into(),
-            format!(
-                "mcp_servers.cccc.env.{}={binding_file}",
-                cccc_core::owned_mcp::BINDING_FILE_ENV
-            ),
-            "-c".into(),
-            format!("mcp_servers.cccc.env_vars={env_vars}"),
         ],
     );
 }

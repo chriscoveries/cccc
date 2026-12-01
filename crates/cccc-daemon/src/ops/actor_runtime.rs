@@ -252,13 +252,17 @@ pub(super) fn same_untrusted_workspace(original: &OpError, restart: &OpError) ->
 
 fn start(home: &HomeLayout, group: &GroupDoc, actor: &Actor) -> Result<SessionStatus, OpError> {
     let actor = environment::resolve_launch_actor(home, group, actor)?;
-    let command = if actor.command.is_empty() {
+    let mut command = if actor.command.is_empty() {
         cccc_runtime::default_command(actor.runtime)
     } else {
         actor.command.clone()
     };
     let cwd = working_directory(group, &actor)?;
     let mut env = environment::launch_env(home, group, &actor);
+    if actor.runtime == ActorRuntime::Custom {
+        super::codex_mcp::configure_custom_codex_mcp_env_vars(&mut command, &env, false)
+            .map_err(OpError::io)?;
+    }
     super::runtime_mcp::prepare(home, actor.runtime, &command, &cwd, &mut env)?;
     // Only the PTY registry reads these host-owned attribution fields. Managed
     // providers capture their workspace directly; changing their environment
