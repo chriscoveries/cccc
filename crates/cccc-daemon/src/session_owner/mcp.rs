@@ -6,7 +6,7 @@ use cccc_core::local_sessions::NativeHost;
 use cccc_core::owned_mcp::{
     Binding, CaseMcpProfile, ManagedAuthorization, Registration, binding_file,
 };
-use cccc_core::{GroupDoc, HomeLayout};
+use cccc_core::{GroupDoc, GroupStore, HomeLayout};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

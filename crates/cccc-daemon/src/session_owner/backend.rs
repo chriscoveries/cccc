@@ -583,7 +583,7 @@ impl Backend {
                     .and_then(|program| std::path::Path::new(program).file_stem())
                     .and_then(|name| name.to_str());
                 if provider == Some("codex") {
-                    let enabled = crate::ops::codex_mcp::configure_custom_codex_mcp_env_vars(
+                    let enabled = crate::ops::configure_custom_codex_mcp_env_vars(
                         &mut spec.command,
                         &spec.env,
                     )
@@ -1464,7 +1464,7 @@ mod tests {
         ]);
 
         assert!(
-            crate::ops::codex_mcp::configure_custom_codex_mcp_env_vars(&mut command, &environment,)
+            crate::ops::configure_custom_codex_mcp_env_vars(&mut command, &environment)
                 .expect("actor context allowlist")
         );
         configure_case_codex_binding(&mut command, &environment).expect("owner binding allowlist");
