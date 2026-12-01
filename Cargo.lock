@@ -680,6 +680,7 @@ dependencies = [
  "tokio",
  "tokio-rustls 0.26.4",
  "tokio-tungstenite 0.29.0",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "unicode-width",

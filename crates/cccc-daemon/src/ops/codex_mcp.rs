@@ -8,6 +8,10 @@ pub(crate) use launcher::{configure_actor_cli, resolve_cccc_executable};
 mod overrides;
 use overrides::{append_global_user_mcp_overrides, append_mcp_overrides};
 
+#[path = "codex_mcp_custom.rs"]
+mod custom;
+pub(crate) use custom::configure_custom_codex_mcp_env_vars;
+
 pub(crate) fn configure_mcp_only(
     home: &HomeLayout,
     group_id: &str,
