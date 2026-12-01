@@ -48,14 +48,7 @@ fn configure_actor_mcp(
     binding_file: Option<&Path>,
 ) -> io::Result<()> {
     let binding_file = binding_file.ok_or_else(missing_actor_binding)?;
-    append_mcp_overrides(
-        command,
-        home,
-        executable,
-        group_id,
-        actor_id,
-        binding_file,
-    );
+    append_mcp_overrides(command, home, executable, group_id, actor_id, binding_file);
     env.insert("CCCC_HOME".into(), home.to_string_lossy().into_owned());
     env.insert("CCCC_GROUP_ID".into(), group_id.into());
     env.insert("CCCC_ACTOR_ID".into(), actor_id.into());
