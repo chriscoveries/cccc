@@ -33,7 +33,7 @@ mod repo_tests;
 
 use anyhow::Result;
 use cccc_client::DaemonClient;
-use cccc_core::owned_mcp::{Binding, CaseMcpProfile, ManagedAuthorization};
+use cccc_core::owned_mcp::{Binding, ManagedAuthorization};
 use cccc_core::{CORE_TOOL_NAMES, HomeLayout};
 use serde_json::{Map, Value, json};
 use std::fmt;
@@ -182,6 +182,7 @@ async fn run_stdio_loop(
         if request.get("id").is_none() {
             continue;
         }
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
         if !registration_attempted {
             match owned_registration::register(home, owned_binding.as_deref()).await {
                 Ok(()) => registration_succeeded = true,
