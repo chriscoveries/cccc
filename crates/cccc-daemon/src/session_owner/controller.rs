@@ -1233,6 +1233,7 @@ mod tests {
                 },
                 preamble: String::new(),
             },
+            false,
         );
         let new_id: String =
             cccc_core::fs::read_json(&default_path).expect("read saved owner identity");
