@@ -515,7 +515,7 @@ fn legacy_non_case_authorization_for_identity(
     let store = cccc_core::GroupStore::new(home.clone())
         .map_err(|_| "the bound Group is unavailable".to_owned())?;
     let group = store
-        .load(&group_id)
+        .load(group_id)
         .map_err(|_| "the bound Group is unavailable".to_owned())?;
     if managed_scope::context_profile_from_group(&group)?.is_some() {
         return Err("case MCP requires an owner with active authorization support".into());
@@ -566,20 +566,6 @@ fn validate_case_context(
             Some(value) => (!value.trim().is_empty()).then_some(value),
             None => cccc_core::active::get(home).ok().flatten(),
         });
-    let actor_id = context
-        .map(|context| context.actor_id.to_owned())
-        .or_else(|| {
-            cccc_core::home::context_var("CCCC_ACTOR_ID").filter(|value| !value.trim().is_empty())
-        })
-        .or_else(|| {
-            arguments
-                .and_then(|args| args.get("by"))
-                .and_then(Value::as_str)
-                .filter(|value| !value.trim().is_empty())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "user".into());
-
     if let Some(authorization) = context.and_then(|context| context.managed) {
         if context.is_none_or(|context| {
             context.group_id != authorization.group_id || context.actor_id != authorization.actor_id
@@ -604,9 +590,6 @@ fn validate_case_context(
             "this case Group requires an active session-owner binding; environment and tool arguments do not authorize an Actor"
                 .into(),
         );
-    }
-    if matches!(actor_id.as_str(), "user" | "system") {
-        return Ok(());
     }
     Ok(())
 }
