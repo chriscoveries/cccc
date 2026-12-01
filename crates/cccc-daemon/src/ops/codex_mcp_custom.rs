@@ -5,12 +5,7 @@ use std::path::Path;
 
 const REQUIRED_CONTEXT: [&str; 3] = ["CCCC_HOME", "CCCC_GROUP_ID", "CCCC_ACTOR_ID"];
 const BINDING_ENV: &str = cccc_core::owned_mcp::BINDING_FILE_ENV;
-const PROTECTED_ENV: [&str; 4] = [
-    "CCCC_HOME",
-    "CCCC_GROUP_ID",
-    "CCCC_ACTOR_ID",
-    BINDING_ENV,
-];
+const PROTECTED_ENV: [&str; 4] = ["CCCC_HOME", "CCCC_GROUP_ID", "CCCC_ACTOR_ID", BINDING_ENV];
 
 #[derive(Default)]
 struct ExplicitConfig {
@@ -74,8 +69,8 @@ pub(crate) fn configure_custom_codex_mcp_env_vars(
         push_unique(&mut env_vars, BINDING_ENV);
     }
 
-    let value = serde_json::to_string(&env_vars)
-        .expect("MCP environment variable names are JSON strings");
+    let value =
+        serde_json::to_string(&env_vars).expect("MCP environment variable names are JSON strings");
     overrides::insert_before_prompt_tail(
         command,
         ["-c".into(), format!("mcp_servers.cccc.env_vars={value}")],
@@ -86,7 +81,11 @@ pub(crate) fn configure_custom_codex_mcp_env_vars(
 fn direct_codex_command(command: &[String]) -> bool {
     command
         .first()
-        .and_then(|program| Path::new(program).file_name().and_then(|name| name.to_str()))
+        .and_then(|program| {
+            Path::new(program)
+                .file_name()
+                .and_then(|name| name.to_str())
+        })
         .is_some_and(|name| {
             name.eq_ignore_ascii_case("codex") || name.eq_ignore_ascii_case("codex.exe")
         })
@@ -133,7 +132,11 @@ fn apply_config_value(config: &mut ExplicitConfig, raw: &str) -> io::Result<()> 
     }
     if key == "mcp_servers.cccc.enabled" {
         config.has_cccc_server = true;
-        config.enabled = Some(parse_toml_value(raw_value)?.as_bool().ok_or_else(invalid_config)?);
+        config.enabled = Some(
+            parse_toml_value(raw_value)?
+                .as_bool()
+                .ok_or_else(invalid_config)?,
+        );
         return Ok(());
     }
     if key == "mcp_servers.cccc.env_vars" {
@@ -204,11 +207,7 @@ fn value_env_vars(value: &toml::Value) -> io::Result<Vec<String>> {
         .as_array()
         .ok_or_else(invalid_config)?
         .iter()
-        .map(|name| {
-            name.as_str()
-                .map(str::to_owned)
-                .ok_or_else(invalid_config)
-        })
+        .map(|name| name.as_str().map(str::to_owned).ok_or_else(invalid_config))
         .collect()
 }
 

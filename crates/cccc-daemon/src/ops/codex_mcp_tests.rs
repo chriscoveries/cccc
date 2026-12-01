@@ -1,6 +1,6 @@
+use super::configure_custom_codex_mcp_env_vars;
 use super::launcher::{prepend_executable_dir, resolve_on_path, valid_public_launcher};
 use super::overrides::{append_global_user_mcp_overrides, append_mcp_overrides};
-use super::configure_custom_codex_mcp_env_vars;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -36,10 +36,7 @@ fn custom_codex_merges_scoped_context_into_explicit_inline_server_config() {
         .expect("context is available");
     assert!(configured);
 
-    assert_eq!(
-        &command[..3],
-        ["codex", "-c", INLINE_SERVER_CONFIG]
-    );
+    assert_eq!(&command[..3], ["codex", "-c", INLINE_SERVER_CONFIG]);
     let separator = command
         .iter()
         .position(|argument| argument == "--")
@@ -128,7 +125,11 @@ fn custom_codex_keeps_disabled_and_unrelated_commands_unchanged() {
     assert!(!configured);
     assert_eq!(other, other_before);
 
-    let mut lookalike = vec!["codex.preview".into(), "-c".into(), INLINE_SERVER_CONFIG.into()];
+    let mut lookalike = vec![
+        "codex.preview".into(),
+        "-c".into(),
+        INLINE_SERVER_CONFIG.into(),
+    ];
     let lookalike_before = lookalike.clone();
     let configured = configure_custom_codex_mcp_env_vars(&mut lookalike, &actor_context(), false)
         .expect("non-Codex executable is left alone");
