@@ -346,6 +346,42 @@ async fn connection(stream: UnixStream, service: Arc<Service>) -> io::Result<()>
                     "native MCP peer identity is unavailable or changed; restart the member",
                 ),
             },
+            Request::McpAuthorize {
+                instance,
+                launch_id,
+            } => match &peer {
+                Ok(native) if native.alive() => {
+                    match service.backend.authorize_mcp(native, &instance, &launch_id) {
+                        Ok(authorization) => Response::McpAuthorized {
+                            registration: cccc_core::owned_mcp::REGISTRATION_API,
+                            instance,
+                            launch_id,
+                            authorization,
+                        },
+                        Err(error) => Response::Failed { error },
+                    }
+                }
+                _ => failed(
+                    "mcp_peer_unconfirmed",
+                    "native MCP peer identity is unavailable or changed; restart the member",
+                ),
+            },
+            Request::McpClassifyPeer => match &peer {
+                Ok(native) if native.alive() => match service.backend.classify_mcp_peer(native) {
+                    Ok(case_actor) => Response::McpPeerClassified {
+                        registration: cccc_core::owned_mcp::REGISTRATION_API,
+                        owner_id: service.address.owner_id.clone(),
+                        instance: service.address.instance.clone(),
+                        pid: service.address.pid,
+                        case_actor,
+                    },
+                    Err(error) => Response::Failed { error },
+                },
+                _ => failed(
+                    "mcp_peer_unconfirmed",
+                    "native MCP peer identity is unavailable or changed",
+                ),
+            },
             Request::Hello { contract } => {
                 if contract != CONTRACT {
                     failed(
@@ -360,6 +396,7 @@ async fn connection(stream: UnixStream, service: Arc<Service>) -> io::Result<()>
                         build: cccc_core::build_info::current(),
                         accepting_starts: service.backend.accepting_starts(),
                         mcp_registration: cccc_core::owned_mcp::REGISTRATION_API,
+                        mcp_peer_classification: 1,
                     }
                 }
             }
@@ -637,7 +674,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn mcp_registration_uses_the_native_peer_while_start_and_control_are_pending() {
+    async fn mcp_registration_and_authorization_use_the_native_peer_while_start_is_pending() {
         use super::super::protocol::{ActorRef, PreparedLaunch};
         use cccc_core::owned_mcp::{REGISTRATION_API, Registration};
         use std::collections::BTreeMap;
@@ -726,9 +763,13 @@ mod tests {
             .expect("admission is held");
         let connection_service = service.clone();
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept MCP peer");
-            assert!(same_user(&stream).expect("kernel peer user"));
-            connection(stream, connection_service).await
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.expect("accept MCP peer");
+                assert!(same_user(&stream).expect("kernel peer user"));
+                connection(stream, connection_service.clone())
+                    .await
+                    .expect("MCP owner request");
+            }
         });
         let report = Registration {
             registration: REGISTRATION_API,
@@ -748,10 +789,12 @@ mod tests {
         registered
             .expect("registration must not wait for control/Start")
             .expect("registration succeeds without a daemon");
-        server
+        let authorization = cccc_client::owned_mcp::authorize(&home, &binding)
             .await
-            .expect("registration connection task")
-            .expect("registration connection");
+            .expect("owner confirms registered process");
+        assert_eq!(authorization.group_id, identity.group_id);
+        assert_eq!(authorization.actor_id, identity.actor_id);
+        server.await.expect("MCP owner server");
         assert!(!home.daemon_dir().join("ccccd.sock").exists());
         let snapshot = backend
             .snapshots()

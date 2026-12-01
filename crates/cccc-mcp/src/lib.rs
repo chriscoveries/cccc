@@ -13,6 +13,7 @@ mod local_patch;
 mod local_sessions;
 mod local_tools;
 mod mapping;
+mod managed_scope;
 mod native_session;
 mod owned_registration;
 mod repo;
@@ -26,11 +27,14 @@ mod version_notice;
 #[cfg(test)]
 mod lib_tests;
 #[cfg(test)]
+mod managed_scope_tests;
+#[cfg(test)]
 mod repo_tests;
 
 use anyhow::Result;
 use cccc_client::DaemonClient;
 use cccc_core::{CORE_TOOL_NAMES, HomeLayout};
+use cccc_core::owned_mcp::{Binding, CaseMcpProfile, ManagedAuthorization};
 use serde_json::{Map, Value, json};
 use std::fmt;
 use std::time::Duration;
@@ -191,7 +195,56 @@ async fn run_stdio_loop(
                 .and_then(Value::as_str)
                 == Some(codex_image_result::CODEX_MCP_CLIENT);
         }
-        let mut response = if let Some(native) = native.as_mut() {
+        let is_tool_request = matches!(
+            request.get("method").and_then(Value::as_str),
+            Some("tools/list" | "tools/call")
+        );
+        let mut response = if let Some(binding_file) = owned_binding.as_deref().filter(|_| {
+            matches!(
+                request.get("method").and_then(Value::as_str),
+                Some("tools/list" | "tools/call")
+            )
+        }) {
+            match authorize_managed_mcp(home, binding_file).await {
+                Ok(authorization) => {
+                    handle(
+                        home,
+                        &client,
+                        &request,
+                        Some(RequestContext {
+                            group_id: &authorization.group_id,
+                            actor_id: &authorization.actor_id,
+                            native_binding: None,
+                            binding: None,
+                            managed: Some(&authorization),
+                        }),
+                    )
+                    .await
+                }
+                Err(error) => protocol_error(
+                    id,
+                    -32001,
+                    &format!("managed MCP authorization failed closed: {error}"),
+                ),
+            }
+        } else if is_tool_request {
+            match cccc_client::owned_mcp::case_peer_requires_binding(home).await {
+                Ok(true) => protocol_error(
+                    id,
+                    -32001,
+                    "case MCP requires its active owner-issued binding; restart the Actor to restore it",
+                ),
+                Err(_) => protocol_error(
+                    id,
+                    -32001,
+                    "managed MCP peer classification failed closed",
+                ),
+                Ok(false) => match native.as_mut() {
+                    Some(native) => native.handle(home, &client, &request).await,
+                    None => handle(home, &client, &request, None).await,
+                },
+            }
+        } else if let Some(native) = native.as_mut() {
             native.handle(home, &client, &request).await
         } else {
             handle(home, &client, &request, None).await
@@ -244,6 +297,7 @@ pub async fn handle_request_for_actor(
             group_id,
             actor_id,
             native_binding: None,
+            managed: None,
             binding: None,
         }),
     )
@@ -307,6 +361,7 @@ pub async fn handle_request_for_binding(
             group_id: binding["group_id"].as_str().unwrap_or_default(),
             actor_id: binding["actor_id"].as_str().unwrap_or_default(),
             native_binding: None,
+            managed: None,
             binding: Some(binding),
         }),
     )
@@ -319,6 +374,7 @@ pub(crate) struct RequestContext<'a> {
     actor_id: &'a str,
     binding: Option<&'a Value>,
     native_binding: Option<&'a cccc_contracts::local_session::LocalSessionBinding>,
+    managed: Option<&'a ManagedAuthorization>,
 }
 
 async fn handle(
@@ -332,6 +388,11 @@ async fn handle(
     }
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+    if matches!(method, "tools/list" | "tools/call")
+        && let Err(error) = validate_case_context(home, request, context)
+    {
+        return protocol_error(id, -32001, &error);
+    }
     let result = match method {
         "initialize" => {
             let mut result = json!({
@@ -393,6 +454,91 @@ async fn handle(
     json!({"jsonrpc":"2.0","id":id,"result":result})
 }
 
+async fn authorize_managed_mcp(
+    home: &HomeLayout,
+    binding_file: &std::ffi::OsStr,
+) -> Result<ManagedAuthorization, String> {
+    let binding = Binding::read_file(std::path::Path::new(binding_file))
+        .map_err(|_| "the controlled binding is unavailable".to_owned())?;
+    let authorization = cccc_client::owned_mcp::authorize(home, &binding)
+        .await
+        .map_err(|_| "the active session owner did not confirm this MCP process".to_owned())?;
+    let group = cccc_core::GroupStore::new(home.clone())
+        .and_then(|store| store.load(&authorization.group_id))
+        .map_err(|_| "the bound Group is unavailable".to_owned())?;
+    managed_scope::validate_context(&authorization, &group)?;
+    Ok(authorization)
+}
+
+fn validate_case_context(
+    home: &HomeLayout,
+    request: &Value,
+    context: Option<RequestContext<'_>>,
+) -> Result<(), String> {
+    let arguments = request
+        .get("params")
+        .and_then(Value::as_object)
+        .and_then(|params| params.get("arguments"))
+        .and_then(Value::as_object);
+    let group_id = context
+        .map(|context| context.group_id.to_owned())
+        .or_else(|| {
+            arguments
+                .and_then(|args| args.get("group_id"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| match cccc_core::home::context_var("CCCC_GROUP_ID") {
+            Some(value) => (!value.trim().is_empty()).then_some(value),
+            None => cccc_core::active::get(home).ok().flatten(),
+        });
+    let actor_id = context
+        .map(|context| context.actor_id.to_owned())
+        .or_else(|| {
+            cccc_core::home::context_var("CCCC_ACTOR_ID")
+                .filter(|value| !value.trim().is_empty())
+        })
+        .or_else(|| {
+            arguments
+                .and_then(|args| args.get("by"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "user".into());
+
+    if let Some(authorization) = context.and_then(|context| context.managed) {
+        if context.is_none_or(|context| {
+            context.group_id != authorization.group_id || context.actor_id != authorization.actor_id
+        }) {
+            return Err("managed MCP identity does not match the active owner binding".into());
+        }
+        let group = cccc_core::GroupStore::new(home.clone())
+            .and_then(|store| store.load(&authorization.group_id))
+            .map_err(|_| "managed MCP Group is unavailable".to_owned())?;
+        managed_scope::validate_context(authorization, &group)?;
+        return Ok(());
+    }
+
+    let Some(group_id) = group_id else {
+        return Ok(());
+    };
+    let group = cccc_core::GroupStore::new(home.clone())
+        .and_then(|store| store.load(&group_id))
+        .map_err(|_| "Actor MCP Group is unavailable".to_owned())?;
+    if managed_scope::context_profile_from_group(&group)?.is_some() {
+        return Err(
+            "this case Group requires an active session-owner binding; environment and tool arguments do not authorize an Actor"
+                .into(),
+        );
+    }
+    if matches!(actor_id.as_str(), "user" | "system") {
+        return Ok(());
+    }
+    Ok(())
+}
+
 fn protocol_error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
@@ -434,6 +580,7 @@ pub(crate) async fn visible_tools_for_actor(
             group_id,
             actor_id,
             native_binding: None,
+            managed: None,
             binding: None,
         }),
     )
@@ -486,10 +633,14 @@ async fn visible_tools_with_context(
         if secretary_task_token(home).is_none() {
             return Vec::new();
         }
-        return catalog
+        return restrict_managed_tools(
+            home,
+            context,
+            catalog
             .into_iter()
             .filter(|tool| tool["name"] == "cccc_voice_secretary_task")
-            .collect();
+            .collect(),
+        );
     }
     catalog.retain(|tool| {
         tool["name"] != "cccc_voice_secretary_task" && tool["name"] != "cccc_session"
@@ -517,10 +668,18 @@ async fn visible_tools_with_context(
         .call(&capability_catalog_request(&group_id, &actor_id))
         .await;
     let Ok(response) = response else {
-        return actor_fallback_tools(home, catalog, &group_id, &actor_id);
+        return restrict_managed_tools(
+            home,
+            context,
+            actor_fallback_tools(home, catalog, &group_id, &actor_id),
+        );
     };
     if !response.ok {
-        return actor_fallback_tools(home, catalog, &group_id, &actor_id);
+        return restrict_managed_tools(
+            home,
+            context,
+            actor_fallback_tools(home, catalog, &group_id, &actor_id),
+        );
     }
     let visible = response
         .result
@@ -553,7 +712,29 @@ async fn visible_tools_with_context(
             output.push(tool.clone());
         }
     }
-    output
+    restrict_managed_tools(home, context, output)
+}
+
+fn restrict_managed_tools(
+    home: &HomeLayout,
+    context: Option<RequestContext<'_>>,
+    mut tools: Vec<Value>,
+) -> Vec<Value> {
+    let Some(authorization) = context.and_then(|context| context.managed) else {
+        return tools;
+    };
+    let Some(profile) = authorization.case_profile else {
+        return tools;
+    };
+    let Some(role) = cccc_core::GroupStore::new(home.clone())
+        .and_then(|store| store.load(&authorization.group_id))
+        .ok()
+        .and_then(|group| cccc_core::actors::effective_role(&group, &authorization.actor_id))
+    else {
+        return Vec::new();
+    };
+    managed_scope::restrict_catalog(&mut tools, profile, role);
+    tools
 }
 
 fn capability_catalog_request(group_id: &str, actor_id: &str) -> cccc_contracts::DaemonRequest {

@@ -133,6 +133,39 @@ impl NativeHost {
         Ok(parent)
     }
 
+    /// Check a live process's native parent chain against one observed owner.
+    /// A missing or changing ancestor is an error; only reaching init or a
+    /// stable chain with no match proves that the process is unrelated.
+    pub fn descends_from(&self, ancestor: &Self) -> io::Result<bool> {
+        if self == ancestor {
+            return Ok(false);
+        }
+        let mut child = self.clone();
+        for _ in 0..64 {
+            let parent_pid = native_parent_pid(child.pid)?;
+            if parent_pid <= 1 || parent_pid == child.pid {
+                return Ok(false);
+            }
+            let parent = Self::capture(parent_pid)?;
+            if parent.boot != child.boot
+                || parent.started.parse::<u128>().map_err(io::Error::other)?
+                    > child.started.parse::<u128>().map_err(io::Error::other)?
+                || Self::capture(child.pid)? != child
+                || native_parent_pid(child.pid)? != parent_pid
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Native process ancestry changed",
+                ));
+            }
+            if parent == *ancestor {
+                return Ok(true);
+            }
+            child = parent;
+        }
+        Ok(false)
+    }
+
     pub fn alive(&self) -> bool {
         Self::capture(self.pid).is_ok_and(|current| current == *self)
     }

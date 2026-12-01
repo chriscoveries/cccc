@@ -144,6 +144,7 @@ async fn connect_tools_use_local_actor_context_and_canonical_queue_through_ipc()
             args.as_object().expect("args").clone(),
             Some(crate::RequestContext {
                 native_binding: None,
+                managed: None,
                 binding: None,
                 group_id: &group.group_id,
                 actor_id: "worker",

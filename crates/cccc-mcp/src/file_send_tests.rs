@@ -100,6 +100,7 @@ impl Fixture {
             arguments.as_object().expect("args").clone(),
             Some(crate::RequestContext {
                 native_binding: None,
+                managed: None,
                 binding: None,
                 group_id: &self.group_id,
                 actor_id: "worker",

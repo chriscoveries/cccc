@@ -23,16 +23,17 @@ pub async fn run(client: &DaemonClient, home: &HomeLayout, args: GroupArgs) -> R
             group_id,
             title,
             topic,
+            mcp_case_profile,
             by,
         } => {
-            if title.is_none() && topic.is_none() {
-                bail!("--title or --topic is required");
+            if title.is_none() && topic.is_none() && mcp_case_profile.is_none() {
+                bail!("--title, --topic, or --mcp-case-profile is required");
             }
             let group_id = group(home, group_id)?;
             call(
                 client,
                 "group_update",
-                group_update_request(&group_id, &by, title, topic),
+                group_update_request(&group_id, &by, title, topic, mcp_case_profile),
             )
             .await?
         }
@@ -130,6 +131,7 @@ fn group_update_request(
     by: &str,
     title: Option<String>,
     topic: Option<String>,
+    mcp_case_profile: Option<String>,
 ) -> serde_json::Value {
     let mut patch = serde_json::Map::new();
     if let Some(title) = title {
@@ -137,6 +139,9 @@ fn group_update_request(
     }
     if let Some(topic) = topic {
         patch.insert("topic".into(), json!(topic));
+    }
+    if let Some(profile) = mcp_case_profile {
+        patch.insert("mcp_case_profile".into(), json!(profile));
     }
     json!({"group_id":group_id,"patch":patch,"by":by})
 }
@@ -177,13 +182,19 @@ mod tests {
     #[test]
     fn group_update_emits_only_the_canonical_patch_shape() {
         let request =
-            group_update_request("g_test", "user", Some("title".into()), Some(String::new()));
+            group_update_request(
+                "g_test",
+                "user",
+                Some("title".into()),
+                Some(String::new()),
+                Some("inbox-reply-v1".into()),
+            );
         assert_eq!(
             request,
             json!({
                 "group_id":"g_test",
                 "by":"user",
-                "patch":{"title":"title","topic":""}
+                "patch":{"title":"title","topic":"","mcp_case_profile":"inbox-reply-v1"}
             })
         );
         assert!(request.get("title").is_none());

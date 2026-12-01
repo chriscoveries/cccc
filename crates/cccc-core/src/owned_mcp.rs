@@ -3,6 +3,7 @@
 //! Binding identifiers associate a launch; they never grant tool authority.
 
 use crate::{GroupDoc, GroupStore, HomeLayout};
+use cccc_contracts::{Actor, ActorRuntime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
@@ -13,6 +14,61 @@ pub const BINDING_FILE_ENV: &str = "CCCC_MCP_BINDING_FILE";
 /// these version-one request/result meanings stable and ignore added fields.
 pub const REGISTRATION_API: u32 = 1;
 const MAX_BINDING_BYTES: usize = 4096;
+pub const CASE_MCP_PROFILE_KEY: &str = "mcp_case_profile";
+
+/// A deliberately closed transport profile for an isolated case. Host
+/// provisioning opts a Group in through its metadata; unknown values fail
+/// closed when the managed Actor is enrolled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaseMcpProfile {
+    InboxReplyV1,
+}
+
+impl CaseMcpProfile {
+    pub const INBOX_REPLY_V1: &'static str = "inbox-reply-v1";
+
+    pub fn from_group(group: &GroupDoc) -> io::Result<Option<Self>> {
+        let Some(value) = group.extra.get(CASE_MCP_PROFILE_KEY) else {
+            return Ok(None);
+        };
+        match value.as_str().map(str::trim) {
+            Some(Self::INBOX_REPLY_V1) => Ok(Some(Self::InboxReplyV1)),
+            _ => Err(invalid(format!(
+                "unsupported {CASE_MCP_PROFILE_KEY}; expected {}",
+                Self::INBOX_REPLY_V1
+            ))),
+        }
+    }
+}
+
+/// A custom PTY Actor can use the case transport only when the configured
+/// executable is the direct provider binary. Wrappers and shell commands do
+/// not get to inherit an owner binding.
+pub fn case_custom_provider(actor: &Actor) -> Option<&'static str> {
+    if actor.runtime != ActorRuntime::Custom || !actor.external_session_id.trim().is_empty() {
+        return None;
+    }
+    let program = actor.command.first()?;
+    let name = Path::new(program).file_stem()?.to_str()?;
+    match name {
+        "codex" => Some("codex"),
+        "claude" => Some("claude"),
+        _ => None,
+    }
+}
+
+/// The session owner's answer for one currently enrolled MCP process. These
+/// fields come from the owner registry, not the MCP process environment or
+/// request arguments.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedAuthorization {
+    pub group_id: String,
+    pub group_generation: String,
+    pub actor_id: String,
+    pub actor_created_at: String,
+    pub case_profile: Option<CaseMcpProfile>,
+}
 
 /// Native sessions retain their original MCP descriptor across exact resume.
 /// Its locator must outlive any one owner or launch, without being reused by a
@@ -160,6 +216,12 @@ impl Registration {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RegistrationRequest {
     McpRegister { report: Registration },
+    /// Ask the live session owner to confirm this registered MCP process and
+    /// return the Actor scope from its active launch.
+    McpAuthorize { instance: String, launch_id: String },
+    /// Ask whether the kernel-observed peer belongs to a case Actor when a
+    /// provider failed to pass its owner-issued binding to the MCP child.
+    McpClassifyPeer,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -169,6 +231,19 @@ pub enum RegistrationResponse {
         registration: u32,
         instance: String,
         launch_id: String,
+    },
+    McpAuthorized {
+        registration: u32,
+        instance: String,
+        launch_id: String,
+        authorization: ManagedAuthorization,
+    },
+    McpPeerClassified {
+        registration: u32,
+        owner_id: String,
+        instance: String,
+        pid: u32,
+        case_actor: bool,
     },
     Failed {
         error: RegistrationFailure,

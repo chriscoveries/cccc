@@ -514,6 +514,27 @@ fn update(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     let current = load(home, request)?;
     authorize(&current, request)?;
     let patch = group_update_patch(request)?;
+    let mcp_case_profile = patch
+        .get("mcp_case_profile")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    if mcp_case_profile.is_some()
+        && string_arg(request, "by").unwrap_or_else(|| "user".into()) != "user"
+    {
+        return Err(OpError::new(
+            "permission_denied",
+            "managed MCP case enrollment is restricted to the user",
+        ));
+    }
+    if mcp_case_profile.is_some_and(|profile| profile != "none") {
+        validate_mcp_case_enrollment(home, &current)?;
+    } else if mcp_case_profile == Some("none")
+        && current
+            .extra
+            .contains_key(cccc_core::owned_mcp::CASE_MCP_PROFILE_KEY)
+    {
+        validate_mcp_case_actors_stopped(&current)?;
+    }
     let title = patch
         .get("title")
         .and_then(Value::as_str)
@@ -523,9 +544,18 @@ fn update(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
         .get("topic")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let group = store(home)?
+    let group_store = store(home)?;
+    let mut group = group_store
         .update(&current.group_id, title.as_deref(), topic.as_deref())
         .map_err(OpError::not_found)?;
+    if let Some(profile) = mcp_case_profile {
+        group = group_store
+            .update_mcp_case_profile(
+                &current.group_id,
+                (profile != "none").then_some(profile),
+            )
+            .map_err(OpError::io)?;
+    }
     let event = append_group_event(
         home,
         &group,
@@ -539,6 +569,47 @@ fn update(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     )
 }
 
+fn validate_mcp_case_enrollment(home: &HomeLayout, group: &GroupDoc) -> Result<(), OpError> {
+    if !crate::session_owner::enabled(home) {
+        return Err(OpError::new(
+            "mcp_case_owner_unavailable",
+            "case MCP enrollment requires an active session owner",
+        ));
+    }
+    if group.generation.trim().is_empty() || group.actors.is_empty() {
+        return Err(OpError::new(
+            "mcp_case_enrollment_unavailable",
+            "case MCP enrollment requires a Group generation and at least one configured Actor",
+        ));
+    }
+    for actor in &group.actors {
+        if cccc_core::owned_mcp::case_custom_provider(actor).is_none()
+            || cccc_core::actors::effective_role(group, &actor.id).is_none()
+        {
+            return Err(OpError::new(
+                "mcp_case_actor_unsupported",
+                "case MCP enrollment requires each Actor to be a direct Custom Codex or Claude launcher with a current Group role and no external session",
+            ));
+        }
+    }
+    validate_mcp_case_actors_stopped(group)
+}
+
+fn validate_mcp_case_actors_stopped(group: &GroupDoc) -> Result<(), OpError> {
+    for actor in &group.actors {
+        if actor_runtime::actor_is_running(group, actor) {
+            return Err(OpError::new(
+                "mcp_case_actor_running",
+                format!(
+                    "stop Actor {} before changing the case MCP profile",
+                    actor.id
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn group_update_patch(request: &DaemonRequest) -> Result<serde_json::Map<String, Value>, OpError> {
     let patch = match request.args.get("patch") {
         Some(Value::Object(patch)) => patch.clone(),
@@ -547,7 +618,7 @@ fn group_update_patch(request: &DaemonRequest) -> Result<serde_json::Map<String,
         }
         None => {
             let mut patch = serde_json::Map::new();
-            for key in ["title", "topic"] {
+            for key in ["title", "topic", "mcp_case_profile"] {
                 if let Some(value) = request.args.get(key)
                     && !value.is_null()
                 {
@@ -559,7 +630,7 @@ fn group_update_patch(request: &DaemonRequest) -> Result<serde_json::Map<String,
     };
     let mut unknown = patch
         .keys()
-        .filter(|key| !matches!(key.as_str(), "title" | "topic"))
+        .filter(|key| !matches!(key.as_str(), "title" | "topic" | "mcp_case_profile"))
         .cloned()
         .collect::<Vec<_>>();
     if !unknown.is_empty() {
@@ -576,6 +647,15 @@ fn group_update_patch(request: &DaemonRequest) -> Result<serde_json::Map<String,
             "invalid_patch",
             format!("{key} must be a string"),
         ));
+    }
+    if let Some(profile) = patch.get("mcp_case_profile").and_then(Value::as_str) {
+        let profile = profile.trim();
+        if !matches!(profile, "none" | cccc_core::owned_mcp::CaseMcpProfile::INBOX_REPLY_V1) {
+            return Err(OpError::new(
+                "invalid_mcp_case_profile",
+                "mcp_case_profile must be inbox-reply-v1 or none",
+            ));
+        }
     }
     Ok(patch)
 }

@@ -174,6 +174,11 @@ pub(super) enum Request {
     McpRegister {
         report: cccc_core::owned_mcp::Registration,
     },
+    McpAuthorize {
+        instance: String,
+        launch_id: String,
+    },
+    McpClassifyPeer,
     Hello {
         contract: u32,
     },
@@ -225,11 +230,26 @@ pub(super) enum Response {
         accepting_starts: bool,
         #[serde(default)]
         mcp_registration: u32,
+        #[serde(default)]
+        mcp_peer_classification: u32,
     },
     McpRegistered {
         registration: u32,
         instance: String,
         launch_id: String,
+    },
+    McpAuthorized {
+        registration: u32,
+        instance: String,
+        launch_id: String,
+        authorization: cccc_core::owned_mcp::ManagedAuthorization,
+    },
+    McpPeerClassified {
+        registration: u32,
+        owner_id: String,
+        instance: String,
+        pid: u32,
+        case_actor: bool,
     },
     Acquired {
         epoch: u64,

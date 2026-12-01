@@ -937,6 +937,7 @@ mod control_tests {
                     build: serde_json::Value::Null,
                     accepting_starts: true,
                     mcp_registration: cccc_core::owned_mcp::REGISTRATION_API,
+                    mcp_peer_classification: 1,
                 },
             );
             assert!(matches!(request(&mut current), Request::Acquire { .. }));
