@@ -210,27 +210,49 @@ async fn run_stdio_loop(
                 Some("tools/list" | "tools/call")
             )
         }) {
-            match authorize_managed_mcp(home, binding_file, registration_succeeded).await {
-                Ok(authorization) => {
-                    handle(
-                        home,
-                        &client,
-                        &request,
-                        Some(RequestContext {
-                            group_id: &authorization.group_id,
-                            actor_id: &authorization.actor_id,
-                            native_binding: None,
-                            binding: None,
-                            managed: Some(&authorization),
-                        }),
-                    )
-                    .await
+            if Binding::read_file(std::path::Path::new(binding_file)).is_err() {
+                match cccc_client::owned_mcp::case_peer_requires_binding(home).await {
+                    Ok(true) => protocol_error(
+                        id,
+                        -32001,
+                        "case MCP requires its active owner-issued binding; restart the Actor to restore it",
+                    ),
+                    Err(_) => protocol_error(
+                        id,
+                        -32001,
+                        "managed MCP peer classification failed closed",
+                    ),
+                    Ok(false) => match validate_case_context(home, None) {
+                        Err(error) => protocol_error(id, -32001, &error),
+                        Ok(()) => match native.as_mut() {
+                            Some(native) => native.handle(home, &client, &request).await,
+                            None => handle(home, &client, &request, None).await,
+                        },
+                    },
                 }
-                Err(error) => protocol_error(
-                    id,
-                    -32001,
-                    &format!("managed MCP authorization failed closed: {error}"),
-                ),
+            } else {
+                match authorize_managed_mcp(home, binding_file, registration_succeeded).await {
+                    Ok(authorization) => {
+                        handle(
+                            home,
+                            &client,
+                            &request,
+                            Some(RequestContext {
+                                group_id: &authorization.group_id,
+                                actor_id: &authorization.actor_id,
+                                native_binding: None,
+                                binding: None,
+                                managed: Some(&authorization),
+                            }),
+                        )
+                        .await
+                    }
+                    Err(error) => protocol_error(
+                        id,
+                        -32001,
+                        &format!("managed MCP authorization failed closed: {error}"),
+                    ),
+                }
             }
         } else if is_tool_request {
             match cccc_client::owned_mcp::case_peer_requires_binding(home).await {
@@ -392,7 +414,7 @@ async fn handle(
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     if matches!(method, "tools/list" | "tools/call")
-        && let Err(error) = validate_case_context(home, request, context)
+        && let Err(error) = validate_case_context(home, context)
     {
         return protocol_error(id, -32001, &error);
     }
@@ -545,23 +567,10 @@ fn legacy_non_case_authorization_for_identity(
 
 fn validate_case_context(
     home: &HomeLayout,
-    request: &Value,
     context: Option<RequestContext<'_>>,
 ) -> Result<(), String> {
-    let arguments = request
-        .get("params")
-        .and_then(Value::as_object)
-        .and_then(|params| params.get("arguments"))
-        .and_then(Value::as_object);
     let group_id = context
         .map(|context| context.group_id.to_owned())
-        .or_else(|| {
-            arguments
-                .and_then(|args| args.get("group_id"))
-                .and_then(Value::as_str)
-                .filter(|value| !value.trim().is_empty())
-                .map(str::to_owned)
-        })
         .or_else(|| match cccc_core::home::context_var("CCCC_GROUP_ID") {
             Some(value) => (!value.trim().is_empty()).then_some(value),
             None => cccc_core::active::get(home).ok().flatten(),

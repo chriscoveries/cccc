@@ -1674,6 +1674,8 @@ mod tests {
             "title":"launch provenance", "created_at":"created", "updated_at":"created"
         }))
         .expect("group");
+        let store = cccc_core::GroupStore::new(home.clone()).expect("Groups");
+        store.save(&group).expect("persist ordinary Group");
         let actor = ActorRef {
             group_id: group.group_id.clone(),
             actor_id: "member".into(),
@@ -1813,18 +1815,18 @@ mod tests {
         );
         let start = make_start("codex");
         backend.validate(&start).expect("eligible direct launch");
-        backend.reserve(&start).expect("owner binding reservation");
-        assert!(
-            backend
-                .mcp_binding_file(&actor.group_id, &actor.actor_id)
-                .is_some()
-        );
         assert_eq!(
             backend
                 .validate(&make_start("bash"))
                 .expect_err("a wrapper is not the enrolled provider route")
                 .code,
             "actor_mismatch"
+        );
+        backend.reserve(&start).expect("owner binding reservation");
+        assert!(
+            backend
+                .mcp_binding_file(&actor.group_id, &actor.actor_id)
+                .is_some()
         );
     }
 

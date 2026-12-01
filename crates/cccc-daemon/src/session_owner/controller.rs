@@ -1201,8 +1201,12 @@ mod tests {
         let default_path = home.daemon_dir().join("session-owners/default.json");
         cccc_core::fs::write_json(&default_path, &old_id).expect("write recovery fixture");
         initialize(&home).expect("initialize fixture state");
+        let group = cccc_core::GroupStore::new(home.clone())
+            .expect("GroupStore")
+            .create("Fresh owner fixture", "")
+            .expect("Group");
         let actor = ActorRef {
-            group_id: "g_fresh_owner".into(),
+            group_id: group.group_id.clone(),
             actor_id: "peer".into(),
             actor_created_at: "created".into(),
             generation: None,

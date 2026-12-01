@@ -303,7 +303,7 @@ async fn case_profile_allows_bound_inbox_and_local_reply_and_rejects_escape_requ
         &peer_auth,
         7,
         "cccc_message_send",
-        json!({"group_id":other_group.group_id,"text":"Outside policy"}),
+        json!({"group_id":group.group_id,"text":"Outside policy"}),
     )
     .await;
     assert_eq!(send["result"]["isError"], true, "{send}");
