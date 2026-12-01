@@ -40,13 +40,29 @@ impl Client {
 
     /// A read never acquires or replaces the mutating stream.
     pub(super) fn current_start_factory(&self) -> io::Result<bool> {
+        self.current_factory(false)
+    }
+
+    pub(super) fn current_case_mcp_factory(&self) -> io::Result<bool> {
+        self.current_factory(true)
+    }
+
+    fn current_factory(&self, require_case_mcp: bool) -> io::Result<bool> {
         match self.read(Request::Hello { contract: CONTRACT })? {
             Response::Hello {
                 accepting_starts,
                 build,
+                mcp_peer_classification,
+                mcp_authorization,
                 ..
-            } => Ok(accepting_starts
-                && same_execution_source(cccc_core::build_info::source_id(), &build)),
+            } => Ok(start_factory_compatible(
+                accepting_starts,
+                cccc_core::build_info::source_id(),
+                &build,
+                mcp_peer_classification,
+                mcp_authorization,
+                require_case_mcp,
+            )),
             Response::Failed { error } => Err(failure(error)),
             _ => Err(invalid_response()),
         }
@@ -394,6 +410,19 @@ impl Client {
     }
 }
 
+fn start_factory_compatible(
+    accepting_starts: bool,
+    source_id: Option<&str>,
+    build: &serde_json::Value,
+    mcp_peer_classification: u32,
+    mcp_authorization: u32,
+    require_case_mcp: bool,
+) -> bool {
+    accepting_starts
+        && same_execution_source(source_id, build)
+        && (!require_case_mcp || (mcp_authorization == 1 && mcp_peer_classification == 1))
+}
+
 /// Source identity chooses the code for a new launch, not protocol compatibility.
 fn same_execution_source(current: Option<&str>, owner: &serde_json::Value) -> bool {
     current.is_some_and(|source| {
@@ -405,7 +434,7 @@ fn same_execution_source(current: Option<&str>, owner: &serde_json::Value) -> bo
 
 #[cfg(test)]
 mod current_start_factory_tests {
-    use super::same_execution_source;
+    use super::{same_execution_source, start_factory_compatible};
     use serde_json::json;
 
     #[test]
@@ -428,6 +457,36 @@ mod current_start_factory_tests {
         assert!(!same_execution_source(
             Some(&source),
             &json!({"source_id":4})
+        ));
+    }
+
+    #[test]
+    fn case_launch_requires_owner_authorization_and_peer_classification() {
+        let source = "a".repeat(64);
+        let build = json!({"source_id":source});
+        assert!(start_factory_compatible(
+            true,
+            Some(&source),
+            &build,
+            1,
+            1,
+            false,
+        ));
+        assert!(!start_factory_compatible(
+            true,
+            Some(&source),
+            &build,
+            0,
+            0,
+            true,
+        ));
+        assert!(!start_factory_compatible(
+            true,
+            Some(&source),
+            &build,
+            1,
+            0,
+            true,
         ));
     }
 
@@ -938,6 +997,7 @@ mod control_tests {
                     accepting_starts: true,
                     mcp_registration: cccc_core::owned_mcp::REGISTRATION_API,
                     mcp_peer_classification: 1,
+                    mcp_authorization: 1,
                 },
             );
             assert!(matches!(request(&mut current), Request::Acquire { .. }));

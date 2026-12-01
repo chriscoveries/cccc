@@ -67,6 +67,7 @@ pub struct ManagedAuthorization {
     pub group_generation: String,
     pub actor_id: String,
     pub actor_created_at: String,
+    #[serde(default)]
     pub case_profile: Option<CaseMcpProfile>,
 }
 
@@ -267,6 +268,18 @@ fn invalid(message: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_owner_authorization_defaults_to_non_case() {
+        let authorization: ManagedAuthorization = serde_json::from_value(serde_json::json!({
+            "group_id": "g_legacy",
+            "group_generation": "generation-1",
+            "actor_id": "peer",
+            "actor_created_at": "created-1"
+        }))
+        .expect("legacy authorization remains readable");
+        assert_eq!(authorization.case_profile, None);
+    }
 
     #[test]
     fn binding_addresses_are_derived_from_canonical_ids_not_caller_paths() {

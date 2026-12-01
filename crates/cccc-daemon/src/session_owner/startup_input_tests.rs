@@ -64,6 +64,7 @@ fn an_unsubmitted_startup_input_retries_once_and_stays_released_after_keep() {
                 },
                 preamble: String::new(),
             },
+            false,
         )
         .expect("start held terminal")
         .terminal

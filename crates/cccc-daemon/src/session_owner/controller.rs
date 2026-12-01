@@ -246,7 +246,7 @@ pub(super) fn ensure_browser(
             }
         }
     }
-    let (client, created) = current_factory(&controller)?;
+    let (client, created) = current_factory(&controller, false)?;
     let operation = client.mutate(Mutation::BrowserEnsure { spec, programs })?;
     drop(construction);
     let result = wait_browser_operation(&client, &operation);
@@ -392,7 +392,10 @@ pub(super) fn client_for(actor: &ActorRef) -> io::Result<Arc<Client>> {
 }
 
 /// The caller holds construction through the first mutation admission.
-fn current_factory(controller: &Controller) -> io::Result<(Arc<Client>, bool)> {
+fn current_factory(
+    controller: &Controller,
+    require_case_mcp: bool,
+) -> io::Result<(Arc<Client>, bool)> {
     let home = &controller.home;
     let default_path = home.daemon_dir().join("session-owners/default.json");
     let mut owner_id: String = match cccc_core::fs::read_json(&default_path) {
@@ -411,7 +414,12 @@ fn current_factory(controller: &Controller) -> io::Result<(Arc<Client>, bool)> {
         .get(&owner_id)
         .cloned();
     let available = match existing {
-        Some(client) if client.current_start_factory()? => Some(client),
+        Some(client)
+            if client.current_start_factory()?
+                && (!require_case_mcp || client.current_case_mcp_factory()?) =>
+        {
+            Some(client)
+        }
         Some(_) => {
             // Preserve existing members on their old code; new launches use
             // this execution source. Closed factories also need a replacement.
@@ -441,6 +449,7 @@ pub(super) fn start(
     home: &HomeLayout,
     actor: ActorRef,
     launch: PreparedLaunch,
+    require_case_mcp: bool,
 ) -> io::Result<ActorSnapshot> {
     let controller = for_home(home)?;
     let _construction = controller.construction.lock().map_err(poisoned)?;
@@ -452,7 +461,12 @@ pub(super) fn start(
             "member is still registered; confirm its stop before starting it again",
         ));
     }
-    let (client, created_factory) = current_factory(&controller)?;
+    let (client, created_factory) = current_factory(&controller, require_case_mcp)?;
+    if require_case_mcp && !client.current_case_mcp_factory()? {
+        return Err(io::Error::other(
+            "case MCP requires an active session owner with authorization support",
+        ));
+    }
     // Publish and reserve its first Start before another constructor can make
     // this factory non-default and retire it as empty. Only admission is under
     // this lock; provider initialization still waits outside it.

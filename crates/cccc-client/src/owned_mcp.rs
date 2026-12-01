@@ -89,33 +89,110 @@ pub async fn register(
 pub async fn authorize(
     home: &HomeLayout,
     binding: &Binding,
-) -> io::Result<ManagedAuthorization> {
+) -> io::Result<Option<ManagedAuthorization>> {
+    use std::os::unix::fs::FileTypeExt;
     use std::time::Duration;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
     let exchange = async {
-        let socket = cccc_core::unix_socket_path::SocketPath::new(&binding.socket(home)?)?;
-        let mut stream = UnixStream::connect(&socket.path).await?;
+        binding.validate()?;
+        let socket_path = binding.socket(home)?;
+        let owner_directory = socket_path
+            .parent()
+            .ok_or_else(|| invalid("session owner socket path is invalid"))?;
+        let address_path = owner_directory.join("address.json");
+        let address_metadata = std::fs::symlink_metadata(&address_path)
+            .map_err(|_| invalid("session owner address is unavailable"))?;
+        if !address_metadata.file_type().is_file() {
+            return Err(invalid("session owner address is invalid"));
+        }
+        let address: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&address_path)
+                .map_err(|_| invalid("session owner address is unavailable"))?,
+        )
+        .map_err(|_| invalid("session owner address is invalid"))?;
+        let owner_id = address
+            .get("owner_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| invalid("session owner address is invalid"))?;
+        let instance = address
+            .get("instance")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| invalid("session owner address is invalid"))?;
+        let pid = address
+            .get("pid")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 1)
+            .ok_or_else(|| invalid("session owner address is invalid"))?;
+        if owner_id != binding.owner_id
+            || instance != binding.instance
+            || !uuid::Uuid::parse_str(instance)
+                .is_ok_and(|id| !id.is_nil() && id.simple().to_string() == instance)
+            || address.get("contract").and_then(serde_json::Value::as_u64) != Some(1)
+            || address
+                .get("socket")
+                .and_then(serde_json::Value::as_str)
+                != Some(socket_path.to_string_lossy().as_ref())
+        {
+            return Err(invalid("session owner address does not match the binding"));
+        }
+        let socket_metadata = std::fs::symlink_metadata(&socket_path)
+            .map_err(|_| invalid("session owner socket is unavailable"))?;
+        if !socket_metadata.file_type().is_socket() {
+            return Err(invalid("session owner socket is invalid"));
+        }
+        let owner_native = cccc_core::local_sessions::NativeHost::capture(pid)
+            .map_err(|_| invalid("session owner process identity is unavailable"))?;
+        let socket = cccc_core::unix_socket_path::SocketPath::new(&socket_path)?;
+        let stream = UnixStream::connect(&socket.path).await?;
         drop(socket);
+        let peer_pid = stream
+            .peer_cred()?
+            .pid()
+            .and_then(|pid| u32::try_from(pid).ok());
+        if peer_pid != Some(pid) {
+            return Err(invalid("session owner socket peer identity changed"));
+        }
+        let mut stream = BufReader::new(stream);
+        let mut hello = serde_json::to_vec(&serde_json::json!({"op":"hello","contract":1}))
+            .map_err(invalid)?;
+        hello.push(b'\n');
+        stream.get_mut().write_all(&hello).await?;
+        let hello = read_owner_frame(&mut stream).await?;
+        if hello["result"] != "hello"
+            || hello["contract"] != 1
+            || hello["instance"] != binding.instance
+            || hello["pid"] != pid
+        {
+            return Err(invalid("session owner identity or contract changed"));
+        }
+        if !owner_native.alive() {
+            return Err(invalid("session owner process identity changed"));
+        }
+        let authorization_api = match hello.get("mcp_authorization") {
+            None => 0,
+            Some(value) => value
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| invalid("session owner authorization capability is invalid"))?,
+        };
+        if authorization_api == 0 {
+            return Ok(None);
+        }
+        if authorization_api != 1 {
+            return Err(invalid("session owner authorization capability is unsupported"));
+        }
         let mut request = serde_json::to_vec(&RegistrationRequest::McpAuthorize {
             instance: binding.instance.clone(),
             launch_id: binding.launch_id.clone(),
         })
         .map_err(invalid)?;
         request.push(b'\n');
-        stream.write_all(&request).await?;
-        let mut frame = Vec::new();
-        BufReader::new(stream)
-            .take(MAX_RESPONSE_BYTES + 1)
-            .read_until(b'\n', &mut frame)
-            .await?;
-        if frame.len() as u64 > MAX_RESPONSE_BYTES || frame.last() != Some(&b'\n') {
-            return Err(invalid(
-                "session owner authorization response is incomplete or too large",
-            ));
-        }
-        match serde_json::from_slice::<RegistrationResponse>(&frame).map_err(invalid)? {
+        stream.get_mut().write_all(&request).await?;
+        let response = read_owner_frame(&mut stream).await?;
+        match serde_json::from_value::<RegistrationResponse>(response).map_err(invalid)? {
             RegistrationResponse::McpAuthorized {
                 registration,
                 instance,
@@ -125,7 +202,7 @@ pub async fn authorize(
                 && instance == binding.instance
                 && launch_id == binding.launch_id =>
             {
-                Ok(authorization)
+                Ok(Some(authorization))
             }
             RegistrationResponse::McpAuthorized { .. } => Err(invalid(
                 "session owner authorized another MCP binding",
@@ -305,7 +382,6 @@ pub async fn case_peer_requires_binding(home: &HomeLayout) -> io::Result<bool> {
             }
             Ok(Some(true)) => matched = true,
             Ok(Some(false)) | Ok(None) => {}
-            Err(_error) if !owner_native.alive() => continue,
             Err(error) => return Err(error),
         }
     }
@@ -341,19 +417,19 @@ pub async fn register(
 }
 
 #[cfg(not(unix))]
+pub async fn case_peer_requires_binding(_home: &HomeLayout) -> io::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(not(unix))]
 pub async fn authorize(
     _home: &HomeLayout,
     _binding: &Binding,
-) -> io::Result<ManagedAuthorization> {
+) -> io::Result<Option<ManagedAuthorization>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "managed MCP authorization requires a Unix session owner",
     ))
-}
-
-#[cfg(not(unix))]
-pub async fn case_peer_requires_binding(_home: &HomeLayout) -> io::Result<bool> {
-    Ok(false)
 }
 
 #[cfg(unix)]

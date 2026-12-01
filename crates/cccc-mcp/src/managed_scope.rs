@@ -49,6 +49,49 @@ pub(crate) fn restrict_catalog(
     }
 }
 
+pub(crate) fn filter_local_inbox_projection(
+    result: &mut Value,
+    group_id: &str,
+) -> Result<(), String> {
+    let payload = result
+        .get_mut("structuredContent")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| "case inbox response has no structured payload".to_owned())?;
+    let messages = payload
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "case inbox response has no message list".to_owned())?;
+    messages.retain(|message| {
+        message.get("group_id").and_then(Value::as_str) == Some(group_id)
+            && message.get("kind").and_then(Value::as_str) == Some("chat.message")
+            && !message
+                .get("by")
+                .and_then(Value::as_str)
+                .is_some_and(|by| by.starts_with("connect:"))
+            && ![
+                "connect_message",
+                "src_group_id",
+                "src_event_id",
+                "dst_group_id",
+                "dst_to",
+                "dst_reply_to",
+            ]
+            .iter()
+            .any(|key| message.pointer(&format!("/data/{key}")).is_some())
+    });
+    let rendered = serde_json::to_string_pretty(payload)
+        .map_err(|_| "case inbox response could not be encoded".to_owned())?;
+    if let Some(text) = result
+        .get_mut("content")
+        .and_then(Value::as_array_mut)
+        .and_then(|content| content.first_mut())
+        .and_then(|block| block.get_mut("text"))
+    {
+        *text = rendered.into();
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_context(
     authorization: &ManagedAuthorization,
     group: &GroupDoc,

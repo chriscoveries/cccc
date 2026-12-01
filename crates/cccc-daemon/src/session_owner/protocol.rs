@@ -3,6 +3,10 @@ use cccc_core::GroupDoc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 pub(super) const CONTRACT: u32 = 1;
 pub(super) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -228,10 +232,12 @@ pub(super) enum Response {
         pid: u32,
         build: Value,
         accepting_starts: bool,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_zero")]
         mcp_registration: u32,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_zero")]
         mcp_peer_classification: u32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        mcp_authorization: u32,
     },
     McpRegistered {
         registration: u32,

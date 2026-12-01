@@ -160,6 +160,7 @@ async fn run_stdio_loop(
     let mut codex_client = false;
     let owned_binding = std::env::var_os(cccc_core::owned_mcp::BINDING_FILE_ENV);
     let mut registration_attempted = owned_binding.is_none();
+    let mut registration_succeeded = owned_binding.is_none();
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     let mut output = tokio::io::stdout();
     while let Some(line) = input.next_line().await? {
@@ -182,10 +183,13 @@ async fn run_stdio_loop(
             continue;
         }
         if !registration_attempted {
-            if let Err(error) = owned_registration::register(home, owned_binding.as_deref()).await {
-                cccc_runtime::diagnostic(format_args!(
-                    "[cccc] tool-process observation unavailable: {error}"
-                ));
+            match owned_registration::register(home, owned_binding.as_deref()).await {
+                Ok(()) => registration_succeeded = true,
+                Err(error) => {
+                    cccc_runtime::diagnostic(format_args!(
+                        "[cccc] tool-process observation unavailable: {error}"
+                    ));
+                }
             }
             registration_attempted = true;
         }
@@ -205,7 +209,7 @@ async fn run_stdio_loop(
                 Some("tools/list" | "tools/call")
             )
         }) {
-            match authorize_managed_mcp(home, binding_file).await {
+            match authorize_managed_mcp(home, binding_file, registration_succeeded).await {
                 Ok(authorization) => {
                     handle(
                         home,
@@ -442,7 +446,20 @@ async fn handle(
             return match router::call_with_context(home, client, name, arguments, context, false)
                 .await
             {
-                Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+                Ok(mut result) => {
+                    if name == "cccc_inbox_read"
+                        && let Some(authorization) = context.and_then(|context| context.managed)
+                        && authorization.case_profile.is_some()
+                        && result.get("isError").and_then(Value::as_bool) != Some(true)
+                        && let Err(error) = managed_scope::filter_local_inbox_projection(
+                            &mut result,
+                            &authorization.group_id,
+                        )
+                    {
+                        return protocol_error(id, -32001, &error);
+                    }
+                    json!({"jsonrpc":"2.0","id":id,"result":result})
+                }
                 Err(error) => {
                     json!({"jsonrpc":"2.0","id":id,"result":tool_error_result(&error)})
                 }
@@ -457,17 +474,78 @@ async fn handle(
 async fn authorize_managed_mcp(
     home: &HomeLayout,
     binding_file: &std::ffi::OsStr,
+    registration_succeeded: bool,
 ) -> Result<ManagedAuthorization, String> {
     let binding = Binding::read_file(std::path::Path::new(binding_file))
         .map_err(|_| "the controlled binding is unavailable".to_owned())?;
     let authorization = cccc_client::owned_mcp::authorize(home, &binding)
         .await
         .map_err(|_| "the active session owner did not confirm this MCP process".to_owned())?;
+    let Some(authorization) = authorization else {
+        if !registration_succeeded {
+            return Err("the older session owner did not register this MCP process".into());
+        }
+        return legacy_non_case_authorization(home, binding_file);
+    };
     let group = cccc_core::GroupStore::new(home.clone())
         .and_then(|store| store.load(&authorization.group_id))
         .map_err(|_| "the bound Group is unavailable".to_owned())?;
     managed_scope::validate_context(&authorization, &group)?;
     Ok(authorization)
+}
+
+fn legacy_non_case_authorization(
+    home: &HomeLayout,
+    binding_file: &std::ffi::OsStr,
+) -> Result<ManagedAuthorization, String> {
+    let group_id = cccc_core::home::context_var("CCCC_GROUP_ID")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "the older session owner requires a host Group context".to_owned())?;
+    let actor_id = cccc_core::home::context_var("CCCC_ACTOR_ID")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "the older session owner requires a host Actor context".to_owned())?;
+    legacy_non_case_authorization_for_identity(home, binding_file, &group_id, &actor_id)
+}
+
+fn legacy_non_case_authorization_for_identity(
+    home: &HomeLayout,
+    binding_file: &std::ffi::OsStr,
+    group_id: &str,
+    actor_id: &str,
+) -> Result<ManagedAuthorization, String> {
+    let store = cccc_core::GroupStore::new(home.clone())
+        .map_err(|_| "the bound Group is unavailable".to_owned())?;
+    let group = store
+        .load(&group_id)
+        .map_err(|_| "the bound Group is unavailable".to_owned())?;
+    if managed_scope::context_profile_from_group(&group)?.is_some() {
+        return Err("case MCP requires an owner with active authorization support".into());
+    }
+    let actor = group
+        .actors
+        .iter()
+        .find(|actor| actor.id == actor_id && actor.enabled)
+        .ok_or_else(|| "the host Actor is no longer active in the bound Group".to_owned())?;
+    if cccc_core::actors::effective_role(&group, &actor.id).is_none() {
+        return Err("the host Actor has no current role in the bound Group".into());
+    }
+    let expected_binding = cccc_core::owned_mcp::binding_file(
+        home,
+        &group,
+        actor_id,
+        &actor.created_at,
+    )
+    .map_err(|_| "the bound Actor identity is unavailable".to_owned())?;
+    if std::path::Path::new(binding_file) != expected_binding {
+        return Err("the older session owner binding does not match the host Actor".into());
+    }
+    Ok(ManagedAuthorization {
+        group_id: group.group_id.clone(),
+        group_generation: group.generation.clone(),
+        actor_id: actor.id.clone(),
+        actor_created_at: actor.created_at.clone(),
+        case_profile: None,
+    })
 }
 
 fn validate_case_context(

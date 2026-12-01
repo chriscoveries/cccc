@@ -2,6 +2,56 @@ use cccc_core::owned_mcp::{CASE_MCP_PROFILE_KEY, CaseMcpProfile, ManagedAuthoriz
 use cccc_core::{GroupDoc, GroupStore, HomeLayout};
 use serde_json::{Value, json};
 
+#[test]
+fn legacy_owner_fallback_is_bound_to_a_current_non_case_actor() {
+    let temp = tempfile::tempdir().expect("temporary home");
+    let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+    let store = GroupStore::new(home.clone()).expect("Groups");
+    let mut group = store.create("Legacy owner fixture", "").expect("Group");
+    let actor = cccc_contracts::Actor::new("legacy-peer");
+    cccc_core::actors::add(&mut group, actor.clone()).expect("Actor");
+    store.save(&group).expect("save Group");
+    let binding = cccc_core::owned_mcp::binding_file(
+        &home,
+        &group,
+        &actor.id,
+        &actor.created_at,
+    )
+    .expect("host binding path");
+
+    let authorization = crate::legacy_non_case_authorization_for_identity(
+        &home,
+        binding.as_os_str(),
+        &group.group_id,
+        &actor.id,
+    )
+    .expect("legacy owner keeps ordinary actor context");
+    assert_eq!(authorization.case_profile, None);
+    assert_eq!(authorization.group_id, group.group_id);
+    assert_eq!(authorization.actor_id, actor.id);
+
+    group = store
+        .update_mcp_case_profile(
+            &group.group_id,
+            Some(CaseMcpProfile::INBOX_REPLY_V1),
+        )
+        .expect("enroll case profile");
+    let case_binding = cccc_core::owned_mcp::binding_file(
+        &home,
+        &group,
+        &actor.id,
+        &actor.created_at,
+    )
+    .expect("case binding path");
+    assert!(crate::legacy_non_case_authorization_for_identity(
+        &home,
+        case_binding.as_os_str(),
+        &group.group_id,
+        &actor.id,
+    )
+    .is_err());
+}
+
 fn authorization(group: &GroupDoc, actor_id: &str) -> ManagedAuthorization {
     let actor = group
         .actors
@@ -191,9 +241,19 @@ async fn case_profile_allows_bound_inbox_and_local_reply_and_rejects_escape_requ
 
     let inbox = managed_call(&home, &peer_auth, 2, "cccc_inbox_read", json!({})).await;
     assert_ne!(inbox["result"]["isError"], true, "{inbox}");
+    let visible_messages = inbox["result"]["structuredContent"]["messages"]
+        .as_array()
+        .expect("case inbox message list");
+    assert_eq!(visible_messages.len(), 1, "Connect events stay out of case MCP");
     assert_eq!(
-        inbox["result"]["structuredContent"]["messages"][0]["id"],
+        visible_messages[0]["id"],
         local_target_id
+    );
+    assert_eq!(
+        inbox["result"]["structuredContent"]["cursor"]["event_id"],
+        cccc_core::inbox::cursor(&home, &group.group_id, "case-peer")
+            .expect("read case cursor")
+            .expect("consumed inbox cursor")
     );
 
     let reply = managed_call(

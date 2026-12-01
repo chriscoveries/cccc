@@ -397,6 +397,7 @@ async fn connection(stream: UnixStream, service: Arc<Service>) -> io::Result<()>
                         accepting_starts: service.backend.accepting_starts(),
                         mcp_registration: cccc_core::owned_mcp::REGISTRATION_API,
                         mcp_peer_classification: 1,
+                        mcp_authorization: 1,
                     }
                 }
             }
@@ -687,16 +688,17 @@ mod tests {
             Paths::new(&home, &uuid::Uuid::new_v4().simple().to_string()).expect("owner paths");
         paths.initialize().expect("initialize owner directory");
         let address = Address {
-            owner_id: paths.owner_id,
+            owner_id: paths.owner_id.clone(),
             instance: uuid::Uuid::new_v4().simple().to_string(),
             contract: CONTRACT,
             pid: std::process::id(),
-            socket: paths.socket,
+            socket: paths.socket.clone(),
         };
         let listener = {
             let socket = SocketPath::new(&address.socket).expect("short socket alias");
             UnixListener::bind(&socket.path).expect("bind owner endpoint")
         };
+        cccc_core::fs::write_json(&paths.address, &address).expect("publish owner address");
         let backend = Arc::new(Backend::with_owner(
             home.clone(),
             address.owner_id.clone(),
@@ -791,6 +793,7 @@ mod tests {
             .expect("registration succeeds without a daemon");
         let authorization = cccc_client::owned_mcp::authorize(&home, &binding)
             .await
+            .expect("owner authorization exchange")
             .expect("owner confirms registered process");
         assert_eq!(authorization.group_id, identity.group_id);
         assert_eq!(authorization.actor_id, identity.actor_id);

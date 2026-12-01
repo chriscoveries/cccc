@@ -56,12 +56,21 @@ cccc group start --group <group-id>
 ```
 
 The profile gives each current foreman or peer only `cccc_inbox_read` and
-`cccc_message_reply`. Each CCCC MCP process must register with the live session
+`cccc_message_reply`. `cccc_inbox_read` projects only local messages from the
+enrolled Group's own ledger; Connect and cross-Group provenance is omitted. Its
+cursor still follows the daemon's normal consume boundary, including any
+filtered external delivery, so operators who need those messages to remain
+unread must disable incoming external routing for the case Group. The tool
+never queries another Group. Each CCCC MCP process must register with the live session
 owner, which checks its active launch binding for every tool request. A binding
 file is only a locator; it does not supply the Group or Actor authority. The
 owner also verifies the MCP process is a live descendant of that Actor's
 registered Custom PTY at registration and authorization time. If the owner
 cannot verify the active PTY or process ancestry, case MCP access fails closed.
+Enrollment starts only under a session owner that advertises both case
+authorization and missing-binding peer classification; older owners can keep
+ordinary PTYs but cannot host an enrolled case Actor. The ordinary non-case MCP
+path remains available with a verified legacy owner registration.
 Replies must target a current same-Group message addressed to that Actor. The
 server rejects caller-selected recipients, cross-Group routes, and
 Connect-relayed events. An Actor without an active owner binding cannot use
