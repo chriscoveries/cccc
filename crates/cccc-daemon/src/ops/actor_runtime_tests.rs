@@ -498,7 +498,7 @@ fn wait_for_condition(description: &str, mut ready: impl FnMut() -> bool) {
 #[cfg(target_os = "linux")]
 fn existing_receipt(store: &GroupStore, group_id: &str) -> Option<serde_json::Value> {
     cccc_core::fs::read_json(
-        store
+        &store
             .state_dir(group_id)
             .expect("state")
             .join("runtime_sessions/peer1.json"),
