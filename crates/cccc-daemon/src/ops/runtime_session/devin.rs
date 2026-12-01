@@ -46,6 +46,10 @@ fn provider_index(command: &[String]) -> Option<usize> {
         if part == "--" {
             return None;
         }
+        // A wrapper assignment can end in a path component named "devin".
+        if index > 0 && part.contains('=') {
+            continue;
+        }
         let name = Path::new(part).file_name().and_then(|name| name.to_str())?;
         let name = name.strip_suffix(".exe").unwrap_or(name);
         if name == "devin" || name.ends_with("-devin") {
@@ -194,6 +198,7 @@ fn identity_fingerprint(environment: &BTreeMap<String, String>) -> String {
     let effective = [
         "DEVIN_SESSIONS_DIR",
         "DEVIN_SESSION_STORE",
+        "DEVIN_MODEL",
         "HOME",
         "USERPROFILE",
         "XDG_DATA_HOME",
@@ -479,6 +484,22 @@ mod tests {
                 "sudo",
                 "-n",
                 "/opt/bin/managed-devin",
+                "list",
+                "--format",
+                "json"
+            ]
+        );
+        let environment = vec![
+            "env".into(),
+            "DEVIN_SESSIONS_DIR=/store/devin".into(),
+            "devin".into(),
+        ];
+        assert_eq!(
+            probe(&environment).expect("environment probe").command(),
+            [
+                "env",
+                "DEVIN_SESSIONS_DIR=/store/devin",
+                "devin",
                 "list",
                 "--format",
                 "json"
