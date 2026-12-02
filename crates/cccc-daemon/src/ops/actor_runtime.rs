@@ -342,6 +342,29 @@ fn start(home: &HomeLayout, group: &GroupDoc, actor: &Actor) -> Result<SessionSt
     let mut env = environment::launch_env(home, group, &actor);
     super::runtime_mcp::prepare(home, actor.runtime, &command, &cwd, &mut env)?;
     super::runtime_mcp::inject_pty_arguments(actor.runtime, &mut command, &mut env)?;
+    let devin_receipt_command = (actor.runtime == ActorRuntime::Devin).then(|| command.clone());
+    let devin_override = actor.runtime == ActorRuntime::Devin
+        && super::runtime_session::devin::has_resume_override(&command);
+    let devin_resumed = if actor.runtime == ActorRuntime::Devin && !devin_override {
+        match super::runtime_session::devin::prepare_managed(
+            home,
+            &group.group_id,
+            &actor.id,
+            &cwd,
+            &command,
+            &env,
+        )
+        .map_err(launch_error)?
+        {
+            Some(session_id) => {
+                super::runtime_session::devin::inject_resume(&mut command, &session_id);
+                true
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
     // Only the PTY registry reads these host-owned attribution fields. Managed
     // providers capture their workspace directly; changing their environment
     // would invalidate otherwise compatible persisted conversation receipts.
@@ -358,6 +381,22 @@ fn start(home: &HomeLayout, group: &GroupDoc, actor: &Actor) -> Result<SessionSt
     let _start_permit = crate::runtime_start_gate::permit(home)
         .map_err(|message| OpError::new("runtime_shutting_down", message))?;
     let command = cccc_runtime::resolve_command_executable(&command, &env);
+    let devin_probe = if actor.runtime == ActorRuntime::Devin && !devin_resumed && !devin_override {
+        super::runtime_session::devin::probe(&command)
+    } else {
+        None
+    };
+    let devin_baseline = devin_probe.as_ref().and_then(|probe| {
+        super::runtime_session::devin::capture_baseline(probe, &cwd, &env)
+            .map_err(|error| {
+                tracing::warn!(%error, group_id=%group.group_id, actor_id=%actor.id, "Devin session baseline probe failed");
+                error
+            })
+            .ok()
+    });
+    let devin_started_epoch = super::runtime_session::devin::unix_epoch_now();
+    let devin_capture_cwd = cwd.clone();
+    let devin_capture_env = env.clone();
     let history =
         terminal_history::config(home, &group.group_id, &actor.id).map_err(OpError::io)?;
     // Read before the launch: a change made while the runtime starts is then
@@ -394,6 +433,25 @@ fn start(home: &HomeLayout, group: &GroupDoc, actor: &Actor) -> Result<SessionSt
             &actor,
             &pty_instruction_session(&status),
             snapshot,
+        );
+    }
+    if actor.runtime == ActorRuntime::Devin
+        && !devin_resumed
+        && !devin_override
+        && let (Some(command), Some(probe), Some(baseline)) =
+            (devin_receipt_command, devin_probe, devin_baseline)
+    {
+        super::runtime_session::devin::capture_fresh(
+            home.clone(),
+            group.group_id.clone(),
+            actor.id.clone(),
+            &devin_capture_cwd,
+            command,
+            devin_capture_env,
+            probe,
+            baseline,
+            devin_started_epoch,
+            status.started_at.clone(),
         );
     }
     Ok(status)
