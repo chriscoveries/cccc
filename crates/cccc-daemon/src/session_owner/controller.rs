@@ -2014,6 +2014,25 @@ mod tests {
         }
     }
 
+    // The socket is unlinked before the owner finishes exiting, and a
+    // half-dead owner is rediscovered as live-but-unreachable. The instance
+    // lock's release is the proof that the process is really gone.
+    fn wait_owner_exited(home: &HomeLayout, owner_id: &str) {
+        let paths = Paths::new(home, owner_id).expect("fixture owner paths");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while paths.address.exists()
+            || cccc_core::fs::try_exclusive_lock(&paths.lock)
+                .expect("fixture owner lock")
+                .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fixture owner must exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn with_unreachable_owner(home: &HomeLayout, check: impl FnOnce(&str)) {
         home.initialize().expect("initialize fixture home");
         let _home = cccc_core::fs::try_exclusive_lock(&home.daemon_dir().join("ccccd.lock"))
@@ -2022,15 +2041,7 @@ mod tests {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let client = Arc::new(client::start(home, &id).expect("start fixture owner"));
         client.retire().expect("retire empty owner");
-        let path = Paths::new(home, &id).expect("fixture owner paths").address;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while path.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "fixture owner must exit"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_owner_exited(home, &id);
         initialize(home).expect("install fixture controller");
         struct RemoveController(PathBuf);
         impl Drop for RemoveController {
@@ -2208,10 +2219,7 @@ mod tests {
         let old_address = Paths::new(&home, &old_id)
             .expect("resolve old owner")
             .address;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while old_address.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_owner_exited(&home, &old_id);
         assert!(
             !old_address.exists(),
             "a confirmed empty old factory retires"
@@ -2246,12 +2254,7 @@ mod tests {
                 .expect("start session owner"),
         );
         first.retire().expect("retire empty owner");
-        let first_path = Paths::new(&home, &first.address.owner_id).expect("resolve owner paths");
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while first_path.address.exists() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_owner_exited(&home, &first.address.owner_id);
         initialize(&home).expect("initialize fixture state");
         let controller = for_home(&home).expect("registered home controller");
         controller
