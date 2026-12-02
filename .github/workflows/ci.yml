@@ -294,9 +294,26 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Free hosted-runner disk for the test build
+        run: |
+          # The ubuntu-latest image leaves little headroom once its bundled
+          # software is counted; the full-workspace test build does not fit
+          # in what remains. None of these are used by any step in this job
+          # (Node is installed by setup-node later, Python is the system one).
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/.ghcup
+          sudo rm -rf /opt/cabal
+          sudo rm -rf /usr/share/swift
+          sudo rm -rf /opt/microsoft
+          sudo rm -rf /opt/google/chrome
+          sudo rm -rf /usr/local/share/vcpkg
+          df -h /
       - name: Check Rust formatting
         run: cargo fmt --all --check
       - name: Lint Rust workspace
+        env:
+          CARGO_INCREMENTAL: "0"
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test installer and release assets
         run: |
@@ -310,6 +327,10 @@ jobs:
         env:
           # Real-Chrome fixtures run nightly; any that reach PR CI fail loudly.
           CCCC_TEST_FORBID_REAL_CHROME: "1"
+          # A fresh hosted runner has nothing to reuse across cargo
+          # invocations, and incremental artifacts are a large share of the
+          # target directory on a cold full-workspace build.
+          CARGO_INCREMENTAL: "0"
         run: |
           # One build for the whole workspace: selecting a single package
           # resolves dependency features differently and recompiles the
@@ -318,6 +339,8 @@ jobs:
           # tests, which run serially in the next step.
           cargo nextest run --workspace --locked --profile ci
       - name: Test combined daemon and Web process lifecycle serially
+        env:
+          CARGO_INCREMENTAL: "0"
         run: >-
           cargo test --package cccc --test integration --locked
           daemon_self_launch:: -- --test-threads=1
@@ -330,6 +353,7 @@ jobs:
       - name: Verify native sessions without external model access
         timeout-minutes: 5
         env:
+          CARGO_INCREMENTAL: "0"
           CCCC_LAUNCHER_PATH: ${{ github.workspace }}/target/debug/cccc
           CCCC_CODEX_EMPTY_LIVE: "1"
           CCCC_CLAUDE_EMPTY_LIVE: "1"
