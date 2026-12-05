@@ -20,6 +20,153 @@ fn success(home: &HomeLayout, op: &str, args: Value) -> Value {
 }
 
 #[test]
+fn actor_launch_directory_keeps_same_origin_checkouts_distinct() {
+    let temp = tempfile::tempdir().expect("fixture");
+    let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+    let store = GroupStore::new(home.clone()).expect("store");
+    let group = store.create("lane workspace", "").expect("group");
+    let paths = ["shared", "standing", "unrelated"].map(|name| {
+        let path = temp.path().join(name);
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .arg(&path)
+                .status()
+                .expect("git init")
+                .success()
+        );
+        let origin = if name == "unrelated" {
+            "https://example.invalid/another.git"
+        } else {
+            "https://example.invalid/project.git"
+        };
+        assert!(
+            std::process::Command::new("git")
+                .args(["remote", "add", "origin", origin])
+                .current_dir(&path)
+                .status()
+                .expect("git remote")
+                .success()
+        );
+        path.canonicalize().expect("canonical fixture root")
+    });
+    let [shared, standing, unrelated] = paths;
+    let project = scope::detect(&shared).expect("project");
+    group_scope::attach(&store, &group.group_id, project.clone()).expect("attach");
+    for actor in ["lane", "peer"] {
+        success(
+            &home,
+            "actor_add",
+            json!({"group_id":group.group_id,"actor_id":actor,"runtime":"custom",
+                   "command":["/bin/cat"],"enabled":false,"by":"user"}),
+        );
+    }
+    let before = store.load(&group.group_id).expect("group before");
+    let rejected = call(
+        &home,
+        "actor_update",
+        json!({"group_id":group.group_id,"actor_id":"lane","patch":{"launch_cwd":unrelated},"by":"user"}),
+    );
+    assert_eq!(
+        rejected.error.expect("different project refused").code,
+        "invalid_launch_cwd"
+    );
+    success(
+        &home,
+        "actor_update",
+        json!({"group_id":group.group_id,"actor_id":"lane","patch":{"launch_cwd":standing},"by":"user"}),
+    );
+    let after = store.load(&group.group_id).expect("group after");
+    assert_eq!(after.active_scope_key, before.active_scope_key);
+    assert_eq!(after.scopes, before.scopes);
+    let listed = success(
+        &home,
+        "actor_list",
+        json!({"group_id":group.group_id,"by":"user"}),
+    );
+    for (actor, expected) in [("lane", &standing), ("peer", &shared)] {
+        let row = listed["actors"]
+            .as_array()
+            .expect("actors")
+            .iter()
+            .find(|row| row["id"] == actor)
+            .expect("actor");
+        assert_eq!(row["effective_scope"]["scope_key"], project.scope_key);
+        assert_eq!(
+            row["effective_scope"]["path"],
+            json!(cccc_runtime::compatible_path(expected))
+        );
+    }
+    let clear = || {
+        success(
+            &home,
+            "actor_update",
+            json!({"group_id":group.group_id,"actor_id":"lane","patch":{"launch_cwd":""},"by":"user"}),
+        )
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let lifecycle = |operation: &str, actor: &str| {
+            success(
+                &home,
+                operation,
+                json!({"group_id":group.group_id,"actor_id":actor,"by":"user"}),
+            );
+        };
+        let check_process = |actor: &str, cwd: &std::path::Path| {
+            let listed = success(
+                &home,
+                "actor_list",
+                json!({"group_id":group.group_id,"by":"user"}),
+            );
+            let row = listed["actors"]
+                .as_array()
+                .expect("actors")
+                .iter()
+                .find(|row| row["id"] == actor)
+                .expect("actor");
+            let pid = row["pid"].as_u64().expect("running actor pid");
+            assert_eq!(row["effective_scope"]["path"], json!(cwd));
+            let actual = std::fs::read_link(format!("/proc/{pid}/cwd")).expect("actor cwd");
+            assert_eq!(actual, cwd);
+            pid
+        };
+        let checked = std::panic::catch_unwind(|| {
+            lifecycle("actor_start", "peer");
+            lifecycle("actor_start", "lane");
+            let peer_pid = check_process("peer", &shared);
+            let lane_pid = check_process("lane", &standing);
+            clear();
+            assert_eq!(check_process("lane", &standing), lane_pid);
+            lifecycle("actor_restart", "lane");
+            check_process("lane", &shared);
+            assert_eq!(check_process("peer", &shared), peer_pid);
+        });
+        for actor in ["lane", "peer"] {
+            let _ = call(
+                &home,
+                "actor_stop",
+                json!({"group_id":group.group_id,"actor_id":actor,"by":"user"}),
+            );
+        }
+        if let Err(failure) = checked {
+            std::panic::resume_unwind(failure);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    clear();
+    let restored = store
+        .load(&group.group_id)
+        .expect("cleared launch directory");
+    assert!(
+        restored
+            .actors
+            .iter()
+            .all(|actor| actor.launch_cwd.is_empty())
+    );
+}
+
+#[test]
 fn nonactivating_attach_preserves_all_defaults_and_supports_actor_pins() {
     let temp = tempfile::tempdir().expect("fixture");
     let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
