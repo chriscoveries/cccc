@@ -57,7 +57,8 @@ fn actor_launch_directory_keeps_same_origin_checkouts_distinct() {
         success(
             &home,
             "actor_add",
-            json!({"group_id":group.group_id,"actor_id":actor,"enabled":false,"by":"user"}),
+            json!({"group_id":group.group_id,"actor_id":actor,"runtime":"custom",
+                   "command":["/bin/cat"],"enabled":false,"by":"user"}),
         );
     }
     let before = store.load(&group.group_id).expect("group before");
@@ -96,11 +97,64 @@ fn actor_launch_directory_keeps_same_origin_checkouts_distinct() {
             json!(cccc_runtime::compatible_path(expected))
         );
     }
-    success(
-        &home,
-        "actor_update",
-        json!({"group_id":group.group_id,"actor_id":"lane","patch":{"launch_cwd":""},"by":"user"}),
-    );
+    let clear = || {
+        success(
+            &home,
+            "actor_update",
+            json!({"group_id":group.group_id,"actor_id":"lane","patch":{"launch_cwd":""},"by":"user"}),
+        )
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let lifecycle = |operation: &str, actor: &str| {
+            success(
+                &home,
+                operation,
+                json!({"group_id":group.group_id,"actor_id":actor,"by":"user"}),
+            );
+        };
+        let check_process = |actor: &str, cwd: &std::path::Path| {
+            let listed = success(
+                &home,
+                "actor_list",
+                json!({"group_id":group.group_id,"by":"user"}),
+            );
+            let row = listed["actors"]
+                .as_array()
+                .expect("actors")
+                .iter()
+                .find(|row| row["id"] == actor)
+                .expect("actor");
+            let pid = row["pid"].as_u64().expect("running actor pid");
+            assert_eq!(row["effective_scope"]["path"], json!(cwd));
+            let actual = std::fs::read_link(format!("/proc/{pid}/cwd")).expect("actor cwd");
+            assert_eq!(actual, cwd);
+            pid
+        };
+        let checked = std::panic::catch_unwind(|| {
+            lifecycle("actor_start", "peer");
+            lifecycle("actor_start", "lane");
+            let peer_pid = check_process("peer", &shared);
+            let lane_pid = check_process("lane", &standing);
+            clear();
+            assert_eq!(check_process("lane", &standing), lane_pid);
+            lifecycle("actor_restart", "lane");
+            check_process("lane", &shared);
+            assert_eq!(check_process("peer", &shared), peer_pid);
+        });
+        for actor in ["lane", "peer"] {
+            let _ = call(
+                &home,
+                "actor_stop",
+                json!({"group_id":group.group_id,"actor_id":actor,"by":"user"}),
+            );
+        }
+        if let Err(failure) = checked {
+            std::panic::resume_unwind(failure);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    clear();
     let restored = store
         .load(&group.group_id)
         .expect("cleared launch directory");
