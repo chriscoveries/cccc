@@ -178,4 +178,14 @@ async fn completion_only_releases_its_own_session_admission() {
         token().is_some(),
         "early completion matches the later receipt"
     );
+    let retry = Event::new("chat.message", "g_notice");
+    assert!(
+        session
+            .admit_batch(&[retry], |sequence| {
+                session.record_replayed_admission(sequence);
+                BatchSubmission::Accepted(None)
+            })
+            .is_accepted()
+    );
+    assert!(token().is_some(), "a settled replay owns no new turn");
 }
