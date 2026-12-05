@@ -151,6 +151,13 @@ impl Session {
         }
     }
 
+    pub(super) fn record_replayed_admission(&self, sequence: u64) {
+        if let Ok(mut gate) = self.turn_cut.lock() {
+            // The original admission owns the turn, including its settlement.
+            gate.pending.remove(&sequence);
+        }
+    }
+
     pub(super) fn record_completed_turn(&self, turn: &str) {
         if let Ok(mut gate) = self.turn_cut.lock() {
             gate.settled(turn);

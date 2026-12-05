@@ -808,7 +808,7 @@ fn submit_prepared_admitted(
                         if item.managed.runtime() == cccc_contracts::ActorRuntime::Opencode {
                             item.managed.submit_bound_opencode(item.managed.generation(), &id, prepared).await.map(|()| None)
                         } else {
-                            item.managed.start_turn(item.managed.generation(), &id, prepared).await.map(Some)
+                            item.managed.start_turn_with_admission(item.managed.generation(), &id, prepared).await.map(Some)
                         }
                     } => result,
                     _ = async {
@@ -822,8 +822,12 @@ fn submit_prepared_admitted(
                 }
             }) {
                 Ok(receipt) => {
-                    if let Some(receipt) = receipt {
-                        item.record_admitted_turn(sequence, &receipt.turn_id);
+                    if let Some((receipt, newly_started)) = receipt {
+                        if newly_started {
+                            item.record_admitted_turn(sequence, &receipt.turn_id);
+                        } else {
+                            item.record_replayed_admission(sequence);
+                        }
                     }
                     outcome = BatchSubmission::Accepted(Some(DeliveryEvidence::ChannelAccepted));
                     true
