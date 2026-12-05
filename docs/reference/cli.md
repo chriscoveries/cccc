@@ -307,6 +307,7 @@ cccc actor start <actor_id>        # Start actor
 cccc actor stop <actor_id>         # Stop actor
 cccc actor restart <actor_id>      # Restart actor
 cccc actor new-session <actor_id>  # Restart actor on a new session
+cccc actor new-session <actor_id> --if-idle-at <idle_turn_generation>
 cccc actor remove <actor_id>       # Remove actor
 cccc actor update <actor_id> --scope /path/to/project
 cccc actor update <actor_id> --launch-cwd /path/to/standing-checkout
@@ -331,6 +332,11 @@ A user can set `--launch-cwd` to an absolute, canonical checkout root whose Git
 origin matches the selected project. The next local launch uses that path and
 keeps the existing Group scope and project key. A running session retains its
 original workspace until restarted. Pass an empty value to clear the setting.
+
+For automated cuts, use the `idle_turn_generation` field from `cccc actor list`.
+The conditional cut refuses if delivery has entered the old session, its turn
+generation has changed, or authoritative idle state is unavailable. A missing
+or null field means the caller should skip that actor.
 
 ## Message Commands
 

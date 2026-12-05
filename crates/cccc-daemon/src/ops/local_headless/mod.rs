@@ -28,7 +28,7 @@ pub(crate) use events::{
 pub(crate) use notice_gate::held_batch;
 pub(crate) use supervisor::submit_prepared;
 pub(crate) use supervisor::{
-    cancel_turn, respond_interaction, respond_permission, structured_state,
+    cancel_turn, respond_interaction, respond_permission, stop_if_idle, structured_state,
 };
 pub(crate) use supervisor::{
     pauses_after_confirmation, registered_generation, registered_running, registered_workspace,
@@ -287,6 +287,7 @@ struct Session {
     stop_lock: Mutex<()>,
     startup_prompt: Mutex<Option<String>>,
     active_turn: Mutex<Option<ActiveTurn>>,
+    turn_cut: Mutex<notice_gate::TurnCut>,
     /// Values the activity journal redacts. They come from the environment this
     /// launch delivered, so a later settings change cannot unmask what the
     /// running provider still holds.
