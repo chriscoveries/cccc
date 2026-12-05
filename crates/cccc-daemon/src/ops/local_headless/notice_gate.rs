@@ -21,6 +21,45 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::{BatchSubmission, Session};
+use std::io;
+
+#[derive(Default)]
+pub(super) struct TurnCut {
+    sequence: u64,
+    admitting: usize,
+    awaiting_idle: bool,
+    cutting: bool,
+}
+
+impl TurnCut {
+    fn admit(&mut self) -> Option<(u64, bool)> {
+        if self.cutting {
+            return None;
+        }
+        self.sequence = self.sequence.checked_add(1)?;
+        self.admitting += 1;
+        let previous = self.awaiting_idle;
+        self.awaiting_idle = true;
+        Some((self.sequence, previous))
+    }
+
+    fn settled(&mut self) {
+        self.awaiting_idle = false;
+    }
+
+    fn idle_generation(&self, generation: &str, idle: bool) -> Option<String> {
+        (idle && self.admitting == 0 && !self.awaiting_idle && !self.cutting)
+            .then(|| format!("{generation}:{}", self.sequence))
+    }
+
+    fn reserve(&mut self, generation: &str, expected: &str, idle: bool) -> bool {
+        if self.idle_generation(generation, idle).as_deref() != Some(expected) {
+            return false;
+        }
+        self.cutting = true;
+        true
+    }
+}
 
 /// An early Mail notice whose `deliver_by` has not passed yet.
 fn held_notice(event: &Event, now: DateTime<Utc>) -> bool {
@@ -41,6 +80,37 @@ pub(super) fn held_batch(events: &[Event], now: DateTime<Utc>) -> bool {
 }
 
 impl Session {
+    fn cut_idle(&self) -> bool {
+        self.running()
+            && self.managed.structured_only()
+            && self.viewer.try_lock().is_ok_and(|viewer| viewer.is_none())
+            && !self.has_terminal.load(std::sync::atomic::Ordering::Acquire)
+            && !self.managed.has_cancellable_prompt()
+            && self.ready_for_mail_notice()
+    }
+
+    pub(super) fn idle_turn_generation(&self) -> Option<String> {
+        let gate = self.turn_cut.lock().ok()?;
+        gate.idle_generation(self.managed.generation(), self.cut_idle())
+    }
+
+    pub(super) fn reserve_idle_cut(&self, expected: &str) -> io::Result<()> {
+        let mut gate = self.turn_cut.lock().map_err(|_| super::poisoned())?;
+        if gate.reserve(self.managed.generation(), expected, self.cut_idle()) {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "actor is busy, idle state is unavailable, or its turn generation changed",
+        ))
+    }
+
+    pub(super) fn record_idle_turn(&self) {
+        if let Ok(mut gate) = self.turn_cut.lock() {
+            gate.settled();
+        }
+    }
+
     pub(super) fn ready_for_mail_notice(&self) -> bool {
         self.active_turn.lock().is_ok_and(|turn| turn.is_none())
             && self.status.lock().is_ok_and(|state| state.status == "idle")
@@ -56,6 +126,83 @@ impl Session {
         if held_batch(events, Utc::now()) && !self.ready_for_mail_notice() {
             return BatchSubmission::Withheld;
         }
-        submit()
+        let admission = self.turn_cut.lock().ok().and_then(|mut gate| {
+            if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            gate.admit()
+        });
+        let Some((sequence, previous)) = admission else {
+            return BatchSubmission::Deferred;
+        };
+        let result = submit();
+        if let Ok(mut gate) = self.turn_cut.lock() {
+            gate.admitting -= 1;
+            if gate.sequence == sequence
+                && matches!(
+                    result,
+                    BatchSubmission::Deferred | BatchSubmission::Withheld
+                )
+            {
+                gate.awaiting_idle = previous;
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+    use std::sync::{Barrier, Mutex};
+
+    #[test]
+    fn a_delivery_admitted_after_idle_observation_fences_out_the_cut() {
+        let session_generation = "fixture-session";
+        let gate = Mutex::new(TurnCut::default());
+        let observed = gate
+            .lock()
+            .expect("gate")
+            .idle_generation(session_generation, true)
+            .expect("idle token");
+        let admitted = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(gate.lock().expect("gate").admit().is_some());
+                admitted.wait();
+            });
+            admitted.wait();
+            let mut gate = gate.lock().expect("gate");
+            // The provider may still display idle because it has not received
+            // the just-admitted input. The older cut still loses.
+            assert!(!gate.reserve(session_generation, &observed, true));
+            assert!(!gate.cutting);
+            assert_eq!(gate.admitting, 1);
+        });
+    }
+
+    #[test]
+    fn a_reserved_cut_fences_out_delivery_and_unknown_idle_refuses() {
+        let session_generation = "fixture-session";
+        let gate = Mutex::new(TurnCut::default());
+        let observed = gate
+            .lock()
+            .expect("gate")
+            .idle_generation(session_generation, true)
+            .expect("idle token");
+        let cut = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                cut.wait();
+                assert!(gate.lock().expect("gate").admit().is_none());
+            });
+            {
+                let mut gate = gate.lock().expect("gate");
+                assert!(!gate.reserve(session_generation, &observed, false));
+                assert!(!gate.reserve("replacement-session", &observed, true));
+                assert!(gate.reserve(session_generation, &observed, true));
+            }
+            cut.wait();
+        });
     }
 }
