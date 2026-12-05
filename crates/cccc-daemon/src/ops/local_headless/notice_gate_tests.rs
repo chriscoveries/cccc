@@ -71,7 +71,7 @@ fn turn(session: &Session, method: &str, id: &str) {
 }
 
 fn accept(session: &Session, events: &[Event]) -> BatchSubmission {
-    session.admit_batch(events, || BatchSubmission::Accepted(None))
+    session.admit_batch(events, |_| BatchSubmission::Accepted(None))
 }
 
 #[tokio::test]
@@ -113,5 +113,69 @@ async fn only_early_notices_are_held_and_never_with_real_messages() {
     assert_eq!(
         accept(&session, &[notice_due_in(-1)]),
         BatchSubmission::Accepted(None)
+    );
+}
+
+#[tokio::test]
+async fn completion_only_releases_its_own_session_admission() {
+    let temp = tempfile::tempdir().expect("task directory");
+    let (session, _control) = session(temp.path());
+    let event = Event::new("chat.message", "g_notice");
+    let handle = |method: &str, id: &str| {
+        super::super::output::handle_message(
+            &session,
+            json!({"method":method,"params":{"turn":{"id":id}}}),
+        );
+    };
+    let token = || {
+        session.turn_cut.lock().expect("admission").idle_generation(
+            session.managed.generation(),
+            session.ready_for_mail_notice(),
+        )
+    };
+    let before = token().expect("initial idle");
+    assert!(
+        session
+            .admit_batch(std::slice::from_ref(&event), |sequence| {
+                session.record_admitted_turn(sequence, "first");
+                BatchSubmission::Accepted(None)
+            })
+            .is_accepted()
+    );
+    handle("turn/started", "first");
+    assert!(
+        session
+            .admit_batch(std::slice::from_ref(&event), |sequence| {
+                // The input for the second delivery is admitted while completion
+                // of the older provider turn is still in flight.
+                handle("turn/completed", "first");
+                assert!(token().is_none());
+                session.record_admitted_turn(sequence, "second");
+                BatchSubmission::Accepted(None)
+            })
+            .is_accepted()
+    );
+    assert!(
+        token().is_none(),
+        "completion of first cannot settle second"
+    );
+    handle("turn/started", "second");
+    handle("turn/completed", "second");
+    assert_ne!(token().expect("both turns settled"), before);
+
+    assert!(
+        session
+            .admit_batch(&[event], |sequence| {
+                handle("turn/started", "fast");
+                handle("turn/completed", "fast");
+                assert!(token().is_none(), "input receipt has not returned");
+                session.record_admitted_turn(sequence, "fast");
+                BatchSubmission::Accepted(None)
+            })
+            .is_accepted()
+    );
+    assert!(
+        token().is_some(),
+        "early completion matches the later receipt"
     );
 }
