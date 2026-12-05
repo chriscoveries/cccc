@@ -81,6 +81,9 @@ pub enum ActorAction {
         /// Attached project directory for the default workspace; empty inherits the Group scope.
         #[arg(long)]
         scope: Option<String>,
+        /// Absolute checkout root for the next managed launch. An empty value clears it.
+        #[arg(long)]
+        launch_cwd: Option<String>,
         /// Launch command with arguments, parsed as one quoted command line.
         #[arg(long)]
         command: Option<String>,
