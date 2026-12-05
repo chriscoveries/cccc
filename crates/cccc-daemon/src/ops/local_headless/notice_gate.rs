@@ -21,34 +21,74 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::{BatchSubmission, Session};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+
+const MAX_TRACKED_TURNS: usize = 64;
 
 #[derive(Default)]
 pub(super) struct TurnCut {
     sequence: u64,
     admitting: usize,
-    awaiting_idle: bool,
+    pending: BTreeMap<u64, Option<String>>,
+    completed_before_receipt: BTreeSet<String>,
     cutting: bool,
+    uncertain: bool,
 }
 
 impl TurnCut {
-    fn admit(&mut self) -> Option<(u64, bool)> {
+    fn admit(&mut self) -> Option<u64> {
         if self.cutting {
             return None;
         }
         self.sequence = self.sequence.checked_add(1)?;
         self.admitting += 1;
-        let previous = self.awaiting_idle;
-        self.awaiting_idle = true;
-        Some((self.sequence, previous))
+        if self.pending.len() < MAX_TRACKED_TURNS {
+            self.pending.insert(self.sequence, None);
+        } else {
+            self.uncertain = true;
+        }
+        Some(self.sequence)
     }
 
-    fn settled(&mut self) {
-        self.awaiting_idle = false;
+    fn bind(&mut self, sequence: u64, turn: &str) {
+        let Some(pending) = self.pending.get_mut(&sequence) else {
+            return;
+        };
+        if self.completed_before_receipt.contains(turn) {
+            self.pending.remove(&sequence);
+        } else {
+            *pending = Some(turn.into());
+        }
     }
 
-    fn idle_generation(&self, generation: &str, idle: bool) -> Option<String> {
-        (idle && self.admitting == 0 && !self.awaiting_idle && !self.cutting)
+    fn finish_admission(&mut self, sequence: u64, result: BatchSubmission) {
+        self.admitting -= 1;
+        if matches!(
+            result,
+            BatchSubmission::Deferred | BatchSubmission::Withheld
+        ) {
+            self.pending.remove(&sequence);
+        }
+        if self.admitting == 0 {
+            self.completed_before_receipt.clear();
+        }
+    }
+
+    fn settled(&mut self, turn: &str) {
+        self.pending
+            .retain(|_, pending| pending.as_deref() != Some(turn));
+        if self.pending.values().any(Option::is_none) {
+            if self.completed_before_receipt.len() < MAX_TRACKED_TURNS {
+                self.completed_before_receipt.insert(turn.into());
+            } else {
+                self.uncertain = true;
+            }
+        }
+    }
+
+    pub(super) fn idle_generation(&self, generation: &str, idle: bool) -> Option<String> {
+        (idle && self.admitting == 0 && self.pending.is_empty() && !self.cutting && !self.uncertain)
             .then(|| format!("{generation}:{}", self.sequence))
     }
 
@@ -105,9 +145,15 @@ impl Session {
         ))
     }
 
-    pub(super) fn record_idle_turn(&self) {
+    pub(super) fn record_admitted_turn(&self, sequence: u64, turn: &str) {
         if let Ok(mut gate) = self.turn_cut.lock() {
-            gate.settled();
+            gate.bind(sequence, turn);
+        }
+    }
+
+    pub(super) fn record_completed_turn(&self, turn: &str) {
+        if let Ok(mut gate) = self.turn_cut.lock() {
+            gate.settled(turn);
         }
     }
 
@@ -121,7 +167,7 @@ impl Session {
     pub(super) fn admit_batch(
         &self,
         events: &[Event],
-        submit: impl FnOnce() -> BatchSubmission,
+        submit: impl FnOnce(u64) -> BatchSubmission,
     ) -> BatchSubmission {
         if held_batch(events, Utc::now()) && !self.ready_for_mail_notice() {
             return BatchSubmission::Withheld;
@@ -132,20 +178,12 @@ impl Session {
             }
             gate.admit()
         });
-        let Some((sequence, previous)) = admission else {
+        let Some(sequence) = admission else {
             return BatchSubmission::Deferred;
         };
-        let result = submit();
+        let result = submit(sequence);
         if let Ok(mut gate) = self.turn_cut.lock() {
-            gate.admitting -= 1;
-            if gate.sequence == sequence
-                && matches!(
-                    result,
-                    BatchSubmission::Deferred | BatchSubmission::Withheld
-                )
-            {
-                gate.awaiting_idle = previous;
-            }
+            gate.finish_admission(sequence, result);
         }
         result
     }

@@ -658,8 +658,17 @@ pub(crate) fn submit_batch_marked(
     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
         return BatchSubmission::Deferred;
     }
-    item.admit_batch(source_events, || {
-        submit_admitted(home, group, actor, source_events, cancelled, started, &item)
+    item.admit_batch(source_events, |sequence| {
+        submit_admitted(
+            home,
+            group,
+            actor,
+            source_events,
+            cancelled,
+            started,
+            &item,
+            sequence,
+        )
     })
 }
 
@@ -677,6 +686,7 @@ pub fn ready_for_mail_notice(group_id: &str, actor_id: &str) -> bool {
         .is_some_and(|item| item.running() && item.ready_for_mail_notice())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn submit_admitted(
     home: &HomeLayout,
     group: &GroupDoc,
@@ -685,6 +695,7 @@ fn submit_admitted(
     cancelled: &AtomicBool,
     started: &AtomicBool,
     item: &Session,
+    sequence: u64,
 ) -> BatchSubmission {
     let Some(delivery) = super::super::actor_delivery_render::render_batch_with_mail_context(
         home,
@@ -703,6 +714,7 @@ fn submit_admitted(
         cancelled,
         started,
         item,
+        sequence,
     )
 }
 
@@ -728,7 +740,7 @@ pub(crate) fn submit_prepared(
     {
         return BatchSubmission::Deferred;
     }
-    item.admit_batch(source_events, || {
+    item.admit_batch(source_events, |sequence| {
         submit_prepared_admitted(
             home,
             group,
@@ -738,6 +750,7 @@ pub(crate) fn submit_prepared(
             cancelled,
             started,
             &item,
+            sequence,
         )
     })
 }
@@ -752,6 +765,7 @@ fn submit_prepared_admitted(
     cancelled: &AtomicBool,
     started: &AtomicBool,
     item: &Session,
+    sequence: u64,
 ) -> BatchSubmission {
     let mut delivery = delivery.to_owned();
     let mut instruction_notice = item.workspace.clone().for_actor(actor).and_then(|scope| {
@@ -792,9 +806,9 @@ fn submit_prepared_admitted(
                     biased;
                     result = async {
                         if item.managed.runtime() == cccc_contracts::ActorRuntime::Opencode {
-                            item.managed.submit_bound_opencode(item.managed.generation(), &id, prepared).await
+                            item.managed.submit_bound_opencode(item.managed.generation(), &id, prepared).await.map(|()| None)
                         } else {
-                            item.managed.start_turn(item.managed.generation(), &id, prepared).await.map(drop)
+                            item.managed.start_turn(item.managed.generation(), &id, prepared).await.map(Some)
                         }
                     } => result,
                     _ = async {
@@ -807,7 +821,10 @@ fn submit_prepared_admitted(
                     )),
                 }
             }) {
-                Ok(_) => {
+                Ok(receipt) => {
+                    if let Some(receipt) = receipt {
+                        item.record_admitted_turn(sequence, &receipt.turn_id);
+                    }
                     outcome = BatchSubmission::Accepted(Some(DeliveryEvidence::ChannelAccepted));
                     true
                 }
