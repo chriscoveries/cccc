@@ -371,10 +371,12 @@ fn complete_turn(session: &Session, message: &Value) {
         }
         TurnSettle::Cancelled => {
             session.set_status("idle", None);
+            session.record_idle_turn();
             "headless.turn.cancelled"
         }
         TurnSettle::Completed => {
             session.set_status("idle", None);
+            session.record_idle_turn();
             "headless.turn.completed"
         }
     };

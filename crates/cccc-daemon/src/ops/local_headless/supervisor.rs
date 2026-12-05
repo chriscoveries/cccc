@@ -215,6 +215,7 @@ pub(super) fn attach_managed(
         stop_lock: Mutex::new(()),
         startup_prompt: Mutex::new(Some(prompt)),
         active_turn: Mutex::new(None),
+        turn_cut: Mutex::new(super::notice_gate::TurnCut::default()),
         journal_private,
     });
     if let Err(error) = managed_reader::spawn(Arc::clone(&item), app.subscribe()) {
@@ -304,6 +305,18 @@ pub fn stop(group_id: &str, actor_id: &str) -> io::Result<()> {
     let key = (group_id.to_owned(), actor_id.to_owned());
     super::workspace_trust_recovery::cancel(&key)?;
     let _start = StartGuard::acquire(&key)?;
+    stop_locked(&key)
+}
+
+pub(crate) fn stop_if_idle(group_id: &str, actor_id: &str, expected: &str) -> io::Result<()> {
+    let key = (group_id.to_owned(), actor_id.to_owned());
+    let _start = StartGuard::acquire(&key)?;
+    let item = lookup(&key).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::WouldBlock, "actor idle state is unavailable")
+    })?;
+    // This reservation shares the admission lock with both local and
+    // session-owner delivery, and survives until this exact session is gone.
+    item.reserve_idle_cut(expected)?;
     stop_locked(&key)
 }
 
@@ -1065,7 +1078,7 @@ pub(crate) fn structured_state(group: &str, actor: &str) -> Option<serde_json::V
     let working = item.active_turn.lock().is_ok_and(|turn| turn.is_some())
         || item.managed.has_cancellable_prompt();
     Some(
-        serde_json::json!({"generation":item.managed.generation(),"runtime":item.managed.runtime(),"runtime_mode":item.managed.runtime_mode(),"runner":if item.managed.tui_ready(){"pty"}else{"headless"},"permissions":item.managed.permissions(),"running":item.running(),"working":working}),
+        serde_json::json!({"generation":item.managed.generation(),"idle_turn_generation":item.idle_turn_generation(),"runtime":item.managed.runtime(),"runtime_mode":item.managed.runtime_mode(),"runner":if item.managed.tui_ready(){"pty"}else{"headless"},"permissions":item.managed.permissions(),"running":item.running(),"working":working}),
     )
 }
 
