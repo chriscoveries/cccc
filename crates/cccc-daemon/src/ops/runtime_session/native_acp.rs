@@ -243,7 +243,7 @@ mod tests {
         let mut saved: Value = cccc_core::fs::read_json(&path).expect("read legacy record");
         saved["hermes_supervisor_migration"] = json!({"identity":identity,"launch_parts":parts});
         cccc_core::fs::write_json(&path, &saved).expect("add migration binding");
-        let prepare_next = |env| {
+        let prepare_next = |env: &BTreeMap<String, String>| {
             let (identity, parts) = launch(ActorRuntime::Hermes, temp.path(), &command, env);
             prepare(ActorRuntime::Hermes, &path, &identity, &parts, None)
         };
