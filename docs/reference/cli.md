@@ -260,12 +260,18 @@ cccc actor restart <actor_id>      # Restart actor
 cccc actor new-session <actor_id>  # Restart actor on a new session
 cccc actor remove <actor_id>       # Remove actor
 cccc actor update <actor_id> --scope /path/to/project
+cccc actor update <actor_id> --launch-cwd /path/to/standing-checkout
 cccc actor update <actor_id> --model-label "gpt-5-codex"   # An empty value clears it
 cccc actor secrets <actor_id> ...  # Manage runtime-only secrets
 ```
 
 Agent scope arguments are project paths at the CLI boundary. CCCC resolves them
 to the attached scope key before persistence.
+
+A user can set `--launch-cwd` to an absolute, canonical checkout root whose Git
+origin matches the selected project. The next local launch uses that path and
+keeps the existing Group scope and project key. A running session retains its
+original workspace until restarted. Pass an empty value to clear the setting.
 
 ## Message Commands
 
