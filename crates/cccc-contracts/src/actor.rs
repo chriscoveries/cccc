@@ -89,6 +89,7 @@ pub enum ActorRuntime {
     WebModel,
     ChatgptDots,
     GrokWebModel,
+    Hark,
     Custom,
 }
 
@@ -134,6 +135,7 @@ impl ActorRuntime {
             Self::WebModel => "web_model",
             Self::ChatgptDots => "chatgpt_dots",
             Self::GrokWebModel => "grok_web_model",
+            Self::Hark => "hark",
             Self::Custom => "custom",
         }
     }
@@ -185,6 +187,7 @@ impl ActorRuntime {
         match self {
             Self::WebModel | Self::ChatgptDots => Some("chatgpt_web"),
             Self::GrokWebModel => Some("grok_web"),
+            Self::Hark => Some("hark"),
             _ => None,
         }
     }
@@ -205,9 +208,12 @@ impl ActorRuntime {
     #[must_use]
     pub const fn runner(self) -> RunnerKind {
         match self {
-            Self::Deepseek | Self::Pi | Self::WebModel | Self::ChatgptDots | Self::GrokWebModel => {
-                RunnerKind::Headless
-            }
+            Self::Deepseek
+            | Self::Pi
+            | Self::WebModel
+            | Self::ChatgptDots
+            | Self::GrokWebModel
+            | Self::Hark => RunnerKind::Headless,
             _ => RunnerKind::Pty,
         }
     }
@@ -434,7 +440,21 @@ mod tests {
         assert!(ActorRuntime::WebModel.is_browser_web_model());
     }
 
-    const ALL_RUNTIMES: [ActorRuntime; 24] = [
+    #[test]
+    fn hark_is_pull_only_without_a_local_process_or_browser() {
+        let mut actor = Actor::new("hark");
+        actor.runtime = serde_json::from_str(r#""hark""#).expect("Hark runtime");
+        actor.command = vec!["must-not-launch".into()];
+        actor.normalize_runtime_constraints();
+        assert_eq!(actor.runtime, ActorRuntime::Hark);
+        assert_eq!(actor.runtime.web_model_provider(), Some("hark"));
+        assert_eq!(actor.runner, RunnerKind::Headless);
+        assert!(actor.command.is_empty());
+        assert!(!actor.runtime.is_browser_web_model());
+        assert!(RuntimeMode::Acp.validate(actor.runtime).is_err());
+    }
+
+    const ALL_RUNTIMES: [ActorRuntime; 25] = [
         ActorRuntime::Amp,
         ActorRuntime::Antigravity,
         ActorRuntime::Auggie,
@@ -458,6 +478,7 @@ mod tests {
         ActorRuntime::WebModel,
         ActorRuntime::ChatgptDots,
         ActorRuntime::GrokWebModel,
+        ActorRuntime::Hark,
         ActorRuntime::Custom,
     ];
 
