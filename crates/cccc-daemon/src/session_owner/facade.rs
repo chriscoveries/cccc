@@ -272,6 +272,10 @@ pub(crate) fn control(
         Control::CancelTurn => Mutation::CancelTurn {
             actor: identity.clone(),
         },
+        Control::StopIfIdle { turn_generation } => Mutation::StopIfIdle {
+            actor: identity.clone(),
+            turn_generation,
+        },
         Control::EnsureViewer => Mutation::EnsureViewer {
             actor: identity.clone(),
         },
@@ -299,6 +303,9 @@ pub(crate) enum Control {
         reply: serde_json::Value,
     },
     CancelTurn,
+    StopIfIdle {
+        turn_generation: String,
+    },
     EnsureViewer,
     DetachViewer,
     PauseConfirmation,
