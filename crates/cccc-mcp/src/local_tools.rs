@@ -3,6 +3,8 @@ use cccc_core::HomeLayout;
 use cccc_core::group_scope::EffectiveScope;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::path::Component;
 use std::path::{Path, PathBuf};
 
 use crate::ToolCallError;
@@ -342,29 +344,177 @@ async fn file(
                 .into(),
         );
     }
-    let path = if raw.starts_with("state/blobs/") {
-        let group_id = args
-            .get("group_id")
-            .and_then(Value::as_str)
-            .ok_or("group_id is required")?;
-        cccc_core::blobs::resolve(home, group_id, raw).map_err(|error| error.to_string())?
-    } else {
-        crate::repo::resolve(root, &scope_relative(root, raw), false)?
-    };
+    let path = file_path(home, args, root, raw)?;
     if action == "blob_path" || action == "info" {
+        if args.contains_key("_cccc_web_binding")
+            && path
+                .symlink_metadata()
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            return Err("permission_denied: path must remain inside the allowed directory".into());
+        }
         return Ok(tool_result(
             json!({"path":path,"bytes":path.metadata().map(|meta|meta.len()).unwrap_or(0)}),
         ));
     }
+    let web_bound = args.contains_key("_cccc_web_binding");
     let args = args.clone();
     let home = home.clone();
+    let root = root.to_path_buf();
+    let raw = raw.to_owned();
     tokio::task::spawn_blocking(move || {
         revalidate(&home, &args)?;
-        crate::file_read::read(&path, &args)
+        if web_bound {
+            let path = file_path(&home, &args, &root, &raw)?;
+            crate::file_read::read_no_follow(&path, &args)
+        } else {
+            crate::file_read::read(&path, &args)
+        }
     })
     .await
     .map_err(|error| format!("file read task failed: {error}"))?
     .map_err(Into::into)
+}
+
+fn file_path(
+    home: &HomeLayout,
+    args: &Map<String, Value>,
+    root: &Path,
+    raw: &str,
+) -> Result<PathBuf, String> {
+    if raw.starts_with("state/blobs/") {
+        let group_id = args
+            .get("group_id")
+            .and_then(Value::as_str)
+            .ok_or("group_id is required")?;
+        if args.contains_key("_cccc_web_binding") {
+            web_blob_path(home, group_id, args, raw)?;
+        }
+        return cccc_core::blobs::resolve(home, group_id, raw).map_err(|error| error.to_string());
+    }
+    if args.contains_key("_cccc_web_binding") {
+        return web_model_file_path(raw, false);
+    }
+    crate::repo::resolve(root, &scope_relative(root, raw), false)
+}
+
+fn web_blob_path(
+    home: &HomeLayout,
+    group_id: &str,
+    args: &Map<String, Value>,
+    raw: &str,
+) -> Result<(), String> {
+    let actor_id = args.get("by").and_then(Value::as_str).unwrap_or_default();
+    let name = raw.strip_prefix("state/blobs/").unwrap_or(raw);
+    if web_blob_attached(home, group_id, actor_id, name)? {
+        Ok(())
+    } else {
+        Err("permission_denied: blob is not part of this conversation".into())
+    }
+}
+
+fn web_blob_attached(
+    home: &HomeLayout,
+    group_id: &str,
+    actor_id: &str,
+    name: &str,
+) -> Result<bool, String> {
+    if actor_id.is_empty() {
+        return Ok(false);
+    }
+    let store = cccc_core::GroupStore::new(home.clone()).map_err(|error| error.to_string())?;
+    let group = store.load(group_id).map_err(|error| error.to_string())?;
+    let ledger = store
+        .ledger_path(group_id)
+        .map_err(|error| error.to_string())?;
+    let mut attached = false;
+    cccc_core::ledger::visit_newest_first(&ledger, |event| {
+        let involved =
+            event.by == actor_id || cccc_core::inbox::is_for_actor(&group, &event, actor_id);
+        let carried = involved
+            && event
+                .data
+                .get("attachments")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("path"))
+                        .filter_map(Value::as_str)
+                        .any(|path| path.strip_prefix("state/blobs/").unwrap_or(path) == name)
+                });
+        if carried {
+            attached = true;
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    })
+    .map_err(|error| error.to_string())?;
+    Ok(attached)
+}
+
+const WEB_MODEL_FILE_ROOT_ENV: &str = "CCCC_WEB_MODEL_FILE_ROOT";
+
+/// A Web Model file path is admitted only beneath the host's explicitly
+/// configured public directory. Canonicalization rejects traversal and links
+/// that resolve outside that directory.
+fn web_model_file_path(raw: &str, allow_missing: bool) -> Result<PathBuf, String> {
+    let root = std::env::var_os(WEB_MODEL_FILE_ROOT_ENV)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("permission_denied: {WEB_MODEL_FILE_ROOT_ENV} is not configured"))?;
+    let root = PathBuf::from(root).canonicalize().map_err(|_| {
+        format!("permission_denied: {WEB_MODEL_FILE_ROOT_ENV} is not a usable directory")
+    })?;
+    if !root.is_dir() {
+        return Err(format!(
+            "permission_denied: {WEB_MODEL_FILE_ROOT_ENV} is not a usable directory"
+        ));
+    }
+    web_model_file_path_under(&root, raw, allow_missing)
+}
+
+fn web_model_file_path_under(
+    root: &Path,
+    raw: &str,
+    allow_missing: bool,
+) -> Result<PathBuf, String> {
+    let root = root.canonicalize().map_err(|error| error.to_string())?;
+    let requested = Path::new(raw);
+    if requested
+        .components()
+        .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err("permission_denied: path must remain inside the allowed directory".into());
+    }
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    // Let a send retry reach the daemon's idempotency lookup after the
+    // original source is removed. Check its first existing ancestor.
+    let mut missing = Vec::new();
+    let mut ancestor = candidate.as_path();
+    let resolved = loop {
+        match ancestor.canonicalize() {
+            Ok(mut path) => {
+                path.extend(missing.into_iter().rev());
+                break path;
+            }
+            Err(error) if allow_missing && error.kind() == ErrorKind::NotFound => {
+                let part = ancestor.file_name().ok_or_else(|| error.to_string())?;
+                missing.push(part);
+                ancestor = ancestor.parent().ok_or_else(|| error.to_string())?;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+    if !resolved.starts_with(&root) {
+        return Err("permission_denied: path escapes the allowed directory".into());
+    }
+    Ok(resolved)
 }
 
 /// Files one message may carry; IM bridges split larger sets on their own.
@@ -425,6 +575,20 @@ async fn send_files(
     args: &Map<String, Value>,
 ) -> Result<Value, ToolCallError> {
     let (raws, listed) = send_paths(args)?;
+    let web_paths = if args.contains_key("_cccc_web_binding") {
+        Some(
+            raws.iter()
+                .map(|raw| {
+                    if raw.starts_with("state/blobs/") {
+                        return Err("send expects a file under the effective tool scope".into());
+                    }
+                    web_model_file_path(raw, true)
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+        )
+    } else {
+        None
+    };
     let mut request = args.clone();
     let default = crate::argument_normalization::default_new_message_mode(args, false);
     let message_mode = crate::argument_normalization::message_mode(&mut request, default)?;
@@ -435,7 +599,13 @@ async fn send_files(
     crate::argument_normalization::normalize_message_author(&mut request);
     crate::argument_normalization::normalize_recipients(&mut request);
     if args.contains_key("dst_instance_id") {
-        let scoped: Vec<String> = raws.iter().map(|raw| scope_relative(root, raw)).collect();
+        let scoped: Vec<String> = match &web_paths {
+            Some(paths) => paths
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect(),
+            None => raws.iter().map(|raw| scope_relative(root, raw)).collect(),
+        };
         request.insert("paths".into(), json!(scoped));
         crate::mapping::connect_destination(&mut request)?;
         let result = daemon(client, "connect_send_files", request).await?;
@@ -446,10 +616,16 @@ async fn send_files(
     // The retry key names the logical send, as it does for Connect.
     crate::argument_normalization::alias(&mut request, "idempotency_key", "client_id");
     // Check every path before sending any: one bad path sends nothing.
-    let paths = raws
-        .iter()
-        .map(|raw| send_path(root, raw))
-        .collect::<Result<Vec<_>, _>>()?;
+    let paths = match web_paths {
+        Some(paths) => paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        None => raws
+            .iter()
+            .map(|raw| send_path(root, raw))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
     request.insert("paths".into(), json!(paths));
     let result = daemon(client, "send_files", request).await?;
     let attachments = result["event"]["data"]["attachments"]
@@ -572,6 +748,57 @@ mod tests {
     use super::{command, send_paths, timeout};
     use crate::local_patch::apply as apply_codex_patch;
     use serde_json::json;
+
+    #[test]
+    fn web_model_file_paths_stay_inside_the_configured_root() {
+        let temp = tempfile::tempdir().expect("root");
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::write(temp.path().join("public.txt"), "public").expect("file");
+        std::fs::write(outside.path().join("secret.txt"), "secret").expect("secret");
+        assert!(super::web_model_file_path_under(temp.path(), "public.txt", false).is_ok());
+        assert!(super::web_model_file_path_under(temp.path(), "../secret.txt", false).is_err());
+        assert!(super::web_model_file_path_under(temp.path(), "missing.txt", false).is_err());
+        assert!(super::web_model_file_path_under(temp.path(), "missing.txt", true).is_ok());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside.path().join("secret.txt"),
+                temp.path().join("link.txt"),
+            )
+            .expect("link");
+            assert!(super::web_model_file_path_under(temp.path(), "link.txt", false).is_err());
+        }
+    }
+
+    #[test]
+    fn web_model_blob_reads_require_a_message_in_the_actor_conversation() {
+        let temp = tempfile::tempdir().expect("home");
+        let home = HomeLayout::from_path(temp.path().join("home")).expect("layout");
+        let store = cccc_core::GroupStore::new(home.clone()).expect("store");
+        let mut group = store.create("blob boundary", "").expect("group");
+        for id in ["sender", "recipient", "other"] {
+            cccc_core::actors::add(&mut group, cccc_contracts::Actor::new(id)).expect("actor");
+        }
+        store.save(&group).expect("save");
+        let blob = cccc_core::blobs::store(&home, &group.group_id, b"owned").expect("blob");
+        let ledger = store.ledger_path(&group.group_id).expect("ledger");
+        let mut event = cccc_contracts::Event::new("chat.message", &group.group_id);
+        event.by = "sender".into();
+        event.data.insert("to".into(), json!(["recipient"]));
+        event
+            .data
+            .insert("attachments".into(), json!([{"path":blob.path}]));
+        cccc_core::ledger::append(&ledger, &event).expect("append");
+        let name = blob
+            .path
+            .strip_prefix("state/blobs/")
+            .expect("relative blob");
+        assert!(super::web_blob_attached(&home, &group.group_id, "sender", name).expect("sent"));
+        assert!(
+            super::web_blob_attached(&home, &group.group_id, "recipient", name).expect("received")
+        );
+        assert!(!super::web_blob_attached(&home, &group.group_id, "other", name).expect("foreign"));
+    }
 
     #[cfg(windows)]
     #[test]
