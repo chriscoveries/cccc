@@ -636,26 +636,17 @@ async fn daemon_error_details_survive_nested_code_mode_calls() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 
-    let response = crate::handle_request(
-        &home,
-        &json!({
-            "jsonrpc":"2.0",
-            "id":9,
-            "method":"tools/call",
-            "params":{
-                "name":"cccc_code_exec",
-                "arguments":{
-                    "group_id":group.group_id,
-                    "by":"web1",
-                    "source":"try { await tools.cccc_message_send({to:['peer1'], text:'review this', mode:'send'}); } catch (error) { text(JSON.stringify({code:error.code, delivery_state:error.details?.delivery_state, new_side_effects:error.details?.new_side_effects})); }"
-                }
-            }
-        }),
-    )
-    .await;
-    let output = response["result"]["structuredContent"]["output"]
-        .as_str()
-        .expect("code mode output");
+    // Test error propagation in the engine. The MCP router intentionally
+    // withholds code execution from Web Model callers.
+    let args = json!({
+        "group_id":group.group_id,
+        "by":"web1",
+        "source":"try { await tools.cccc_message_send({to:['peer1'], text:'review this', mode:'send'}); } catch (error) { text(JSON.stringify({code:error.code, delivery_state:error.details?.delivery_state, new_side_effects:error.details?.new_side_effects})); }"
+    });
+    let response = crate::code_mode::start(&home, &client, &root, args.as_object().expect("args"))
+        .await
+        .expect("code mode result");
+    let output = response["output"].as_str().expect("code mode output");
     let error: serde_json::Value = serde_json::from_str(output).expect("structured nested error");
     assert_eq!(error["code"], "peer_insight_required");
     assert_eq!(error["delivery_state"], "not_sent");
