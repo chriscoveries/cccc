@@ -325,10 +325,9 @@ pub(crate) fn stop_if_idle(group_id: &str, actor_id: &str, expected: &str) -> io
     let item = lookup(&key).ok_or_else(|| {
         io::Error::new(io::ErrorKind::WouldBlock, "actor idle state is unavailable")
     })?;
-    // This reservation shares the admission lock with both local and
-    // session-owner delivery, and survives until this exact session is gone.
-    item.reserve_idle_cut(expected)?;
-    stop_locked(&key)
+    // Both delivery paths share the reservation. A failed stop lets the
+    // same session accept deliveries again.
+    item.stop_at_idle_cut(expected, || stop_locked(&key))
 }
 
 /// A managed Actor's runtime session is only its viewer attachment (for
