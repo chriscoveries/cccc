@@ -29,6 +29,46 @@ launch started it. To keep CCCC running unattended, run `cccc --headless` under
 a service manager such as systemd or a container runtime instead of detaching
 it. Without a terminal, `cccc` runs headless on its own.
 
+### Running under systemd
+
+A system unit that runs the daemon as an ordinary user. Replace the user, group
+and paths with your own.
+
+```ini
+# /etc/systemd/system/cccc.service
+[Unit]
+Description=CCCC daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cccc-user
+Group=cccc-user
+ExecStart=/usr/local/bin/cccc daemon run
+Restart=always
+RestartSec=3s
+# Needed for "Updating with agents kept" below.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target
+```
+
+#### Updating with agents kept
+
+Tested with `Restart=always` and `KillMode=process`: with the new binary
+installed in place, `cccc daemon stop --keep-agents` stops only the daemon,
+systemd starts it again from the new binary, and the agents keep the same
+process and start time. Putting the previous binary back and running the same
+stop returns to the previous version the same way.
+
+A `--keep-agents` stop under the default `KillMode=control-group` was not
+tested; use `KillMode=process` for this procedure.
+
+A plain `cccc daemon stop` stops the agents CCCC started, as described above.
+Behaviour of `systemctl stop` is not covered here.
+
 ### Health Baseline
 
 ```bash
