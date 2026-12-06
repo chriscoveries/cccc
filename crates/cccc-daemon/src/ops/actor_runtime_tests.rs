@@ -357,3 +357,275 @@ pub(super) fn request(
         },
     )
 }
+
+#[cfg(target_os = "linux")]
+fn isolated_devin(test: &str) -> bool {
+    const CHILD: &str = "CCCC_TEST_DEVIN_SESSION_RESUME";
+    if std::env::var(CHILD).ok().as_deref() == Some(test) {
+        return false;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().expect("isolated process");
+    let launcher = temp.path().join("cccc");
+    std::fs::write(&launcher, "#!/bin/sh\nexit 0\n").expect("fixture launcher");
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700))
+        .expect("launcher permissions");
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            &format!("ops::actor_runtime_tests::{test}"),
+            "--exact",
+            "--nocapture",
+        ])
+        .env(CHILD, test)
+        .env("CCCC_RUNTIME_RESUME", "1")
+        .env("CCCC_LAUNCHER_PATH", launcher)
+        .env("CCCC_HOME", temp.path().join("cccc-home"))
+        .env("HOME", temp.path().join("provider-home"))
+        .env("USERPROFILE", temp.path().join("provider-home"))
+        .output()
+        .expect("isolated test");
+    crate::ops::isolated_test::assert_one_passed(output, test);
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn fake_devin_runtime(temp: &tempfile::TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = temp.path().join("fake-devin-bin");
+    let state = temp.path().join("fake-devin-state");
+    std::fs::create_dir_all(&bin).expect("fake bin");
+    std::fs::create_dir_all(&state).expect("fake state");
+    let script = bin.join("fake-devin");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+state=${FAKE_DEVIN_STATE:?missing state}
+if [ "$1" = mcp ]; then
+    printf '{"mcpServers":{"cccc":{"command":"%s","args":["mcp"]}}}\n' "$CCCC_CLI"
+    exit 0
+fi
+if [ "$1" = list ]; then
+    if [ -f "$state/list.json" ]; then cat "$state/list.json"; else printf '[]\n'; fi
+    exit 0
+fi
+count=0
+if [ -f "$state/count" ]; then count=$(cat "$state/count"); fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$state/count"
+printf '%s\n' "$*" >> "$state/launches"
+resume=0
+for arg in "$@"; do
+    case "$arg" in -r|--resume|--resume=*|-c|--continue) resume=1 ;; esac
+done
+if [ "$resume" -eq 0 ]; then
+    now=$(date +%s)
+    store=${DEVIN_SESSIONS_DIR:?missing session store}/cli
+    mkdir -p "$store/session_locks"
+    # The store may also list another launch in the same workspace. Only
+    # this one holds a matching lock plus database descriptor.
+    exec 3>"$store/sessions.db"
+    exec 4>"$store/session_locks/fake-$count.lock"
+    printf '[{"id":"foreign-%s","last_activity_at":%s},{"id":"fake-%s","last_activity_at":%s}]\n' "$count" "$now" "$count" "$now" > "$state/list.json"
+fi
+sleep 60
+"#,
+    )
+    .expect("fake devin");
+    let mut permissions = script.metadata().expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).expect("executable");
+    std::fs::copy(&script, bin.join("devin")).expect("mcp probe copy");
+    (script, state)
+}
+
+#[cfg(target_os = "linux")]
+fn add_fake_devin_actor(
+    store: &GroupStore,
+    group_id: &str,
+    temp: &tempfile::TempDir,
+    script: &std::path::Path,
+) {
+    let store_a = temp.path().join("devin-store-a");
+    store
+        .mutate(group_id, |group| {
+            group.scopes.push(Scope {
+                scope_key: "s_project".into(),
+                url: temp.path().to_string_lossy().into_owned(),
+                label: "project".into(),
+                git_remote: String::new(),
+            });
+            group.active_scope_key = "s_project".into();
+            let mut actor = Actor::new("peer1");
+            actor.runtime = ActorRuntime::Devin;
+            actor.runner = RunnerKind::Pty;
+            actor.command = vec![
+                script.to_string_lossy().into_owned(),
+                "--model".into(),
+                "swe-test".into(),
+            ];
+            actor.env.insert(
+                "PATH".into(),
+                format!(
+                    "{}:/usr/bin:/bin",
+                    script.parent().expect("fake bin").display()
+                ),
+            );
+            actor.env.insert(
+                "FAKE_DEVIN_STATE".into(),
+                temp.path()
+                    .join("fake-devin-state")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            actor.env.insert(
+                "DEVIN_SESSIONS_DIR".into(),
+                store_a.to_string_lossy().into_owned(),
+            );
+            actors::add(group, actor)
+        })
+        .expect("actor");
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_condition(description: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "{description}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn existing_receipt(store: &GroupStore, group_id: &str) -> Option<serde_json::Value> {
+    cccc_core::fs::read_json(
+        &store
+            .state_dir(group_id)
+            .expect("state")
+            .join("runtime_sessions/peer1.json"),
+    )
+    .ok()
+}
+
+#[cfg(target_os = "linux")]
+fn receipt(store: &GroupStore, group_id: &str) -> serde_json::Value {
+    existing_receipt(store, group_id).expect("Devin session receipt")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn devin_managed_restart_resumes_captured_session_and_new_session_stays_fresh() {
+    if isolated_devin("devin_managed_restart_resumes_captured_session_and_new_session_stays_fresh")
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+    let store = GroupStore::new(home.clone()).expect("store");
+    let group = store.create("devin resume", "").expect("group");
+    let group_id = group.group_id.clone();
+    let (script, state) = fake_devin_runtime(&temp);
+    add_fake_devin_actor(&store, &group_id, &temp, &script);
+    let launches = state.join("launches");
+
+    assert!(request(&home, "actor_start", &group_id).ok);
+    wait_for_condition("fresh Devin session was not captured", || {
+        existing_receipt(&store, &group_id)
+            .is_some_and(|receipt| receipt["provider_session_id"].as_str() == Some("fake-1"))
+    });
+    assert!(request(&home, "actor_restart", &group_id).ok);
+    wait_for_condition("restart did not launch", || {
+        std::fs::read_to_string(&launches).is_ok_and(|lines| lines.lines().count() >= 2)
+    });
+    let lines = std::fs::read_to_string(&launches).expect("launches");
+    let second = lines.lines().nth(1).expect("restart launch");
+    assert!(
+        second.contains("-r fake-1"),
+        "restart did not pass the captured id: {second}"
+    );
+    assert_eq!(receipt(&store, &group_id)["provider_session_id"], "fake-1");
+
+    assert!(request(&home, "actor_new_session", &group_id).ok);
+    wait_for_condition("new-session launch did not capture a fresh id", || {
+        existing_receipt(&store, &group_id).is_some_and(|receipt| {
+            receipt["provider_session_id"]
+                .as_str()
+                .is_some_and(|id| id != "fake-1" && id.starts_with("fake-"))
+        })
+    });
+    let lines = std::fs::read_to_string(&launches).expect("launches");
+    let third = lines.lines().nth(2).expect("new-session launch");
+    assert!(
+        !third.contains("-r "),
+        "new-session unexpectedly resumed: {third}"
+    );
+    assert!(
+        receipt(&store, &group_id)["replaced"].is_null(),
+        "an explicit new session should not report its replacement as unexpected"
+    );
+    let _ = cccc_runtime::stop(&group_id, "peer1");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn devin_wrong_store_identity_starts_fresh_instead_of_resuming() {
+    if isolated_devin("devin_wrong_store_identity_starts_fresh_instead_of_resuming") {
+        return;
+    }
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+    let store = GroupStore::new(home.clone()).expect("store");
+    let group = store.create("devin wrong store", "").expect("group");
+    let group_id = group.group_id.clone();
+    let (script, state) = fake_devin_runtime(&temp);
+    add_fake_devin_actor(&store, &group_id, &temp, &script);
+    let launches = state.join("launches");
+
+    assert!(request(&home, "actor_start", &group_id).ok);
+    wait_for_condition("fresh Devin session was not captured", || {
+        existing_receipt(&store, &group_id)
+            .is_some_and(|receipt| receipt["provider_session_id"].as_str() == Some("fake-1"))
+    });
+    let store_b = temp.path().join("devin-store-b");
+    store
+        .mutate(&group_id, |group| {
+            let actor = group
+                .actors
+                .iter_mut()
+                .find(|actor| actor.id == "peer1")
+                .expect("actor");
+            actor.env.insert(
+                "DEVIN_SESSIONS_DIR".into(),
+                store_b.to_string_lossy().into_owned(),
+            );
+            Ok(())
+        })
+        .expect("change store");
+
+    assert!(request(&home, "actor_restart", &group_id).ok);
+    wait_for_condition(
+        "wrong-store restart did not capture its fresh session",
+        || {
+            existing_receipt(&store, &group_id).is_some_and(|receipt| {
+                receipt["provider_session_id"]
+                    .as_str()
+                    .is_some_and(|id| id != "fake-1" && id.starts_with("fake-"))
+            })
+        },
+    );
+    let lines = std::fs::read_to_string(&launches).expect("launches");
+    let second = lines.lines().nth(1).expect("wrong-store restart");
+    assert!(
+        !second.contains("-r "),
+        "wrong store unexpectedly resumed: {second}"
+    );
+    let receipt = receipt(&store, &group_id);
+    assert!(
+        receipt["replaced"]["reasons"]
+            .as_array()
+            .expect("replacement reasons")
+            .iter()
+            .any(|reason| reason == "launch_identity"),
+        "wrong store was not reported as an identity change: {receipt}"
+    );
+    let _ = cccc_runtime::stop(&group_id, "peer1");
+}

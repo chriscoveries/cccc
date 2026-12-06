@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) mod antigravity;
 mod claude;
+pub(crate) mod devin;
 mod grok;
 #[cfg(test)]
 mod grok_tests;
@@ -137,6 +138,9 @@ pub fn record_codex_app_thread(
 }
 
 pub fn remove(home: &HomeLayout, group_id: &str, actor_id: &str) -> std::io::Result<()> {
+    let _capture = devin::CAPTURE_COMMIT
+        .lock()
+        .map_err(|_| std::io::Error::other("Devin receipt lock is unavailable"))?;
     let path = selected_path(home, group_id, actor_id)?;
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
