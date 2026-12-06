@@ -326,10 +326,10 @@ fn deliver_prepared_with_timeout(
     let attempt_id = format!("{session_id}:{request_id}");
     let turn_id = format!("deepseek:{}:{attempt_id}", event.id);
     let stream_id = format!("{turn_id}:message");
-    if crate::ops::local_headless::append_event_with_dedupe(
+    if super::turn_state::append(
         home,
-        &group.group_id,
-        &actor.id,
+        group,
+        actor,
         "headless.turn.started",
         Map::from_iter([
             ("event_id".into(), json!(event.id)),
