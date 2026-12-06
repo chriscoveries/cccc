@@ -709,7 +709,8 @@ async fn v3_hermes_conversation_saved_with_the_old_launch_flag_is_replaced_once(
     .expect("receipt path");
     let mut earlier = config.environment.clone();
     earlier.insert("HERMES_ACP_SKIP_CONFIGURED_MCP".into(), "1".into());
-    let (identity, parts) = receipts::launch(&config.workdir, &config.command, &earlier);
+    let (identity, parts) =
+        receipts::launch(config.runtime, &config.workdir, &config.command, &earlier);
     std::fs::create_dir_all(receipt.parent().expect("receipt directory"))
         .expect("receipt directory");
     receipts::record(&receipt, &identity, &parts, SAVED, true).expect("earlier receipt");

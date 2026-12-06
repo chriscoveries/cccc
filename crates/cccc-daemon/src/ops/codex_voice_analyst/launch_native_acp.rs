@@ -33,6 +33,7 @@ impl AnalystSession {
             command.clone()
         };
         let (identity, launch_parts) = super::super::runtime_session::native_acp::launch(
+            runtime,
             &binding.root,
             &identity_command,
             &env,
@@ -43,6 +44,7 @@ impl AnalystSession {
         let previous_default =
             (actor.is_some() && runtime == ActorRuntime::Kimi && command.is_empty()).then(|| {
                 super::super::runtime_session::native_acp::launch(
+                    runtime,
                     &binding.root,
                     &["kimi".to_owned(), "--yolo".to_owned()],
                     &env,
@@ -74,6 +76,7 @@ impl AnalystSession {
             .transpose()?;
         let resume = if let Some(path) = &receipt_path {
             super::super::runtime_session::native_acp::prepare(
+                runtime,
                 path,
                 &identity,
                 &launch_parts,
