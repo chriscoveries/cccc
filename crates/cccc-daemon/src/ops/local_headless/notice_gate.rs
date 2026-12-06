@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use super::{BatchSubmission, Session};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::{io, sync::Mutex};
 
 const MAX_TRACKED_TURNS: usize = 64;
 
@@ -100,6 +100,33 @@ impl TurnCut {
     }
 }
 
+fn with_idle_cut(
+    turn_cut: &Mutex<TurnCut>,
+    generation: &str,
+    expected: &str,
+    idle: impl FnOnce() -> bool,
+    stop: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let reserved =
+        turn_cut
+            .lock()
+            .map_err(|_| super::poisoned())?
+            .reserve(generation, expected, idle());
+    if !reserved {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "actor is busy, idle state is unavailable, or its turn generation changed",
+        ));
+    }
+    let result = stop();
+    if result.is_err()
+        && let Ok(mut gate) = turn_cut.lock()
+    {
+        gate.cutting = false;
+    }
+    result
+}
+
 /// An early Mail notice whose `deliver_by` has not passed yet.
 fn held_notice(event: &Event, now: DateTime<Utc>) -> bool {
     targeted_prompt_kind(event) == Some("mail_notice")
@@ -132,15 +159,18 @@ impl Session {
         gate.idle_generation(self.managed.generation(), self.cut_idle())
     }
 
-    pub(super) fn reserve_idle_cut(&self, expected: &str) -> io::Result<()> {
-        let mut gate = self.turn_cut.lock().map_err(|_| super::poisoned())?;
-        if gate.reserve(self.managed.generation(), expected, self.cut_idle()) {
-            return Ok(());
-        }
-        Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "actor is busy, idle state is unavailable, or its turn generation changed",
-        ))
+    pub(super) fn stop_at_idle_cut(
+        &self,
+        expected: &str,
+        stop: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        with_idle_cut(
+            &self.turn_cut,
+            self.managed.generation(),
+            expected,
+            || self.cut_idle(),
+            stop,
+        )
     }
 
     pub(super) fn record_admitted_turn(&self, sequence: u64, turn: &str) {
@@ -197,7 +227,32 @@ impl Session {
 #[cfg(test)]
 mod cut_tests {
     use super::*;
-    use std::sync::{Barrier, Mutex};
+    use std::sync::Barrier;
+
+    #[test]
+    fn a_failed_stop_releases_the_cut_and_delivery_can_resume() {
+        let generation = "fixture-session";
+        let gate = Mutex::new(TurnCut::default());
+        let observed = gate
+            .lock()
+            .expect("gate")
+            .idle_generation(generation, true)
+            .expect("idle token");
+
+        let failure = with_idle_cut(
+            &gate,
+            generation,
+            &observed,
+            || true,
+            || {
+                assert!(gate.lock().expect("gate").admit().is_none());
+                Err(io::Error::other("fixture stop failed"))
+            },
+        )
+        .expect_err("stop failure remains visible");
+        assert_eq!(failure.to_string(), "fixture stop failed");
+        assert!(gate.lock().expect("gate").admit().is_some());
+    }
 
     #[test]
     fn a_delivery_admitted_after_idle_observation_fences_out_the_cut() {
