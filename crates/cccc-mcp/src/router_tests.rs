@@ -197,7 +197,7 @@ fn web_model_tool_authorization_is_role_aware_and_capability_routed() {
             .expect_err("direct management call must fail"),
         "cccc_actor is not available to Web Model actors"
     );
-    assert!(super::authorize_tool(&home, "cccc_actor", &foreman_args, true).is_ok());
+    assert!(super::authorize_tool(&home, "cccc_actor", &foreman_args, true).is_err());
 
     let mut peer_group = store.create("web model peer", "").expect("group");
     cccc_core::actors::add(
@@ -218,14 +218,13 @@ fn web_model_tool_authorization_is_role_aware_and_capability_routed() {
     assert_eq!(
         super::authorize_tool(&home, "cccc_actor", &peer_args, true)
             .expect_err("peer management call must fail"),
-        "cccc_actor requires a Web Model foreman actor"
+        "cccc_actor is not available to Web Model actors"
     );
-    // Automation is decided per change by the daemon, so a Web Model peer may reach
-    // it through capability use, though not by naming it directly.
-    assert!(super::authorize_tool(&home, "cccc_automation", &peer_args, true).is_ok());
+    // Capability routing keeps the same narrow read-only Web Model surface.
+    assert!(super::authorize_tool(&home, "cccc_automation", &peer_args, true).is_err());
     assert!(super::authorize_tool(&home, "cccc_automation", &peer_args, false).is_err());
     // So is a member's own avatar: the daemon allows only the member itself.
-    assert!(super::authorize_tool(&home, "cccc_actor_avatar", &peer_args, true).is_ok());
+    assert!(super::authorize_tool(&home, "cccc_actor_avatar", &peer_args, true).is_err());
     assert!(super::authorize_tool(&home, "cccc_actor_avatar", &peer_args, false).is_err());
     let native_peer_args = json!({
         "group_id":peer_group.group_id,
@@ -239,6 +238,58 @@ fn web_model_tool_authorization_is_role_aware_and_capability_routed() {
             .expect_err("peer capability administration must fail"),
         "cccc_capability_import is not available to peer actors"
     );
+}
+
+#[test]
+fn web_model_profile_and_capability_routes_refuse_host_mutations() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = cccc_core::HomeLayout::from_path(temp.path().join("home")).expect("home");
+    let store = cccc_core::GroupStore::new(home.clone()).expect("store");
+    let mut group = store.create("Web Model boundary", "").expect("group");
+    let mut actor = cccc_contracts::Actor::new("web-foreman");
+    actor.runtime = cccc_contracts::ActorRuntime::WebModel;
+    cccc_core::actors::add(&mut group, actor).expect("actor");
+    store.save(&group).expect("save");
+    let args = json!({"group_id":group.group_id,"by":"web-foreman"})
+        .as_object()
+        .cloned()
+        .expect("args");
+    for name in [
+        "cccc_capability_enable",
+        "cccc_capability_install",
+        "cccc_code_exec",
+        "cccc_code_wait",
+        "cccc_repo_edit",
+        "cccc_apply_patch",
+        "cccc_shell",
+        "cccc_exec_command",
+        "cccc_write_stdin",
+        "cccc_git",
+        "cccc_actor",
+        "cccc_group",
+        "cccc_automation",
+        "cccc_terminal",
+    ] {
+        assert!(
+            super::authorize_tool(&home, name, &args, false).is_err(),
+            "{name}"
+        );
+        assert!(
+            super::authorize_tool(&home, name, &args, true).is_err(),
+            "{name} via pack"
+        );
+    }
+    for name in [
+        "cccc_capability_state",
+        "cccc_repo",
+        "cccc_presentation",
+        "cccc_tracked_send",
+    ] {
+        assert!(
+            super::authorize_tool(&home, name, &args, true).is_ok(),
+            "{name}"
+        );
+    }
 }
 
 #[tokio::test]

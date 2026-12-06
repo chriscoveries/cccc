@@ -358,24 +358,18 @@ fn authorize_tool(
             .find(|actor| actor.id == actor_id)
             .is_some_and(|actor| actor.runtime.is_web_model())
     {
-        let role = cccc_core::actors::effective_role(group, actor_id)
-            .unwrap_or(cccc_contracts::ActorRole::Peer);
-        // The daemon authorizes each automation change by the caller's role, so a peer
-        // manages only reminders to itself, and each avatar change by the caller's identity,
-        // so a member changes only its own; a Web Model peer may reach both like any peer.
-        let open_to_peers = matches!(name, "cccc_automation" | "cccc_actor_avatar");
+        const WEB_MODEL_CAPABILITY_USE_ALLOW_TOOLS: &[&str] = &[
+            "cccc_capability_state",
+            "cccc_repo",
+            "cccc_presentation",
+            "cccc_tracked_send",
+        ];
         if cccc_core::web_model_tool_names().any(|tool| tool == name)
-            || (via_capability_use
-                && (role == cccc_contracts::ActorRole::Foreman || open_to_peers)
-                && cccc_core::is_builtin_capability_pack_tool(name))
+            || (via_capability_use && WEB_MODEL_CAPABILITY_USE_ALLOW_TOOLS.contains(&name))
         {
             return Ok(());
         }
-        return if role == cccc_contracts::ActorRole::Peer {
-            Err(format!("{name} requires a Web Model foreman actor"))
-        } else {
-            Err(format!("{name} is not available to Web Model actors"))
-        };
+        return Err(format!("{name} is not available to Web Model actors"));
     }
     if !matches!(
         name,
