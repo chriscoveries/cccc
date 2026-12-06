@@ -4,14 +4,14 @@ use cccc_core::{GroupStore, HomeLayout};
 use serde_json::{Value, json};
 use std::io::{Cursor, Write};
 
-async fn call(home: &HomeLayout, group: &str, name: &str, args: Value) -> Value {
+async fn call(home: &HomeLayout, group: &str, actor: &str, name: &str, args: Value) -> Value {
     cccc_mcp::handle_request_for_actor(home,
         &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}),
-        group,"web-peer").await["result"].clone()
+        group,actor).await["result"].clone()
 }
 
 #[tokio::test]
-async fn native_media_preserves_scope_blobs_and_code_mode_output() {
+async fn native_media_preserves_scope_blobs_with_code_mode_refused() {
     let temp = tempfile::tempdir().expect("fixture");
     let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
     home.initialize().expect("initialize");
@@ -88,7 +88,7 @@ async fn native_media_preserves_scope_blobs_and_code_mode_output() {
         json!({"action":"read","path":"fixture.png"}),
         json!({"action":"read","rel_path":blob.path}),
     ] {
-        let result = call(&home, &group.group_id, "cccc_file", args).await;
+        let result = call(&home, &group.group_id, "web-peer", "cccc_file", args).await;
         assert_eq!(result["content"][1]["data"], png, "native image: {result}");
         assert_eq!(result["structuredContent"]["mime_type"], "image/png");
     }
@@ -110,7 +110,7 @@ async fn native_media_preserves_scope_blobs_and_code_mode_output() {
             json!({"action":"read","path":path}),
             json!({"action":"read","rel_path":blob_path}),
         ] {
-            let result = call(&home, &group.group_id, "cccc_file", args).await;
+            let result = call(&home, &group.group_id, "web-peer", "cccc_file", args).await;
             assert_eq!(result["content"][1]["type"], "resource", "{result}");
             assert_eq!(result["content"][1]["resource"]["blob"], expected);
             assert_eq!(result["content"][1]["resource"]["mimeType"], mime);
@@ -119,6 +119,7 @@ async fn native_media_preserves_scope_blobs_and_code_mode_output() {
     let denied = call(
         &home,
         &group.group_id,
+        "web-peer",
         "cccc_file",
         json!({"action":"read","path":"../outside.png"}),
     )
@@ -131,55 +132,26 @@ async fn native_media_preserves_scope_blobs_and_code_mode_output() {
         let denied = call(
             &home,
             &group.group_id,
+            "web-peer",
             "cccc_file",
             json!({"action":"read","path":"escape.png"}),
         )
         .await;
         assert_eq!(denied["isError"], true);
     }
-    if std::process::Command::new("node")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
-        for (path, expected, is_resource) in [
-            ("fixture.png", png, false),
-            ("fixture.pdf", pdf_base64.as_str(), true),
-            ("fixture.pptx", pptx_base64.as_str(), true),
-        ] {
-            let first = call(&home,&group.group_id,"cccc_code_exec",json!({
-            "source":format!("const file = await tools.cccc_file({{action:'read',path:'{path}'}}); text(file); await yield_control(); text('after media');"),
-            "yield_time_ms":5000,"max_output_tokens":1
-        })).await;
-            assert_eq!(first["structuredContent"]["status"], "running", "{first}");
-            assert_eq!(
-                if is_resource {
-                    &first["content"][1]["resource"]["blob"]
-                } else {
-                    &first["content"][1]["data"]
-                },
-                expected,
-                "native media survives minimal text budget: {first}"
-            );
-            assert!(!first["structuredContent"].to_string().contains(expected));
-            let next = call(
-                &home,
-                &group.group_id,
-                "cccc_code_wait",
-                json!({
-                    "cell_id":first["structuredContent"]["cell_id"],"yield_time_ms":5000
-                }),
-            )
-            .await;
-            assert_eq!(next["structuredContent"]["status"], "completed", "{next}");
-            assert_eq!(
-                next["content"].as_array().expect("content").len(),
-                1,
-                "media must not repeat"
-            );
-            assert_eq!(next["structuredContent"]["output"], "after media");
-        }
-    }
+    let denied = call(
+        &home,
+        &group.group_id,
+        "web-peer",
+        "cccc_code_exec",
+        json!({"source":"text(await tools.cccc_file({path:'fixture.png'}));"}),
+    )
+    .await;
+    assert_eq!(denied["isError"], true, "{denied}");
+    assert_eq!(
+        denied["structuredContent"]["error"]["message"],
+        "cccc_code_exec is not available to Web Model actors"
+    );
     cccc_mcp::shutdown(&home).await;
     daemon.abort();
     let _ = daemon.await;
