@@ -801,6 +801,7 @@ fn timeout(args: &Map<String, Value>) -> u64 {
 mod tests {
     use super::{command, send_paths, timeout};
     use crate::local_patch::apply as apply_codex_patch;
+    use cccc_core::HomeLayout;
     use serde_json::json;
 
     #[test]
