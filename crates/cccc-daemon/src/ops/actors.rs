@@ -236,6 +236,14 @@ fn update(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     patch.remove("runtime_confirmation_paused");
     patch.remove("runtime_confirmation_pause_reason");
     patch.remove(actor_runtime::AUTOMATIC_LIFECYCLE);
+    if patch.contains_key("launch_cwd")
+        && string_arg(request, "by").as_deref().unwrap_or("user") != "user"
+    {
+        return Err(OpError::new(
+            "permission_denied",
+            "only a user can set an actor launch directory",
+        ));
+    }
     if let Some(value) = patch.get("default_scope_key") {
         let reference = value
             .as_str()
@@ -339,6 +347,9 @@ fn update(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
         // Echoing Enabled must not turn a metadata update into a start.
         enabled_patched &= !final_preview.enabled;
     }
+    if !final_preview.launch_cwd.is_empty() {
+        actor_runtime::working_directory(&preview_group, &final_preview)?;
+    }
     // Saving Enabled can stop or start a runtime. Verify its owner before
     // changing the saved member or shutting down any delivery work.
     let was_running = if enabled_patched {
@@ -403,6 +414,10 @@ fn update(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
             };
             final_actor.role = None;
             final_actor.normalize_runtime_constraints();
+            if !final_actor.launch_cwd.is_empty() {
+                actor_runtime::working_directory(doc, &final_actor)
+                    .map_err(|error| std::io::Error::other(error.message))?;
+            }
             let index = doc
                 .actors
                 .iter()
@@ -1018,7 +1033,11 @@ pub(super) fn lifecycle_leading(
     let effective_runtime = if original_actor.external_session_id.is_empty()
         && (matches!(kind, "actor.start" | "actor.restart") || replacing_running)
     {
-        Some(actor_profile_runtime::resolve(home, &original_actor)?.runtime)
+        let launch_actor = actor_profile_runtime::resolve(home, &original_actor)?;
+        if !launch_actor.launch_cwd.is_empty() && (kind != "actor.start" || !runtime_was_running) {
+            actor_runtime::working_directory(&group, &launch_actor)?;
+        }
+        Some(launch_actor.runtime)
     } else {
         None
     };

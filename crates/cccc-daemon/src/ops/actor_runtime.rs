@@ -191,6 +191,9 @@ pub(super) fn apply_resolved(
             },
         );
     }
+    if !actor.launch_cwd.is_empty() {
+        working_directory(group, actor)?;
+    }
     #[cfg(all(test, unix))]
     start_interleaving::run(&group.group_id, actor_id);
     // A closed confirmation PTY can still belong to its watcher until the next poll,
@@ -652,6 +655,40 @@ pub(super) fn working_directory(group: &GroupDoc, actor: &Actor) -> Result<PathB
             format!("scope not attached: {wanted}"),
         )
     })?;
+    if !actor.launch_cwd.is_empty() {
+        if !actor.external_session_id.is_empty() || actor.runtime.is_web_model() {
+            return Err(OpError::new(
+                "unsupported_launch_cwd",
+                "an actor launch directory requires a locally managed runtime",
+            ));
+        }
+        let path = PathBuf::from(&actor.launch_cwd);
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(OpError::new(
+                "invalid_launch_cwd",
+                "actor launch directory must be an existing absolute checkout root",
+            ));
+        }
+        let canonical = path
+            .canonicalize()
+            .map_err(|error| OpError::new("invalid_launch_cwd", error.to_string()))?;
+        let checkout = cccc_core::scope::detect(&canonical)
+            .map_err(|error| OpError::new("invalid_launch_cwd", error.to_string()))?;
+        let checkout_root = PathBuf::from(&checkout.url)
+            .canonicalize()
+            .map_err(|error| OpError::new("invalid_launch_cwd", error.to_string()))?;
+        if cccc_runtime::compatible_path(&canonical) != cccc_runtime::compatible_path(&path)
+            || checkout_root != canonical
+            || checkout.git_remote.is_empty()
+            || checkout.git_remote != scope.git_remote
+        {
+            return Err(OpError::new(
+                "invalid_launch_cwd",
+                "actor launch directory must be the canonical root of a checkout of the selected project",
+            ));
+        }
+        return Ok(canonical);
+    }
     let path = PathBuf::from(&scope.url);
     if !path.is_dir() {
         return Err(OpError::new(
