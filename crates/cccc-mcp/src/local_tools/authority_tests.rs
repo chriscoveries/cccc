@@ -64,7 +64,7 @@ impl Fixture {
         .expect("execution");
         let connector = bindings::load(&home).expect("load").remove(0);
         let token = bindings::dots_wake_token(&connector, &bound, "wake-one").expect("token");
-        let binding = bindings::dots_binding_for_token(&connector, &token, "cccc_repo_edit")
+        let binding = bindings::dots_binding_for_token(&connector, &token, "cccc_file")
             .expect("execution binding");
         bindings::validate_binding(&home, &binding).expect("current authority");
         Self {
@@ -153,31 +153,44 @@ async fn reply_gate(fixture: &Fixture, expected_op: &'static str) -> ReplyGate {
     }
 }
 
-fn local_calls() -> Vec<(&'static str, Value)> {
-    #[allow(unused_mut)]
-    let mut calls = vec![
+const PUBLIC_CONTENT: &str = "public-fixture-content";
+
+fn run_with_public_root(test: &str) -> bool {
+    const MARKER: &str = "CCCC_TEST_DOTS_PUBLIC_ROOT_CHILD";
+    if std::env::var(MARKER).as_deref() == Ok(test) {
+        return false;
+    }
+    let public = tempfile::tempdir().expect("public root");
+    std::fs::write(public.path().join("public.txt"), PUBLIC_CONTENT).expect("public file");
+    // Set the root in a child to avoid changing other tests' environment.
+    let name = format!("local_tools::authority_tests::{test}");
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", &name, "--nocapture"])
+        .env(MARKER, test)
+        .env(super::WEB_MODEL_FILE_ROOT_ENV, public.path())
+        .output()
+        .expect("run public-root fixture");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success()
+            && stdout
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed;")),
+        "{stdout}\n{stderr}"
+    );
+    true
+}
+
+fn local_reads() -> [(&'static str, Value, &'static str); 2] {
+    [
         (
-            "cccc_repo_edit",
-            json!({"action":"write","path":"marker.txt","content":"effect"}),
+            "cccc_repo",
+            json!({"action":"read","path":"private.txt"}),
+            "retired-task-content",
         ),
-        (
-            "cccc_apply_patch",
-            json!({"patch":"*** Begin Patch\n*** Add File: marker.txt\n+effect\n*** End Patch"}),
-        ),
-        ("cccc_file", json!({"path":"private.txt"})),
-    ];
-    #[cfg(unix)]
-    calls.extend([
-        (
-            "cccc_shell",
-            json!({"command":["sh","-c","printf effect > marker.txt"]}),
-        ),
-        (
-            "cccc_exec_command",
-            json!({"command":["sh","-c","printf effect > marker.txt"],"yield_time_ms":100}),
-        ),
-    ]);
-    calls
+        ("cccc_file", json!({"path":"public.txt"}), PUBLIC_CONTENT),
+    ]
 }
 
 async fn delayed_scope_call(
@@ -219,82 +232,46 @@ async fn delayed_scope_call(
     .await
     .expect("bounded local call");
     server.await.expect("server");
-    if !stop
-        && name == "cccc_exec_command"
-        && let Ok(started) = &result
-        && started["structuredContent"]["status"]["running"] == true
-    {
-        let id = started["structuredContent"]["session_id"]
-            .as_str()
-            .expect("session");
-        // A first poll may finish before the shell runs. Wait for the owned
-        // process to exit instead of racing its marker write with cleanup.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let page = crate::local_sessions::write(
-                    &fixture.home,
-                    &fixture.args(json!({"session_id":id,"yield_time_ms":100})),
-                )
-                .await
-                .expect("current owner can finish polling");
-                if page["status"]["running"] == false {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("owned command exited");
-    }
-    crate::local_sessions::shutdown(&fixture.home).expect("owned commands cleaned up");
     (result, request)
 }
 
 #[tokio::test]
 async fn dots_local_tools_reject_retired_authority_after_scope_reply() {
-    let mut executed = Vec::new();
-    let mut forwarded = true;
-    for (name, args) in local_calls() {
+    if run_with_public_root("dots_local_tools_reject_retired_authority_after_scope_reply") {
+        return;
+    }
+    for (name, args, _) in local_reads() {
         let fixture = Fixture::new();
         let (result, request) = delayed_scope_call(&fixture, name, args, true).await;
-        if result.is_ok() || fixture.root.join("marker.txt").exists() {
-            executed.push(name);
-        }
-        forwarded &= request.args.get("by") == Some(&json!(fixture.actor_id))
-            && request.args.get("_cccc_web_binding") == Some(&fixture.binding)
-            && request.args.get("group_id") == Some(&json!(fixture.group_id));
+        let error = result.expect_err("retired authority must refuse the read");
+        assert_eq!(error.code, "permission_denied", "{name}: {error:?}");
+        assert!(
+            error.message.contains("captured Web Model authority"),
+            "{name}: {error:?}"
+        );
+        assert_eq!(request.args.get("by"), Some(&json!(fixture.actor_id)));
+        assert_eq!(
+            request.args.get("_cccc_web_binding"),
+            Some(&fixture.binding)
+        );
+        assert_eq!(request.args.get("group_id"), Some(&json!(fixture.group_id)));
     }
-    assert!(
-        executed.is_empty(),
-        "retired authority executed local tools: {executed:?}"
-    );
-    assert!(
-        forwarded,
-        "scope must preserve Group, caller and captured task authority"
-    );
 }
 
 #[tokio::test]
 async fn dots_local_tools_preserve_valid_authority_and_forward_scope_identity() {
-    for (name, args) in local_calls() {
+    if run_with_public_root("dots_local_tools_preserve_valid_authority_and_forward_scope_identity")
+    {
+        return;
+    }
+    for (name, args, content) in local_reads() {
         let fixture = Fixture::new();
         let (result, request) = delayed_scope_call(&fixture, name, args, false).await;
+        let result = result.expect("current authority must allow the read");
         assert!(
-            result.is_ok(),
-            "current authority must still execute {name}"
+            result.to_string().contains(content),
+            "{name} must return its file: {result}"
         );
-        if name == "cccc_file" {
-            assert!(
-                result
-                    .expect("read")
-                    .to_string()
-                    .contains("retired-task-content")
-            );
-        } else {
-            assert!(
-                fixture.root.join("marker.txt").exists(),
-                "valid {name} must perform its local effect"
-            );
-        }
         assert!(
             request.args.get("by") == Some(&json!(fixture.actor_id)),
             "scope must preserve caller"
@@ -315,6 +292,9 @@ fn dots_file_worker_rechecks_authority_when_dequeued() {
     use std::future::Future;
     use std::task::Poll;
 
+    if run_with_public_root("dots_file_worker_rechecks_authority_when_dequeued") {
+        return;
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -328,7 +308,7 @@ fn dots_file_worker_rechecks_authority_when_dequeued() {
             release,
             server,
         } = reply_gate(&fixture, "group_show").await;
-        let args = fixture.args(json!({"path":"private.txt"}));
+        let args = fixture.args(json!({"path":"public.txt"}));
         let scope = super::scope(&client, &args);
         let send_scope = async {
             observed.await.expect("scope read reached");
