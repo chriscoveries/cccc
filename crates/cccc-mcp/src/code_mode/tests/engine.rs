@@ -3,7 +3,7 @@ use crate::code_mode;
 use base64::Engine;
 use cccc_client::DaemonClient;
 use cccc_contracts::{Actor, ActorRuntime, DaemonRequest};
-use cccc_core::{GroupStore, HomeLayout, capabilities::CapabilityStore};
+use cccc_core::{GroupStore, HomeLayout};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -128,7 +128,7 @@ async fn nested_commands_survive_poll_deadlines_and_cancel_only_with_the_cell() 
         return;
     }
     let fixture = std::sync::Arc::new(NativeEngine::new().await);
-    let capabilities = CapabilityStore::new(fixture.home.clone());
+    let capabilities = cccc_core::capabilities::CapabilityStore::new(fixture.home.clone());
     let pack = capabilities
         .import_record(json!({
             "id":"pack:fixture-shell","kind":"pack","name":"Fixture Shell","tool_names":["cccc_shell"]
