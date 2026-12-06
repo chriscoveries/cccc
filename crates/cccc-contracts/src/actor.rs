@@ -292,6 +292,8 @@ pub struct Actor {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub default_scope_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub launch_cwd: String,
     #[serde(default)]
     pub submit: ActorSubmit,
     #[serde(default)]
@@ -361,6 +363,7 @@ impl Actor {
             command: Vec::new(),
             env: BTreeMap::new(),
             default_scope_key: String::new(),
+            launch_cwd: String::new(),
             submit: ActorSubmit::default(),
             capability_autoload: Vec::new(),
             capability_hidden: Vec::new(),

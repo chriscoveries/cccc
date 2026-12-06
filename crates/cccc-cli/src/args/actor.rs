@@ -58,7 +58,13 @@ pub enum ActorAction {
     /// Restart a managed agent.
     Restart(ActorTarget),
     /// Restart an agent on a new session instead of resuming its saved one.
-    NewSession(ActorTarget),
+    NewSession {
+        #[command(flatten)]
+        target: ActorTarget,
+        /// Cut only at the idle turn generation reported by actor list.
+        #[arg(long)]
+        if_idle_at: Option<String>,
+    },
     /// Update agent settings; running managed sessions apply launch settings on restart.
     Update {
         /// Agent ID within the Group.
@@ -81,6 +87,9 @@ pub enum ActorAction {
         /// Attached project directory for the default workspace; empty inherits the Group scope.
         #[arg(long)]
         scope: Option<String>,
+        /// Absolute checkout root for the next managed launch. An empty value clears it.
+        #[arg(long)]
+        launch_cwd: Option<String>,
         /// Launch command with arguments, parsed as one quoted command line.
         #[arg(long)]
         command: Option<String>,

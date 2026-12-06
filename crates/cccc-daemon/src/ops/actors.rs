@@ -238,6 +238,14 @@ fn update(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     patch.remove("runtime_confirmation_paused");
     patch.remove("runtime_confirmation_pause_reason");
     patch.remove(actor_runtime::AUTOMATIC_LIFECYCLE);
+    if patch.contains_key("launch_cwd")
+        && string_arg(request, "by").as_deref().unwrap_or("user") != "user"
+    {
+        return Err(OpError::new(
+            "permission_denied",
+            "only a user can set an actor launch directory",
+        ));
+    }
     if let Some(value) = patch.get("default_scope_key") {
         let reference = value
             .as_str()
@@ -341,6 +349,9 @@ fn update(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
         // Echoing Enabled must not turn a metadata update into a start.
         enabled_patched &= !final_preview.enabled;
     }
+    if !final_preview.launch_cwd.is_empty() {
+        actor_runtime::working_directory(&preview_group, &final_preview)?;
+    }
     // Saving Enabled can stop or start a runtime. Verify its owner before
     // changing the saved member or shutting down any delivery work.
     let was_running = if enabled_patched {
@@ -405,6 +416,10 @@ fn update(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
             };
             final_actor.role = None;
             final_actor.normalize_runtime_constraints();
+            if !final_actor.launch_cwd.is_empty() {
+                actor_runtime::working_directory(doc, &final_actor)
+                    .map_err(|error| std::io::Error::other(error.message))?;
+            }
             let index = doc
                 .actors
                 .iter()
@@ -974,6 +989,19 @@ pub(super) fn lifecycle_leading(
         _ => ActorAction::Restart,
     };
     authorize(&group, request, action, &actor_id)?;
+    let idle_generation = request
+        .args
+        .get("if_idle_at")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|value| !value.is_empty() && value.len() <= 256)
+                .ok_or_else(|| OpError::invalid("if_idle_at must be a nonempty turn generation"))
+        })
+        .transpose()?;
+    if idle_generation.is_some() && kind != "actor.new_session" {
+        return Err(OpError::invalid("if_idle_at requires actor new-session"));
+    }
     if kind != "actor.stop" {
         // Stopping stays available; a start waits for the switch's retry.
         super::actor_switch::refuse_pending(home, &group_id, &actor_id)?;
@@ -1036,7 +1064,11 @@ pub(super) fn lifecycle_leading(
     let effective_runtime = if original_actor.external_session_id.is_empty()
         && (matches!(kind, "actor.start" | "actor.restart") || replacing_running)
     {
-        Some(actor_profile_runtime::resolve(home, &original_actor)?.runtime)
+        let launch_actor = actor_profile_runtime::resolve(home, &original_actor)?;
+        if !launch_actor.launch_cwd.is_empty() && (kind != "actor.start" || !runtime_was_running) {
+            actor_runtime::working_directory(&group, &launch_actor)?;
+        }
+        Some(launch_actor.runtime)
     } else {
         None
     };
@@ -1053,6 +1085,9 @@ pub(super) fn lifecycle_leading(
     } else {
         None
     };
+    if let Some(expected) = idle_generation {
+        stop_at_idle_generation(home, &group_id, &actor_id, expected)?;
+    }
     if kind != "actor.start" || !runtime_was_running || retry_claude_trust {
         let reason = delivery_shutdown_reason(home, &group_id, &original_actor, kind)?;
         super::codex_voice_analyst::lifecycle_timing::run_sync("actor.delivery_shutdown", || {
@@ -1243,6 +1278,31 @@ pub(super) fn delivery_shutdown_reason(
     } else {
         actor_delivery::ShutdownReason::Replace
     })
+}
+
+fn stop_at_idle_generation(
+    home: &HomeLayout,
+    group_id: &str,
+    actor_id: &str,
+    expected: &str,
+) -> Result<(), OpError> {
+    let refused = |error: std::io::Error| OpError::new("idle_cut_refused", error.to_string());
+    #[cfg(unix)]
+    if crate::session_owner::enabled(home) {
+        return crate::session_owner::control(
+            group_id,
+            actor_id,
+            None,
+            crate::session_owner::Control::StopIfIdle {
+                turn_generation: expected.into(),
+            },
+        )
+        .map_err(refused)?
+        .map(|_| ())
+        .ok_or_else(|| OpError::new("idle_cut_refused", "actor idle state is unavailable"));
+    }
+    let _ = home;
+    super::local_headless::stop_if_idle(group_id, actor_id, expected).map_err(refused)
 }
 
 #[derive(Clone, Copy)]

@@ -47,8 +47,16 @@ pub async fn run(client: &DaemonClient, home: &HomeLayout, args: ActorArgs) -> R
         ActorAction::Start(target) => lifecycle(client, home, "actor_start", target).await?,
         ActorAction::Stop(target) => lifecycle(client, home, "actor_stop", target).await?,
         ActorAction::Restart(target) => lifecycle(client, home, "actor_restart", target).await?,
-        ActorAction::NewSession(target) => {
-            lifecycle(client, home, "actor_new_session", target).await?
+        ActorAction::NewSession { target, if_idle_at } => {
+            let mut args = json!({
+                "group_id":group(home, target.group_id)?,
+                "actor_id":target.actor_id,
+                "by":target.by
+            });
+            if let Some(generation) = if_idle_at {
+                args["if_idle_at"] = json!(generation);
+            }
+            call(client, "actor_new_session", args).await?
         }
         ActorAction::Update {
             actor_id,
@@ -58,6 +66,7 @@ pub async fn run(client: &DaemonClient, home: &HomeLayout, args: ActorArgs) -> R
             runtime,
             runtime_mode,
             scope,
+            launch_cwd,
             command,
             env: raw_env,
             submit,
@@ -69,6 +78,7 @@ pub async fn run(client: &DaemonClient, home: &HomeLayout, args: ActorArgs) -> R
             optional(&mut patch, "model_label", model_label);
             optional(&mut patch, "runtime", runtime);
             optional(&mut patch, "runtime_mode", runtime_mode);
+            optional(&mut patch, "launch_cwd", launch_cwd);
             if let Some(scope) = scope {
                 patch.insert(
                     "default_scope_key".into(),
