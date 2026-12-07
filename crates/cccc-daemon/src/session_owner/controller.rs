@@ -1495,7 +1495,14 @@ pub(super) fn finish(
         .cloned()
         .collect::<Vec<_>>();
     let mut held = BTreeSet::new();
-    let mut report = finish_clients(clients, mode, request_id, &mut held)?;
+    let mut roster: BTreeMap<String, Vec<ActorRef>> = BTreeMap::new();
+    for registration in controller.members.lock().map_err(poisoned)?.values() {
+        roster
+            .entry(registration.client.address.owner_id.clone())
+            .or_default()
+            .push(registration.actor.clone());
+    }
+    let mut report = finish_clients(clients, mode, request_id, &mut held, &roster)?;
     if mode == ShutdownMode::PreserveAgents {
         let remote = super::remote::read(
             home,
@@ -1520,6 +1527,7 @@ fn finish_clients(
     mode: ShutdownMode,
     request_id: String,
     held: &mut BTreeSet<super::remote::MemberKey>,
+    roster: &BTreeMap<String, Vec<ActorRef>>,
 ) -> io::Result<ShutdownReport> {
     let mut report = ShutdownReport {
         v: 1,
@@ -1577,7 +1585,7 @@ fn finish_clients(
                     let operation = match client.mutate(Mutation::StopAll) {
                         Ok(operation) => operation,
                         Err(error) if client.retired_after_signal(&error) => {
-                            confirm_signal_retired(&mut report, &client, &before);
+                            confirm_signal_retired(&mut report, &client, &before, roster);
                             return Ok(());
                         }
                         Err(error) => return Err(error),
@@ -1627,7 +1635,7 @@ fn finish_clients(
                             }
                         }
                         Err(error) if client.retired_after_signal(&error) => {
-                            confirm_signal_retired(&mut report, &client, &before);
+                            confirm_signal_retired(&mut report, &client, &before, roster);
                         }
                         Err(error) => match before {
                             Ok(before) => {
@@ -1677,18 +1685,28 @@ fn confirm_signal_retired(
     report: &mut ShutdownReport,
     client: &Client,
     before: &io::Result<OwnerSnapshot>,
+    roster: &BTreeMap<String, Vec<ActorRef>>,
 ) {
     tracing::info!(
         pid = client.address.pid,
         "owner retired itself on a termination signal during stop"
     );
-    if let Ok(before) = before {
-        report.confirmed_stopped.extend(
+    match before {
+        Ok(before) => report.confirmed_stopped.extend(
             before
                 .actors
                 .iter()
                 .map(|snapshot| identity(&snapshot.actor, &client.address.owner_id)),
-        );
+        ),
+        // The owner retired before it could be observed: the daemon's own
+        // roster still names the members it registered on this owner.
+        Err(_) => report.confirmed_stopped.extend(
+            roster
+                .get(&client.address.owner_id)
+                .into_iter()
+                .flatten()
+                .map(|actor| identity(actor, &client.address.owner_id)),
+        ),
     }
 }
 
@@ -1713,6 +1731,7 @@ pub(super) fn stop_offline(home: &HomeLayout) -> anyhow::Result<Option<ShutdownR
         ShutdownMode::Stop,
         uuid::Uuid::new_v4().simple().to_string(),
         &mut BTreeSet::new(),
+        &BTreeMap::new(),
     );
     if let Some(error) = discovery_error {
         return Err(error.into());
@@ -2414,6 +2433,7 @@ mod tests {
                 ShutdownMode::Stop,
                 "stop-all".into(),
                 &mut BTreeSet::new(),
+                &BTreeMap::new(),
             )
             .is_err()
         );
@@ -2447,6 +2467,7 @@ mod tests {
                 ShutdownMode::Stop,
                 "request".into(),
                 &mut BTreeSet::new(),
+                &BTreeMap::new(),
             )
         };
 
@@ -2457,5 +2478,58 @@ mod tests {
         // The owner is gone but left its record: unconfirmed work stays an error.
         std::fs::write(temp.path().join("address.json"), b"{}").expect("write record");
         stop(&client).expect_err("a surviving record is not a confirmed stop");
+    }
+
+    #[test]
+    fn stop_lists_the_daemon_roster_when_the_owner_retired_before_it_could_be_observed() {
+        let temp = tempfile::tempdir().expect("isolated owner directory");
+        std::fs::File::create(temp.path().join("owner.lock")).expect("create original owner lock");
+        std::fs::write(temp.path().join("owned-process-groups.json"), b"[]")
+            .expect("write empty ledger");
+        // A disconnected client fails both the snapshot and StopAll with a
+        // peer-closed error, as an owner that retired on its own signal does.
+        let client = Arc::new(Client::disconnected(super::super::transport::Address {
+            owner_id: "fixture".into(),
+            instance: "fixture".into(),
+            contract: super::super::protocol::CONTRACT,
+            pid: std::process::id(),
+            socket: temp.path().join("control.sock"),
+        }));
+        let actors: Vec<ActorRef> = ["a", "b", "c"]
+            .into_iter()
+            .map(|id| ActorRef {
+                group_id: "g".into(),
+                actor_id: id.into(),
+                actor_created_at: "t".into(),
+                generation: None,
+            })
+            .collect();
+        let other = ActorRef {
+            actor_id: "elsewhere".into(),
+            ..actors[0].clone()
+        };
+        let roster = BTreeMap::from([
+            ("fixture".to_string(), actors.clone()),
+            ("another-owner".to_string(), vec![other]),
+        ]);
+        let report = finish_clients(
+            vec![client],
+            ShutdownMode::Stop,
+            "request".into(),
+            &mut BTreeSet::new(),
+            &roster,
+        )
+        .expect("a self-retired owner is not a failure");
+        let listed: BTreeSet<String> = report
+            .confirmed_stopped
+            .iter()
+            .map(|identity| identity.actor_id.clone())
+            .collect();
+        assert_eq!(
+            listed,
+            BTreeSet::from(["a".to_string(), "b".to_string(), "c".to_string()]),
+            "every actor of the retired owner, and only those, is listed"
+        );
+        assert!(report.unconfirmed.is_empty());
     }
 }
