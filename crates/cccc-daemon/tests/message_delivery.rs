@@ -1260,6 +1260,31 @@ fn exact_message_history_is_visible_generation_scoped_and_non_consuming() {
             .clone();
         ledger::append(&path, &newer).expect("newer event");
     }
+    // Delivery bookkeeping for the sends above is asynchronous and can land
+    // after a snapshot taken too early, racing the byte-equality assertion
+    // below. Wait for true quiescence first: in a stopped group no new writes
+    // are triggered once the in-flight delivery artifacts land, so length
+    // stability across a full second means the ledger has gone quiet for good.
+    let settle_deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut last_len = 0_u64;
+    let mut stable_polls = 0;
+    loop {
+        let len = std::fs::metadata(&path).expect("ledger metadata").len();
+        if len == last_len {
+            stable_polls += 1;
+        } else {
+            stable_polls = 0;
+            last_len = len;
+        }
+        if stable_polls >= 4 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < settle_deadline,
+            "ledger never went quiet after the seeding sends"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
     let before = std::fs::read(&path).expect("ledger before read");
     let exact = call(
         &home,
@@ -1275,30 +1300,7 @@ fn exact_message_history_is_visible_generation_scoped_and_non_consuming() {
             .contains(&body)
     );
     assert_eq!(exact.result["has_more"], false);
-    // Asynchronous delivery bookkeeping for the sends above can land after the
-    // snapshot depending on scheduler timing. The property under test is that
-    // the exact lookup itself appends nothing: existing bytes are untouched
-    // and no conversational or read-tracking event appears. Runtime delivery
-    // artifacts of the sends are tolerated; an incomplete trailing write is
-    // ignored because it is not yet a committed event.
-    let after = std::fs::read(&path).expect("ledger after read");
-    assert!(
-        after.starts_with(&before),
-        "exact message read rewrote existing ledger history"
-    );
-    for line in after[before.len()..]
-        .split(|&b| b == b'\n')
-        .filter(|l| !l.is_empty())
-    {
-        let Ok(event) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-        let kind = event["kind"].as_str().unwrap_or("");
-        assert!(
-            kind.starts_with("runtime."),
-            "exact message read appended a non-runtime event: {kind}"
-        );
-    }
+    assert_eq!(std::fs::read(&path).expect("ledger after read"), before);
     let notice = call(
         &home,
         "system_notify",
