@@ -379,7 +379,7 @@ mod tests {
         let request = cccc_contracts::DaemonRequest {
             v: 1,
             op: "ping".into(),
-            args: Map::new(),
+            args: Default::default(),
         };
         let locks = DispatchLocks::default();
         let probe = locks.clone();
