@@ -1426,3 +1426,231 @@ mod tests {
         assert_eq!(terminal_outcome(None, Some(1)), (false, true));
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod query_memory {
+    use super::*;
+    use std::io::{BufWriter, Write};
+
+    // Keep this test-only baseline beside the patched code. Each nextest case
+    // starts in a fresh process, so the high-water marks are independent.
+    impl StatusSnapshot<'_> {
+        fn baseline<T>(
+            home: &HomeLayout,
+            group_id: &str,
+            event_ids: &[String],
+            use_snapshot: impl FnOnce(&StatusSnapshot<'_>) -> T,
+        ) -> Result<T, OpError> {
+            let group = store(home)?.load(group_id).map_err(|_| {
+                OpError::new("group_not_found", format!("group not found: {group_id}"))
+            })?;
+            let path = store(home)?.ledger_path(group_id).map_err(OpError::io)?;
+            let cursors = inbox::cursors(home, group_id).map_err(OpError::io)?;
+            ledger::inspect_status(&path, |events, positions, actor_generations| {
+            let cursor_positions = cursors
+                .into_iter()
+                .filter_map(|(actor_id, event_id)| {
+                    positions
+                        .get(&event_id)
+                        .copied()
+                        .map(|index| (actor_id, index))
+                })
+                .collect();
+            let scan_start = event_ids
+                .iter()
+                .filter_map(|event_id| positions.get(event_id.as_str()).copied())
+                .filter(|&pos| events.get(pos).is_some_and(|e| e.kind == "chat.message"))
+                .min()
+                .unwrap_or(events.len());
+            let tail_events = events.get(scan_start..).unwrap_or_default();
+            let (delivery_statuses, reply_positions, cancellation_positions) =
+                collect_message_outcomes_from(events.iter().enumerate().skip(scan_start));
+            let connect_receipts = tail_events.iter().filter(|event| event.kind == "chat.cross_group_receipt" && event.by == "system" && event.data.get("transport").and_then(Value::as_str) == Some("connect")).filter_map(|event| {
+                let source = event.data.get("source_event_id")?.as_str()?;
+                Some((source.to_owned(), json!({"state":event.data.get("status"), "error":event.data.get("error"), "remote_event_id":event.data.get("remote_event_id")})))
+            }).collect();
+            let retired_bridge = tail_events.iter().filter(|event| cccc_core::group_bridge_retirement::is_retired_receipt(event)).filter_map(|event| event.data.get("source_event_id")?.as_str().map(str::to_owned)).collect();
+            let web_model_deliveries = web_model_delivery_statuses(&group, tail_events, event_ids);
+            use_snapshot(&StatusSnapshot {
+                group,
+                events,
+                positions,
+                cursor_positions,
+                actor_generations,
+                reply_positions,
+                delivery_statuses,
+                cancellation_positions,
+                connect_receipts,
+                retired_bridge,
+                web_model_deliveries,
+                foreman_tenures: std::cell::OnceCell::new(),
+            })
+        })
+        .map_err(OpError::io)
+        }
+    }
+
+    fn peak_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .expect("process status")
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .and_then(|value| value.split_ascii_whitespace().next())
+            .expect("peak RSS")
+            .parse()
+            .expect("KiB")
+    }
+
+    fn measure(status: bool, patched: bool, trial: usize) {
+        const N: usize = 8192;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = HomeLayout::from_path(temp.path()).expect("home");
+        let store = store(&home).expect("store");
+        let group = store.create("measurement", "").expect("group");
+        let id = group.group_id;
+        let path = store.ledger_path(&id).expect("ledger");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .expect("ledger file");
+        let mut writer = BufWriter::new(file);
+        let text = "x".repeat(4096);
+        let mut first = String::new();
+        for n in 0..N {
+            let mut message = Event::new("chat.message", &id);
+            message.by = "user".into();
+            message.data.insert(
+                "text".into(),
+                if status { json!("short") } else { json!(text) },
+            );
+            message.data.insert("to".into(), json!(["peer"]));
+            message.data.insert("message_mode".into(), json!("send"));
+            if n == 0 {
+                first.clone_from(&message.id);
+            }
+            serde_json::to_writer(&mut writer, &message).expect("encode");
+            writeln!(writer).expect("newline");
+            if status {
+                let mut delivery = Event::new("runtime.delivery", &id);
+                delivery.by = "system".into();
+                delivery.data = json!({"actor_id":"peer","source_event_id":message.id,
+                    "state":"failed","reason":text})
+                .as_object()
+                .expect("data")
+                .clone();
+                serde_json::to_writer(&mut writer, &delivery).expect("encode");
+                writeln!(writer).expect("newline");
+            }
+        }
+        writer.flush().expect("flush");
+        drop(writer);
+        ledger::inspect(&path, |_, positions| {
+            assert!(positions.contains_key(&first))
+        })
+        .expect("prime");
+        let warm = peak_kib();
+        if status {
+            let ids = std::slice::from_ref(&first);
+            let check = |snapshot: &StatusSnapshot<'_>| {
+                assert_eq!(snapshot.delivery_statuses[&first]["peer"].reason, text);
+                assert_eq!(
+                    snapshot.delivery_statuses.len(),
+                    if patched { 1 } else { N }
+                );
+                snapshot.for_events(ids, false)
+            };
+            let result = if patched {
+                StatusSnapshot::with(&home, &id, ids, check)
+            } else {
+                StatusSnapshot::baseline(&home, &id, ids, check)
+            }
+            .expect("status");
+            assert_eq!(result.len(), 1);
+            assert!(result.contains_key(&first));
+        } else {
+            let remote_source_event_id = first.as_str();
+            let found = if patched {
+                super::super::message_idempotency::find_cancellation(&path, remote_source_event_id)
+                    .expect("lookup")
+            } else {
+                ledger::read_all(&path)
+                    .expect("baseline read")
+                    .into_iter()
+                    .find(|event| {
+                        event.kind == "chat.reply_request.cancelled"
+                            && event.data.get("source_event_id").and_then(Value::as_str)
+                                == Some(remote_source_event_id)
+                    })
+            };
+            assert!(found.is_none());
+        }
+        let peak = peak_kib();
+        let path = if status { "status" } else { "cancellation" };
+        let version = if patched { "after" } else { "before" };
+        println!(
+            "QUERY_RSS path={path} version={version} trial={trial} warm_kib={warm} peak_kib={peak} growth_kib={}",
+            peak.saturating_sub(warm)
+        );
+    }
+
+    #[test]
+    fn peak_rss_cancellation_before_1() {
+        measure(false, false, 1);
+    }
+
+    #[test]
+    fn peak_rss_cancellation_before_2() {
+        measure(false, false, 2);
+    }
+
+    #[test]
+    fn peak_rss_cancellation_before_3() {
+        measure(false, false, 3);
+    }
+
+    #[test]
+    fn peak_rss_cancellation_after_1() {
+        measure(false, true, 1);
+    }
+
+    #[test]
+    fn peak_rss_cancellation_after_2() {
+        measure(false, true, 2);
+    }
+
+    #[test]
+    fn peak_rss_cancellation_after_3() {
+        measure(false, true, 3);
+    }
+
+    #[test]
+    fn peak_rss_status_before_1() {
+        measure(true, false, 1);
+    }
+
+    #[test]
+    fn peak_rss_status_before_2() {
+        measure(true, false, 2);
+    }
+
+    #[test]
+    fn peak_rss_status_before_3() {
+        measure(true, false, 3);
+    }
+
+    #[test]
+    fn peak_rss_status_after_1() {
+        measure(true, true, 1);
+    }
+
+    #[test]
+    fn peak_rss_status_after_2() {
+        measure(true, true, 2);
+    }
+
+    #[test]
+    fn peak_rss_status_after_3() {
+        measure(true, true, 3);
+    }
+}
