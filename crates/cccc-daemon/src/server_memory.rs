@@ -72,6 +72,7 @@ fn resident_kib() -> Option<u64> {
 }
 
 fn trim(first: bool) {
+    cccc_core::ledger_index::evict_idle_oversized(PERIOD);
     let before = resident_kib();
     let started = Instant::now();
     let released = cccc_linux_memory::trim_unused_pages();

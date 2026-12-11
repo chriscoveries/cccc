@@ -250,7 +250,7 @@ pub(crate) fn note_append(path: &Path, event: &Event, encoded_len: usize) {
     }
 }
 
-pub use cache::Stats;
+pub use cache::{Stats, evict_idle_oversized};
 
 /// Read-only diagnostics of the shared ledger index cache.
 pub fn stats() -> Stats {

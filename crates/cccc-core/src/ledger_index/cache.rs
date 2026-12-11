@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 const MAX_ENTRIES: usize = 32;
 const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
@@ -11,6 +12,8 @@ struct CacheEntry {
     index: Arc<RwLock<LedgerIndex>>,
     source_bytes: u64,
     last_used: u64,
+    // Background appends touch the LRU but do not need a resident index.
+    last_query: Instant,
 }
 
 struct IndexCache {
@@ -102,6 +105,7 @@ impl IndexCache {
                 .saturating_add(source_bytes);
             cached.source_bytes = source_bytes;
             cached.last_used = self.clock;
+            cached.last_query = Instant::now();
             self.counters.hits += 1;
             Arc::clone(&cached.index)
         } else {
@@ -112,6 +116,7 @@ impl IndexCache {
                     index: Arc::clone(&index),
                     source_bytes,
                     last_used: self.clock,
+                    last_query: Instant::now(),
                 },
             );
             self.source_bytes = self.source_bytes.saturating_add(source_bytes);
@@ -155,6 +160,21 @@ impl IndexCache {
         let removed = self.entries.remove(path)?;
         self.source_bytes = self.source_bytes.saturating_sub(removed.source_bytes);
         Some(removed)
+    }
+
+    fn evict_idle_oversized(&mut self, now: Instant, idle: Duration) -> Vec<CacheEntry> {
+        let limit = self.max_source_bytes;
+        let mut retired = Vec::new();
+        for (_, cached) in self.entries.extract_if(|_, cached| {
+            cached.source_bytes > limit
+                && Arc::strong_count(&cached.index) == 1
+                && now.saturating_duration_since(cached.last_query) >= idle
+        }) {
+            self.source_bytes = self.source_bytes.saturating_sub(cached.source_bytes);
+            self.counters.evictions += 1;
+            retired.push(cached);
+        }
+        retired
     }
 
     fn evict(&mut self, protected: &Path) -> Vec<CacheEntry> {
@@ -225,6 +245,16 @@ pub(super) fn update_weight(path: &Path, source_bytes: u64, expected: &Arc<RwLoc
     drop(retired);
 }
 
+/// Release unpinned indexes larger than the base budget after a quiet period
+/// without queries. A later query rebuilds the index from the ledger.
+pub fn evict_idle_oversized(idle: Duration) {
+    let retired = cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .evict_idle_oversized(Instant::now(), idle);
+    drop(retired);
+}
+
 pub(super) fn invalidate(path: &Path) {
     let retired = {
         let mut cache = cache()
@@ -283,6 +313,29 @@ mod tests {
         assert!(cache.entries.contains_key(Path::new("small")));
         assert_eq!(cache.source_bytes, 22);
         assert_eq!(Arc::strong_count(&active), 2);
+    }
+
+    #[test]
+    fn idle_eviction_spares_pinned_recent_and_budgeted_indexes() {
+        let mut cache = IndexCache::new(4, 10);
+        let path = Path::new("large");
+        let small = Path::new("small");
+        let active = cache.entry(path, 20).0;
+        cache.entry(small, 10);
+        let idle = Duration::from_secs(300);
+        let queried = cache.entries[small].last_query;
+        assert!(cache.evict_idle_oversized(queried + idle, idle).is_empty());
+        drop(active);
+        assert!(cache.evict_idle_oversized(queried, idle).is_empty());
+
+        // An append updates the weight without extending the query lifetime.
+        let writer = cache.get(path).expect("cached index");
+        cache.update_weight(path, 21, &writer);
+        drop(writer);
+        assert_eq!(cache.evict_idle_oversized(queried + idle, idle).len(), 1);
+        assert!(cache.entries.contains_key(small));
+        assert_eq!(cache.stats().budget_bytes, 10);
+        assert_eq!(cache.stats().evictions, 1);
     }
 
     #[test]
