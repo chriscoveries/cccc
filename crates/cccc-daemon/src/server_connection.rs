@@ -618,3 +618,211 @@ mod tests {
         assert!(task.await.expect("join").is_ok());
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod ipc_memory {
+    use super::*;
+
+    mod baseline {
+        use super::*;
+
+        pub(super) async fn handle<S>(
+            stream: S,
+            home: HomeLayout,
+            shutdown: &watch::Sender<bool>,
+            dispatch_locks: &DispatchLocks,
+        ) -> Result<()>
+        where
+            S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        {
+            let mut stream = BufReader::new(stream);
+            loop {
+                let mut bytes = Vec::new();
+                let mut limited = (&mut stream).take((MAX_REQUEST_BYTES + 1) as u64);
+                let count = tokio::time::timeout(
+                    REQUEST_READ_TIMEOUT,
+                    limited.read_until(b'\n', &mut bytes),
+                )
+                .await
+                .context("daemon request read timed out")??;
+                if count == 0 {
+                    break;
+                }
+                let oversized = bytes.len() > MAX_REQUEST_BYTES;
+                if oversized {
+                    write_response(
+                        stream.get_mut(),
+                        &DaemonResponse::failure("request_too_large", "request exceeds 16 MiB"),
+                    )
+                    .await?;
+                    break;
+                }
+                let request = match serde_json::from_slice::<DaemonRequest>(&bytes) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        write_response(
+                            stream.get_mut(),
+                            &DaemonResponse::failure("invalid_request", error.to_string()),
+                        )
+                        .await?;
+                        continue;
+                    }
+                };
+                if request.op == "events_stream" {
+                    return crate::server_events_stream::handle(
+                        stream,
+                        home,
+                        request,
+                        shutdown.subscribe(),
+                    )
+                    .await;
+                }
+                if matches!(
+                    request.op.as_str(),
+                    "term_attach" | "voice_secretary_terminal_attach"
+                ) {
+                    return crate::server_terminal_attach::handle(
+                        stream,
+                        home,
+                        request,
+                        shutdown.subscribe(),
+                    )
+                    .await;
+                }
+                let response = response(&home, request, shutdown, dispatch_locks).await;
+                write_response(stream.get_mut(), &response).await?;
+            }
+            Ok(())
+        }
+
+        pub(crate) async fn response(
+            home: &HomeLayout,
+            request: DaemonRequest,
+            shutdown: &watch::Sender<bool>,
+            dispatch_locks: &DispatchLocks,
+        ) -> DaemonResponse {
+            if request.op == "host_status" {
+                return crate::dispatch::response(
+                    dispatch_locks.host_status.get(home, &request).await,
+                );
+            }
+            if crate::ops::capabilities::staged::handles(&request) {
+                return crate::dispatch::response(
+                    crate::ops::capabilities::staged::run(home, &request, dispatch_locks).await,
+                );
+            }
+            let should_shutdown = matches!(
+                request.op.as_str(),
+                "shutdown" | "shutdown_preserving_agents"
+            );
+            let permit = dispatch_locks.acquire_for(home, &request).await;
+            let home = home.clone();
+            let request_for_dispatch = request.clone();
+            let response = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                dispatch(&home, &request_for_dispatch)
+            })
+            .await
+            .unwrap_or_else(|error| DaemonResponse::failure("dispatch_failed", error.to_string()));
+            if should_shutdown && response.ok {
+                shutdown.send(true).ok();
+            }
+            response
+        }
+
+        async fn write_response<W>(write: &mut W, response: &DaemonResponse) -> Result<()>
+        where
+            W: tokio::io::AsyncWrite + Unpin,
+        {
+            let mut payload = serde_json::to_vec(response)?;
+            payload.push(b'\n');
+            write.write_all(&payload).await?;
+            write.flush().await?;
+            Ok(())
+        }
+    }
+
+    fn peak_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .expect("process status")
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .and_then(|value| value.split_ascii_whitespace().next())
+            .expect("peak RSS")
+            .parse()
+            .expect("KiB")
+    }
+
+    // Stream the argument in small chunks so the client never materializes
+    // the whole payload. Ping ignores the padding and returns a small reply.
+    async fn measure(patched: bool, trial: usize) {
+        let temp = tempfile::tempdir().expect("temporary home");
+        let home = HomeLayout::from_path(temp.path()).expect("home");
+        home.initialize().expect("initialize");
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (shutdown, _) = watch::channel(false);
+        let locks = DispatchLocks::default();
+        let initial = peak_kib();
+        let task = tokio::spawn(async move {
+            if patched {
+                super::handle(server, home, &shutdown, &locks).await
+            } else {
+                baseline::handle(server, home, &shutdown, &locks).await
+            }
+        });
+        client
+            .write_all(br#"{"v":1,"op":"ping","args":{"padding":""#)
+            .await
+            .expect("prefix");
+        let chunk = vec![b'x'; 8192];
+        for _ in 0..1536 {
+            client.write_all(&chunk).await.expect("payload");
+        }
+        client.write_all(b"\"}}\n").await.expect("suffix");
+        client.shutdown().await.expect("close writer");
+        let mut line = String::new();
+        BufReader::new(client)
+            .read_line(&mut line)
+            .await
+            .expect("reply");
+        let response: DaemonResponse = serde_json::from_str(&line).expect("framed response");
+        assert!(response.ok);
+        task.await.expect("join").expect("connection");
+        let peak = peak_kib();
+        let version = if patched { "after" } else { "before" };
+        println!(
+            "QUERY_RSS path=ipc version={version} trial={trial} warm_kib={initial} peak_kib={peak} growth_kib={}",
+            peak.saturating_sub(initial)
+        );
+    }
+
+    #[tokio::test]
+    async fn peak_rss_ipc_before_1() {
+        measure(false, 1).await;
+    }
+
+    #[tokio::test]
+    async fn peak_rss_ipc_before_2() {
+        measure(false, 2).await;
+    }
+
+    #[tokio::test]
+    async fn peak_rss_ipc_before_3() {
+        measure(false, 3).await;
+    }
+
+    #[tokio::test]
+    async fn peak_rss_ipc_after_1() {
+        measure(true, 1).await;
+    }
+
+    #[tokio::test]
+    async fn peak_rss_ipc_after_2() {
+        measure(true, 2).await;
+    }
+
+    #[tokio::test]
+    async fn peak_rss_ipc_after_3() {
+        measure(true, 3).await;
+    }
+}
