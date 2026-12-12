@@ -129,6 +129,50 @@ fn contains(reply: &str, needle: &str) -> bool {
 }
 
 impl FollowUps {
+    /// Keep a live projection proportional to unfinished sequences.
+    pub fn retain_open(&mut self) {
+        self.sequences.retain(|_, sequence| sequence.open());
+        self.part_of
+            .retain(|_, (id, _)| self.sequences.contains_key(id));
+    }
+
+    pub fn is_open(&self, id: &str) -> bool {
+        self.sequences.get(id).is_some_and(Sequence::open)
+    }
+
+    /// The projection only qualifies threaded replies from the recipient.
+    /// Each such reply is itself delivery evidence for the current part.
+    pub fn answered(&self) -> Vec<Release> {
+        let delivered = self
+            .sequences
+            .values()
+            .filter(|sequence| sequence.qualified.is_some())
+            .filter_map(|sequence| sequence.current_id().map(str::to_owned))
+            .collect();
+        self.next_release(&delivered)
+    }
+
+    /// A reply to a non-final part suppresses the sender wake unless it
+    /// ends the sequence. A paused sequence can still accept a later reply.
+    pub fn intermediate_sender(&self, parent: &str, by: &str, text: &str) -> Option<&str> {
+        let (id, part) = self.part_of.get(parent)?;
+        let sequence = self.sequences.get(id)?;
+        if !sequence.open() || by != sequence.recipient {
+            return None;
+        }
+        let next = sequence
+            .later
+            .get(usize::try_from(*part).ok()?.checked_sub(1)?)?;
+        if next
+            .stop_if
+            .as_deref()
+            .is_some_and(|needle| contains(text, needle))
+        {
+            return None;
+        }
+        Some(&sequence.sender)
+    }
+
     /// Rebuild from a ledger, oldest first. The same events always give the
     /// same projection.
     pub fn from_events<'a>(events: impl IntoIterator<Item = &'a Event>) -> Self {

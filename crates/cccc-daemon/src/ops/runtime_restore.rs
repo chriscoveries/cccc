@@ -74,6 +74,14 @@ fn restore_running_serialized(home: &HomeLayout, locks: &DispatchLocks) -> Resul
             restore_group(home, &store, &meta.group_id)
         })?;
     }
+    // Existing Groups need one streaming discovery on upgrade. Do not
+    // delay IPC publication, runtime restoration or hold a dispatch permit.
+    for meta in store.list().map_err(OpError::io)? {
+        store.group_dir(&meta.group_id).map_err(OpError::io)?;
+        if let Err(error) = super::messaging::follow_ups::index::discover(home, &meta.group_id) {
+            tracing::warn!(%error, group_id=%meta.group_id, "follow-up discovery failed");
+        }
+    }
     Ok(())
 }
 

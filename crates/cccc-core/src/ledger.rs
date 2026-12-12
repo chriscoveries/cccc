@@ -34,7 +34,7 @@ pub fn visit_snapshot_oldest_first(
 
 /// A complete snapshot fold either resumes from its committed offsets or starts
 /// over when the ledger's identity or source sequence changed.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SnapshotCursor {
     path: Option<PathBuf>,
     sources: Vec<snapshot::Source>,
@@ -49,6 +49,36 @@ pub enum SnapshotUpdate {
 }
 
 impl SnapshotCursor {
+    /// Start a new projection at a known logical boundary. Sealed sources
+    /// stay closed until rotation or a change of identity forces a reset.
+    pub fn at_end(path: &Path) -> io::Result<Self> {
+        let snapshot = snapshot::Snapshot::open(path)?;
+        let offsets = snapshot
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| {
+                if Some(index) == snapshot.active_index() {
+                    source.len
+                } else {
+                    u64::MAX
+                }
+            })
+            .collect();
+        Ok(Self {
+            path: Some(path.to_path_buf()),
+            sources: snapshot.sources,
+            offsets,
+        })
+    }
+
+    /// Check a prepared decision after acquiring the write permit without
+    /// decoding any records inside the critical section.
+    pub fn is_current(&self, path: &Path) -> io::Result<bool> {
+        Ok(self.path.as_deref() == Some(path)
+            && snapshot::Snapshot::open(path)?.sources == self.sources)
+    }
+
     /// Visit newly committed events, or reset and visit the whole snapshot
     /// when the path or captured source identities change.
     ///

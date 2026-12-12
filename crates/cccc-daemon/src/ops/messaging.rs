@@ -1543,11 +1543,11 @@ fn append_in_scope(
             }
         }
     }
-    cccc_core::ledger::append(
-        &store(home)?.ledger_path(group_id).map_err(OpError::io)?,
-        &event,
-    )
-    .map_err(OpError::io)?;
+    let ledger = store(home)?.ledger_path(group_id).map_err(OpError::io)?;
+    if kind == "chat.message" && event.data.get("follow_ups").is_some_and(Value::is_array) {
+        follow_ups::index::register(home, group_id).map_err(OpError::io)?;
+    }
+    cccc_core::ledger::append(&ledger, &event).map_err(OpError::io)?;
     Ok(event)
 }
 

@@ -5,6 +5,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::messaging::follow_ups::index as follow_ups;
 use crate::dispatch::dispatch;
 use crate::ops::{actor_delivery, actor_runtime, actor_runtime_status, group_runtime};
 use crate::session_owner::OwnerObservations;
@@ -63,6 +64,7 @@ pub fn group_ids(home: &HomeLayout) -> Vec<String> {
 }
 
 pub(crate) struct PreparedMaintenance {
+    follow_ups: Option<follow_ups::Due>,
     group: GroupDoc,
     drain: actor_delivery::PreparedDrain,
     unread: Option<(HashSet<String>, HashSet<String>)>,
@@ -93,7 +95,13 @@ pub(crate) fn prepare_maintenance(
             (eligible, idle)
         })
     });
+    // Fold any new sequence events before requesting the Group writer.
+    let follow_ups = follow_ups::prepare(home, group_id).unwrap_or_else(|error| {
+        tracing::warn!(%error, %group_id, "follow-up preparation failed");
+        None
+    });
     Some(PreparedMaintenance {
+        follow_ups,
         group,
         drain,
         unread,
@@ -113,6 +121,12 @@ pub(crate) fn apply_maintenance(
     if group.generation != prepared.group.generation {
         return;
     }
+    if !cancelled.load(Ordering::Acquire)
+        && let Some(due) = prepared.follow_ups
+        && let Err(error) = due.apply(home, &group, true)
+    {
+        tracing::warn!(%error, %group_id, "follow-up commit failed");
+    }
     let current = group == prepared.group && observed.is_current();
     actor_delivery::apply_drain(home, &group, observed, prepared.drain, current);
     run_tick(
@@ -129,6 +143,9 @@ pub fn tick_group(home: &HomeLayout, group_id: &str, include_unread: bool, cance
     if let Ok(observed) = crate::session_owner::observe_owners_for_maintenance(home)
         && let Some(prepared) = prepare_maintenance(home, group_id, include_unread, &observed)
     {
+        if let Some(due) = prepared.follow_ups {
+            due.apply(home, &prepared.group, true).expect("follow-ups");
+        }
         run_tick(home, group_id, prepared.unread, &observed, cancelled);
     }
 }
@@ -176,9 +193,6 @@ fn run_tick(
         Err(error) => {
             tracing::warn!(diagnostic_action = "automation_group_tick", diagnostic_code = crate::diagnostic_log::io_code(&error), %error, %group_id, "automation group tick failed")
         }
-    }
-    if !cancelled.load(Ordering::Acquire) {
-        super::messaging::follow_ups::tick(home, group_id);
     }
 }
 
