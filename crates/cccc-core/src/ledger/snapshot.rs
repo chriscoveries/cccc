@@ -157,7 +157,7 @@ impl Snapshot {
         Ok(file)
     }
 
-    fn reader(&self, source: usize, offset: u64) -> io::Result<Box<dyn BufRead>> {
+    pub(super) fn reader(&self, source: usize, offset: u64) -> io::Result<Box<dyn BufRead>> {
         let token = &self.sources[source];
         let mut file = self.file(source)?;
         // Cloned descriptors share their offset; each snapshot is used serially.

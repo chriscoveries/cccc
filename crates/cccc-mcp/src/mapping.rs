@@ -554,6 +554,28 @@ mod tests {
     }
 
     #[test]
+    fn obsolete_message_parts_are_unadvertised_and_reach_argument_validation() {
+        use cccc_contracts::message_args::{MessageWrite, unknown};
+        let send = crate::tools::catalog()
+            .into_iter()
+            .find(|tool| tool["name"] == "cccc_message_send")
+            .expect("send");
+        assert!(
+            send["inputSchema"]["properties"]
+                .get("follow_ups")
+                .is_none()
+        );
+        let args = json!({"text":"first","to":["peer"],"mode":"send","follow_ups":["later"]});
+        let (op, mapped) = daemon_call(
+            "cccc_message_send",
+            args.as_object().cloned().expect("args"),
+        )
+        .expect("mapping");
+        assert_eq!(op, "send");
+        assert_eq!(unknown(MessageWrite::Send, mapped.keys()), ["follow_ups"]);
+    }
+
+    #[test]
     fn local_message_routes_forward_the_retry_key_to_the_daemon() {
         for (destination, expected_operation) in
             [(None, "send"), (Some("other"), "send_cross_group")]
