@@ -156,6 +156,29 @@ mod tests {
     use tokio::sync::watch;
 
     #[tokio::test]
+    async fn daemon_ping_answers_while_a_global_writer_owns_dispatch() {
+        let temp = tempfile::tempdir().expect("temporary home");
+        let home = HomeLayout::from_path(temp.path()).expect("home");
+        let (shutdown, _) = watch::channel(false);
+        let locks = DispatchLocks::default();
+        let _writer = locks.try_global_write().expect("exclusive dispatch");
+        let ping = cccc_contracts::DaemonRequest {
+            v: 1,
+            op: "ping".into(),
+            args: Default::default(),
+        };
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            super::response(&home, ping, &shutdown, &locks),
+        )
+        .await
+        .expect("ping should not wait for global ownership");
+        assert!(response.ok);
+        assert_eq!(response.result["pid"], std::process::id());
+        assert!(!*shutdown.borrow());
+    }
+
+    #[tokio::test]
     async fn host_status_shares_one_sample_outside_global_dispatch_locks() {
         let temp = tempfile::tempdir().expect("temporary home");
         let home = HomeLayout::from_path(temp.path()).expect("home");

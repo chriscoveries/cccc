@@ -34,7 +34,9 @@ fn dispatch_result(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
 
 pub(crate) fn resolve_operation(request: &DaemonRequest) -> Option<Operation> {
     Some(match request.op.as_str() {
-        "ping" => Operation::new(Policy::Read, ping),
+        // Liveness reads only process metadata and the session owner's
+        // synchronized startup snapshot. It must not queue behind a mutation.
+        "ping" => Operation::new(Policy::ResourceOwned, ping),
         "version" => Operation::new(Policy::Read, |_home, _request| {
             object(
                 json!({"version": env!("CARGO_PKG_VERSION"), "implementation": "rust", "compatibility": cccc_contracts::RUST_DAEMON_COMPATIBILITY}),
