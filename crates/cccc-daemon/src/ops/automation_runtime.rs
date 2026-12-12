@@ -177,9 +177,6 @@ fn run_tick(
             tracing::warn!(diagnostic_action = "automation_group_tick", diagnostic_code = crate::diagnostic_log::io_code(&error), %error, %group_id, "automation group tick failed")
         }
     }
-    if !cancelled.load(Ordering::Acquire) {
-        super::messaging::follow_ups::tick(home, group_id);
-    }
 }
 
 /// Actors whose managed session or native lifecycle hooks report idle. Waiting
@@ -486,6 +483,74 @@ mod tests {
     use super::*;
     use cccc_contracts::Actor;
     use cccc_core::{GroupStore, HomeLayout, actors};
+
+    #[test]
+    fn legacy_message_parts_remain_readable_and_inert_on_reply_and_tick() {
+        use cccc_core::ledger;
+
+        let temp = tempfile::tempdir().expect("fixture");
+        let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+        let store = GroupStore::new(home.clone()).expect("store");
+        let mut group = store.create("legacy messages", "").expect("group");
+        actors::add(&mut group, Actor::new("peer")).expect("peer");
+        group.state = cccc_contracts::GroupState::Active;
+        store.save(&group).expect("save");
+        let id = &group.group_id;
+        let path = store.ledger_path(id).expect("ledger");
+        let append = |by: &str, data: serde_json::Value| {
+            let mut event = Event::new("chat.message", id);
+            event.by = by.into();
+            event.data = data.as_object().cloned().expect("data");
+            ledger::append(&path, &event).expect("append");
+            event
+        };
+        let first = append(
+            "peer",
+            json!({
+                "text":"one","to":["user"],"message_mode":"send","follow_up_final_mode":"mail",
+                "follow_ups":[{"text":"two"},{"text":"three"}]
+            }),
+        );
+        append(
+            "user",
+            json!({"text":"ok","to":["peer"],"message_mode":"mail","reply_to":first.id}),
+        );
+        let second = append(
+            "peer",
+            json!({
+                "text":"two","to":["user"],"message_mode":"send","follow_up_of":first.id,"part":2
+            }),
+        );
+
+        let reply = DaemonRequest {
+            v: 1,
+            op: "reply".into(),
+            args: json!({"group_id":id,"by":"user","reply_to":second.id,"text":"done","message_mode":"mail"})
+                .as_object().cloned().expect("reply"),
+        };
+        let response = dispatch(&home, &reply);
+        assert!(response.ok, "{:?}", response.error);
+        assert!(
+            response.result["event"]["data"]
+                .get("_cccc_follow_up_suppress_wake_for")
+                .is_none()
+        );
+        tick_group(&home, id, false, &AtomicBool::new(false));
+
+        // Decode the on-disk snapshot independently of the append cache.
+        let mut messages = Vec::new();
+        ledger::visit_snapshot_oldest_first(&path, |event| {
+            if event.kind == "chat.message" {
+                messages.push(event);
+            }
+            std::ops::ControlFlow::Continue(())
+        })
+        .expect("read history");
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0], first);
+        assert_eq!(messages[2], second);
+        assert_eq!(messages[3].data["text"], "done");
+    }
 
     #[test]
     fn prepared_gap_is_left_pending_when_group_pauses_before_maintenance_writes() {

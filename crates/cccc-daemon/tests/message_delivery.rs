@@ -3471,6 +3471,7 @@ fn message_writes_reject_unknown_arguments_before_any_effect() {
             .unwrap_or_else(|| panic!("{op} accepted an unknown argument"));
         assert_eq!(error.code, "unknown_arguments", "{op}: {}", error.message);
         assert_eq!(error.details["unknown"], json!(unknown), "{op}");
+        assert!(error.message.contains(&unknown.join(", ")), "{op}");
         assert_eq!(error.details["new_side_effects"], false, "{op}");
         assert!(
             !error.message.contains("never-echoed"),
@@ -3479,6 +3480,20 @@ fn message_writes_reject_unknown_arguments_before_any_effect() {
         );
     };
     let before = effects();
+
+    for operation in ["send", "message_send"] {
+        rejected(
+            operation,
+            json!({"group_id":group_id,"by":"user","to":["peer1"],"text":"first",
+                   "message_mode":"send","follow_ups":["never-echoed"]}),
+            &["follow_ups"],
+        );
+    }
+    rejected(
+        "reply",
+        json!({"group_id":group_id,"by":"lead","reply_to":parent,"text":"ok","follow_ups":[]}),
+        &["follow_ups"],
+    );
 
     // A misspelt mode, question options at the top level, a guessed
     // recipients field: each was stored or ignored before.
