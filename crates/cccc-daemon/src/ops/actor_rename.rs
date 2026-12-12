@@ -251,7 +251,6 @@ mod tests {
             f.temp.path(),
             &actor.command,
             &actor.env,
-            "",
         )
         .expect("prepare")
         .expect("resume");
@@ -389,7 +388,8 @@ mod tests {
         actor_secrets::replace(&f.home, id, "first", values.clone()).expect("store");
         let response = f.rename("first", "second", "user");
         assert!(response.ok, "{:?}", response.error);
-        assert!(!response.result.to_string().contains("fixture-only"));
+        let encoded = serde_json::to_string(&response.result).expect("encode response");
+        assert!(!encoded.contains("fixture-only"));
         assert!(
             actor_secrets::values(&f.home, id, "first")
                 .expect("old")
