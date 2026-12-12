@@ -679,6 +679,13 @@ pub fn inspect_status<T>(
 
 #[track_caller]
 pub fn find_event(path: &Path, event_id: &str) -> io::Result<Option<Event>> {
+    // A reply often names a recent event. Avoid displacing another Group's
+    // index for one such lookup. Warm indexes still validate their revisions.
+    if !crate::ledger_index::is_cached(path)
+        && let Some(event) = reverse::find_recent(path, event_id)?
+    {
+        return Ok(Some(event));
+    }
     note_index_query("find_event");
     crate::ledger_index::find_event(path, event_id)
 }
@@ -842,6 +849,48 @@ mod tests {
         let events = tail(&path, 1).expect("tail");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "chat.message");
+    }
+
+    #[test]
+    fn cold_event_lookup_uses_the_newest_complete_match_in_the_active_tail() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("ledger.jsonl");
+        let mut large = Event::new("chat.message", "g_test");
+        large
+            .data
+            .insert("text".into(), Value::from("a".repeat(80 * 1024)));
+        append(&path, &large).expect("large record crossing the chunk boundary");
+        let mut latest = Event::new("chat.message", "g_test");
+        append(&path, &latest).expect("first occurrence");
+        latest.data.insert("text".into(), Value::from("newest"));
+        append(&path, &latest).expect("last occurrence");
+
+        assert_eq!(find_event(&path, &latest.id).expect("recent"), Some(latest));
+        assert!(!crate::ledger_index::is_cached(&path));
+        assert_eq!(find_event(&path, &large.id).expect("older"), Some(large));
+        assert!(crate::ledger_index::is_cached(&path));
+        assert!(find_event(&path, "missing").expect("warm miss").is_none());
+
+        crate::ledger_index::invalidate_path(&path);
+        assert!(find_event(&path, "missing").expect("cold miss").is_none());
+        assert!(crate::ledger_index::is_cached(&path));
+    }
+
+    #[test]
+    fn cold_event_lookup_falls_back_to_sealed_history() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("ledger.jsonl");
+        let archived = Event::new("chat.message", "g_test");
+        append(&path, &archived).expect("append");
+        let segments = temp.path().join("state/ledger/segments");
+        std::fs::create_dir_all(&segments).expect("segments");
+        std::fs::rename(&path, segments.join("ledger.0001.jsonl")).expect("rotate");
+
+        assert_eq!(
+            find_event(&path, &archived.id).expect("archived"),
+            Some(archived)
+        );
+        assert!(crate::ledger_index::is_cached(&path));
     }
 
     #[test]

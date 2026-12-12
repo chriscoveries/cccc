@@ -45,6 +45,34 @@ pub(super) fn visit_source_newest_first(
         return Ok(ControlFlow::Continue(()));
     }
 
+    visit_plain(path, group_id, false, visit)
+}
+
+/// Try one chunk of the active file. A partial first record, an older ID or
+/// a rotated source is left to the normal indexed lookup.
+pub(super) fn find_recent(path: &Path, id: &str) -> io::Result<Option<Event>> {
+    let _source_lock = acquire_reader_lock(path)?;
+    if is_gzip(path) || !path.try_exists()? {
+        return Ok(None);
+    }
+    let mut found = None;
+    let _ = visit_plain(path, &ledger_group_id(path), true, &mut |event| {
+        if event.id == id {
+            found = Some(event);
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })?;
+    Ok(found)
+}
+
+fn visit_plain(
+    path: &Path,
+    group_id: &str,
+    tail_only: bool,
+    visit: &mut impl FnMut(Event) -> ControlFlow<()>,
+) -> io::Result<ControlFlow<()>> {
     const CHUNK_SIZE: u64 = 64 * 1024;
     let mut file = File::open(path)?;
     FileExt::lock_shared(&file)?;
@@ -65,6 +93,9 @@ pub(super) fn visit_source_newest_first(
                     return Ok(ControlFlow::Break(()));
                 }
                 line_end = newline;
+            }
+            if tail_only && start > 0 {
+                return Ok(ControlFlow::Continue(()));
             }
             pending = buffer[..line_end].to_vec();
             position = start;
