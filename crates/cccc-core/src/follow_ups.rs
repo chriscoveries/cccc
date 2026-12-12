@@ -292,6 +292,11 @@ impl FollowUps {
         })
     }
 
+    /// Includes paused sequences and sequences still waiting for delivery.
+    pub fn has_pending(&self) -> bool {
+        self.sequences.values().any(Sequence::open)
+    }
+
     /// The parts due now, at most one per sequence, in no particular order.
     pub fn next_release(&self, delivered: &HashSet<String>) -> Vec<Release> {
         let mut due = Vec::new();
