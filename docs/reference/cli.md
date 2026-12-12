@@ -326,6 +326,7 @@ cccc actor start <actor_id>        # Start actor
 cccc actor stop <actor_id>         # Stop actor
 cccc actor restart <actor_id>      # Restart actor
 cccc actor new-session <actor_id>  # Restart actor on a new session
+cccc actor rename <old> <new>      # Rename a stopped actor
 cccc actor remove <actor_id>       # Remove actor
 cccc actor update <actor_id> --scope /path/to/project
 cccc actor update <actor_id> --model-label "gpt-5-codex"   # An empty value clears it
@@ -334,6 +335,12 @@ cccc actor avatar <actor_id> --initials Fe --color amber   # Initials on a palet
 cccc actor avatar <actor_id> --image ./fe.png              # PNG, JPEG, GIF, WebP, BMP, AVIF or ICO, at most 2 MiB
 cccc actor avatar <actor_id> --reset                       # Back to the runtime icon
 ```
+
+Run `cccc actor rename <old> <new> [--group <group_id>]` from the user's shell.
+Stop the agent first and choose an unused ID. The agent keeps its settings,
+role, task assignments, handoffs, unread mail and read cursor. Saved session
+receipts follow the agent. The usual resume checks still apply at the next
+start. The ledger records the rename and preserves the original messages.
 
 `cccc actor avatar` with no option shows the first two characters of the agent's
 title on a color chosen from its ID. The colors are `slate`, `rust`, `amber`,

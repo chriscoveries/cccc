@@ -349,6 +349,46 @@ pub fn mail_pending_summary(
     })))
 }
 
+/// Move the complete cursor record under the same lock as Mail consumption.
+pub fn rename_cursor_with_rollback(
+    home: &HomeLayout,
+    group_id: &str,
+    old: &str,
+    new: &str,
+    commit: impl FnOnce(Option<&str>) -> io::Result<()>,
+) -> io::Result<()> {
+    let path = path(home, group_id)?;
+    let ledger = GroupStore::new(home.clone())?.ledger_path(group_id)?;
+    with_exclusive_lock(&path.with_file_name("read_cursors.json.lock"), || {
+        recover_pending_locked(home, group_id)?;
+        if !path.try_exists()? {
+            return commit(None);
+        }
+        let before: Value = read_json(&path)?;
+        let mut next = before.clone();
+        let cursors = next
+            .get_mut("cursors")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| io::Error::other("Mail cursor document is missing cursors"))?;
+        // Never inherit a cursor belonging to a retired destination.
+        cursors.remove(new);
+        if let Some(cursor) = cursors.remove(old) {
+            cursors.insert(new.to_owned(), cursor);
+        }
+        crate::fs::write_json_committed(&path, &next)?;
+        projection::note_cursor(&ledger);
+        let cursor = before["cursors"][old]["event_id"].as_str();
+        if let Err(error) = commit(cursor) {
+            crate::fs::write_json_committed(&path, &before).map_err(|rollback| {
+                io::Error::other(format!("{error}; cursor rollback failed: {rollback}"))
+            })?;
+            projection::note_cursor(&ledger);
+            return Err(error);
+        }
+        Ok(())
+    })
+}
+
 pub fn cursor(home: &HomeLayout, group_id: &str, actor_id: &str) -> io::Result<Option<String>> {
     Ok(load_effective(home, group_id)?
         .cursors
@@ -510,12 +550,35 @@ pub fn is_for_actor(group: &GroupDoc, event: &Event, actor_id: &str) -> bool {
         || (to.contains(&"@foreman") && effective_role(group, actor_id) == Some(ActorRole::Foreman))
 }
 
+pub(crate) fn actor_rename(event: &Event) -> Option<(&str, &str)> {
+    if event.kind != "actor.rename" || event.by != "user" {
+        return None;
+    }
+    Some((
+        event.data.get("actor_id")?.as_str()?,
+        event.data.get("new_actor_id")?.as_str()?,
+    ))
+}
+
+pub(crate) fn index_generation(
+    event: &Event,
+    index: usize,
+    positions: &mut HashMap<String, usize>,
+) {
+    if let Some(actor_id) = actor_add_id(event) {
+        positions.insert(actor_id.to_owned(), index);
+    } else if let Some((old, new)) = actor_rename(event) {
+        positions.remove(new);
+        if let Some(start) = positions.remove(old) {
+            positions.insert(new.to_owned(), start);
+        }
+    }
+}
+
 pub fn actor_generation_positions(events: &[Event]) -> HashMap<String, usize> {
     let mut positions = HashMap::new();
     for (index, event) in events.iter().enumerate() {
-        if let Some(actor_id) = actor_add_id(event) {
-            positions.insert(actor_id.to_owned(), index);
-        }
+        index_generation(event, index, &mut positions);
     }
     positions
 }

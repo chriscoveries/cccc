@@ -49,6 +49,14 @@ pub enum ActorAction {
         #[arg(long, default_value = "user")]
         by: String,
     },
+    /// Change a stopped agent's ID while keeping its conversation and inbox.
+    Rename {
+        actor_id: String,
+        new_actor_id: String,
+        /// Target Group ID; omit to use the current Group.
+        #[arg(long = "group")]
+        group_id: Option<String>,
+    },
     /// Remove an agent from the Group.
     Remove(ActorTarget),
     /// Start a managed agent, or restore native Group access.
@@ -211,4 +219,33 @@ pub struct ActorTarget {
     /// Author identity: user or an agent ID.
     #[arg(long, default_value = "user")]
     pub by: String,
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+    use crate::args::{Cli, CommandKind};
+    use clap::Parser;
+
+    #[test]
+    fn rename_accepts_two_ids_and_an_optional_group() {
+        let cli = Cli::try_parse_from([
+            "cccc", "actor", "rename", "first", "second", "--group", "example",
+        ])
+        .expect("rename");
+        let Some(CommandKind::Actor(ActorArgs {
+            action:
+                ActorAction::Rename {
+                    actor_id,
+                    new_actor_id,
+                    group_id,
+                },
+        })) = cli.command
+        else {
+            panic!("wrong command");
+        };
+        assert_eq!(actor_id, "first");
+        assert_eq!(new_actor_id, "second");
+        assert_eq!(group_id.as_deref(), Some("example"));
+    }
 }
