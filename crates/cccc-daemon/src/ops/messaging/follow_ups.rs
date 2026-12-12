@@ -74,9 +74,52 @@ fn is_part(event: &Event) -> bool {
             || event.data.contains_key("follow_up_of"))
 }
 
+fn marker(home: &HomeLayout, group_id: &str) -> std::path::PathBuf {
+    home.groups_dir()
+        .join(group_id)
+        .join("state/follow_ups.pending")
+}
+
+/// Set this hint under the same Group write permit as part one, before
+/// appending it. An interrupted append can leave only a false positive.
+pub(super) fn mark_pending(home: &HomeLayout, group_id: &str) -> Result<(), OpError> {
+    cccc_core::fs::atomic_write(&marker(home, group_id), b"1\n").map_err(OpError::io)
+}
+
+#[cfg(test)]
+thread_local! {
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn read_events(home: &HomeLayout, group_id: &str) -> Option<Vec<Event>> {
+    #[cfg(test)]
+    READS.with(|count| count.set(count.get() + 1));
     let path = store(home).ok()?.ledger_path(group_id).ok()?;
-    cccc_core::ledger::read_all(&path).ok()
+    // Only copy sequence facts. Release and notification can append to
+    // this ledger, so neither may run inside the index read guard.
+    cccc_core::ledger::inspect(&path, |events, _| {
+        let parts: HashSet<_> = events
+            .iter()
+            .filter(|e| is_part(e))
+            .map(|e| e.id.as_str())
+            .collect();
+        let names_part = |value: Option<&Value>| {
+            value
+                .and_then(Value::as_str)
+                .is_some_and(|id| parts.contains(id))
+        };
+        events
+            .iter()
+            .filter(|event| match event.kind.as_str() {
+                "chat.message" => is_part(event) || names_part(event.data.get("reply_to")),
+                "chat.reply_request.cancelled" => names_part(event.data.get("source_event_id")),
+                "system.notify" => event.data.contains_key("follow_up_stall"),
+                _ => false,
+            })
+            .cloned()
+            .collect()
+    })
+    .ok()
 }
 
 /// Messages the recipient has demonstrably received: a reply to a part proves
@@ -307,6 +350,10 @@ pub(crate) fn release_due(home: &HomeLayout, group: &GroupDoc) {
 
 fn wake_stalled(home: &HomeLayout, group: &GroupDoc, events: &[Event]) {
     let projection = cccc_core::follow_ups::FollowUps::from_events(events);
+    if !projection.has_pending() {
+        let _ = std::fs::remove_file(marker(home, &group.group_id));
+        return;
+    }
     for stall in projection.stalled(Utc::now()) {
         let key = format!("{}:{}", stall.sequence_id, stall.waiting_on_part);
         if events.iter().any(|event| {
@@ -355,10 +402,17 @@ fn wake_stalled(home: &HomeLayout, group: &GroupDoc, events: &[Event]) {
 /// One automation pass for a Group: release what became due while its
 /// recipients were away, and wake each sender once per overdue part.
 pub(crate) fn tick(home: &HomeLayout, group_id: &str) {
+    let pending = marker(home, group_id);
+    if matches!(pending.try_exists(), Ok(false)) {
+        return;
+    }
     let Some(events) = read_events(home, group_id) else {
         return;
     };
-    if !events.iter().any(is_part) {
+    if !cccc_core::follow_ups::FollowUps::from_events(&events).has_pending() {
+        // The Group writer excludes another start between the fold and
+        // removal. A failed removal simply causes another check next tick.
+        let _ = std::fs::remove_file(pending);
         return;
     }
     let Ok(group) = store(home)
@@ -405,6 +459,60 @@ mod tests {
                        "follow_up_of":"p1","part":2}),
             ),
         ]
+    }
+
+    #[test]
+    fn idle_follow_up_tick_never_reads_the_ledger() {
+        let temp = tempfile::tempdir().expect("home");
+        let home = HomeLayout::from_path(temp.path().to_owned()).expect("home");
+        let group = store(&home)
+            .expect("store")
+            .create("idle", "")
+            .expect("group");
+        READS.with(|count| count.set(0));
+        tick(&home, &group.group_id);
+        assert_eq!(READS.with(std::cell::Cell::get), 0);
+    }
+
+    #[test]
+    fn pending_marker_survives_restart_until_the_last_part() {
+        let temp = tempfile::tempdir().expect("home");
+        let home = HomeLayout::from_path(temp.path().to_owned()).expect("home");
+        let groups = store(&home).expect("store");
+        let id = groups.create("sequence", "").expect("group").group_id;
+        let path = groups.ledger_path(&id).expect("path");
+        let mut start = event(
+            "p1",
+            "alice",
+            json!({
+                "text":"one", "to":["bob"], "message_mode":"send",
+                "follow_up_final_mode":"mail", "follow_ups":[{"text":"two"}]
+            }),
+        );
+        start.group_id.clone_from(&id);
+        mark_pending(&home, &id).expect("mark");
+        cccc_core::ledger::append(&path, &start).expect("start");
+        tick(&home, &id);
+        assert!(marker(&home, &id).exists());
+        let mut reply = event("reply", "bob", json!({"reply_to":"p1","text":"done"}));
+        reply.group_id.clone_from(&id);
+        cccc_core::ledger::append(&path, &reply).expect("reply");
+
+        // Restart between recording the reply and releasing the next part.
+        let restored = HomeLayout::from_path(temp.path().to_owned()).expect("restore");
+        tick(&restored, &id);
+        assert!(!marker(&restored, &id).exists());
+        let events = read_events(&restored, &id).expect("events");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.data.get("follow_up_of") == Some(&json!("p1")))
+                .count(),
+            1
+        );
+        READS.with(|count| count.set(0));
+        tick(&restored, &id);
+        assert_eq!(READS.with(std::cell::Cell::get), 0);
     }
 
     #[test]

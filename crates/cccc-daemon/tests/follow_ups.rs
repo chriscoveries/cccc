@@ -130,6 +130,14 @@ fn suppressed_for(event: &Event) -> Option<&str> {
 fn three_part_chain_releases_one_reply_at_a_time() {
     let fixture = fixture("follow-up-chain");
     let sequence = fixture.start_sequence(json!(["two", "three"]));
+    assert!(
+        fixture
+            .home
+            .groups_dir()
+            .join(&fixture.group_id)
+            .join("state/follow_ups.pending")
+            .is_file()
+    );
     let events = fixture.events();
     let first = events
         .iter()
