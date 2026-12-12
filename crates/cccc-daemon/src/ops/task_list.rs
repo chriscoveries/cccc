@@ -41,7 +41,6 @@ pub(super) fn run(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
         .to_lowercase();
     let assignee = string_arg(request, "assignee").unwrap_or_default();
     let pagination = pagination(request)?;
-    let facet_value = facets(&document.tasks);
     let filter = PageFilter {
         query: &query,
         assignee: &assignee,
@@ -52,7 +51,7 @@ pub(super) fn run(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
         let mut result = json!({
             "pages":pages(&document.tasks, &statuses, offset, limit, &filter),
             "tasks_version":version,
-            "facets":facet_value,
+            "facets":facets(&document.tasks),
         });
         if bool_arg(request, "include_index")? {
             result["task_index"] = index(&document.tasks);
@@ -63,7 +62,7 @@ pub(super) fn run(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     if let Some((offset, limit)) = pagination {
         let mut result = page(&document.tasks, status.as_deref(), offset, limit, &filter);
         result["tasks_version"] = json!(version);
-        result["facets"] = facet_value;
+        result["facets"] = facets(&document.tasks);
         if bool_arg(request, "include_index")? {
             result["task_index"] = index(&document.tasks);
         }
@@ -72,7 +71,7 @@ pub(super) fn run(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
 
     let mut tasks = document
         .tasks
-        .into_iter()
+        .iter()
         .filter(|task| {
             matches_task(
                 task,
