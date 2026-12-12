@@ -33,6 +33,15 @@ impl Operation {
     }
 
     pub(crate) fn execute(&self, home: &HomeLayout, request: &DaemonRequest) -> OpResult {
+        // A failed rename may have committed only the Group document.
+        // Settle it before observing membership or checking a saved binding.
+        if let Some(id) = request
+            .args
+            .get("group_id")
+            .and_then(serde_json::Value::as_str)
+        {
+            super::actors::recover_pending(home, id)?;
+        }
         validate_bindings(home, request)?;
         (self.handler)(home, request)
     }

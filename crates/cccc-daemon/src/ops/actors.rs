@@ -19,6 +19,7 @@ use crate::ops::{
 
 #[path = "actor_rename.rs"]
 mod rename;
+pub(crate) use rename::recover_pending;
 
 const RUNTIME_STATES_KEY: &str = "runtime_states";
 

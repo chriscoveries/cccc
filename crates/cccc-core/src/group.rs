@@ -226,6 +226,29 @@ impl GroupStore {
         })
     }
 
+    /// Keep the Group lock through a journaled change and its side effects.
+    /// The caller records intent during prepare, then repeats finish after
+    /// interruption. A concurrent recovery can find no work left to do.
+    pub fn mutate_with_rollforward<T>(
+        &self,
+        group_id: &str,
+        prepare: impl FnOnce(&mut GroupDoc) -> io::Result<Option<T>>,
+        finish: impl FnOnce(&T) -> io::Result<()>,
+    ) -> io::Result<Option<T>> {
+        with_exclusive_lock(&self.group_lock_path(group_id)?, || {
+            let before = self.load(group_id)?;
+            let mut group = before.clone();
+            let Some(plan) = prepare(&mut group)? else {
+                return Ok(None);
+            };
+            if group != before {
+                self.save_unlocked(&group)?;
+            }
+            finish(&plan)?;
+            Ok(Some(plan))
+        })
+    }
+
     pub fn mutate_with_rollback<T>(
         &self,
         group_id: &str,
@@ -497,7 +520,7 @@ fn move_import_entry(
     }
 }
 
-fn validate_group_id(value: &str) -> io::Result<()> {
+pub fn validate_group_id(value: &str) -> io::Result<()> {
     let valid = value.starts_with("g_")
         && value.len() >= 5
         && value

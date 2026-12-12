@@ -343,6 +343,8 @@ Stop the agent first and choose an unused ID. The agent keeps its settings,
 role, task assignments, handoffs, unread mail and read cursor. Saved session
 receipts follow the agent. The usual resume checks still apply at the next
 start. The ledger records the rename and preserves the original messages.
+An interrupted rename resumes at daemon startup or before the next Group
+operation. If the caller loses its response, check the Actor list before retrying.
 
 `cccc actor avatar` with no option shows the first two characters of the agent's
 title on a color chosen from its ID. The colors are `slate`, `rust`, `amber`,

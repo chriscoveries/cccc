@@ -1,7 +1,9 @@
 use super::*;
+use cccc_core::fs::{read_json, write_json, write_json_committed};
 use cccc_core::{context::ContextStore, inbox};
 use std::io;
-use std::path::PathBuf;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 
 pub(super) fn run(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     if request.args.get("by").and_then(Value::as_str) != Some("user")
@@ -13,7 +15,8 @@ pub(super) fn run(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
             "Only the user can rename an Actor",
         ));
     }
-    let old = required_arg(request, "actor_id")?;
+    let old =
+        actors::validate_actor_id(&required_arg(request, "actor_id")?).map_err(OpError::invalid)?;
     let new = actors::validate_actor_id(&required_arg(request, "new_actor_id")?)
         .map_err(OpError::invalid)?;
     let group = load(home, request)?;
@@ -42,107 +45,279 @@ pub(super) fn run(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
         ));
     }
 
-    let mut files: Vec<_> = runtime_session::receipt_paths(home, id, &old)
+    let (renamed, event) = apply(home, id, Some((actor, &new)))
         .map_err(OpError::io)?
+        .ok_or_else(|| OpError::io(io::Error::other("Missing rename intent")))?;
+    object(json!({"actor":renamed,"event":event}))
+}
+
+const PENDING: &str = "actor_rename.pending.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Intent {
+    old: String,
+    new: String,
+    generation: String,
+    group_generation: String,
+    id: String,
+    ts: String,
+    steps: Steps,
+}
+
+// Persist the original work list, not a progress counter. Each store can
+// tell whether its own write landed, even if the process died mid-step.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Steps {
+    task_ids: Vec<String>,
+    cursor_event_id: Option<String>,
+    files: Vec<String>,
+}
+
+type Files = BTreeMap<String, (PathBuf, PathBuf)>;
+
+fn files(home: &HomeLayout, id: &str, old: &str, new: &str) -> io::Result<Files> {
+    let mut files = Files::new();
+    for (from, to) in runtime_session::receipt_paths(home, id, old)?
         .into_iter()
-        .zip(runtime_session::receipt_paths(home, id, &new).map_err(OpError::io)?)
-        .collect();
-    files.push(actor_secrets::rename_paths(home, id, &old, &new)?);
-    let store = store(home)?;
-    let ledger = store.ledger_path(id).map_err(OpError::io)?;
-    let contexts = ContextStore::new(home.clone()).map_err(OpError::io)?;
-    let mut event = Event::new("actor.rename", id);
-    event.by = "user".into();
-    let renamed = store.mutate_with_rollback(id, |doc| {
-        if actors::find(doc, &old) != Some(actor) || actors::find(doc, &new).is_some() {
-            return Err(io::Error::other("Actor membership changed during rename"));
+        .zip(runtime_session::receipt_paths(home, id, new)?)
+    {
+        let surface = from
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("Missing receipt directory"))?;
+        files.insert(surface.to_owned(), (from, to));
+    }
+    let private = actor_secrets::rename_paths(home, id, old, new)
+        .map_err(|error| io::Error::other(error.message))?;
+    files.insert("environment".into(), private);
+    Ok(files)
+}
+
+impl Intent {
+    fn prepare(
+        home: &HomeLayout,
+        group: &GroupDoc,
+        actor: &Actor,
+        new: &str,
+        files: &Files,
+    ) -> io::Result<Self> {
+        let id = &group.group_id;
+        let old = &actor.id;
+        let mut moves = Vec::new();
+        for (name, (from, to)) in files {
+            if to.try_exists()? {
+                return Err(io::Error::other("Destination already has saved Actor data"));
+            }
+            if from.try_exists()? {
+                if name == "runtime_sessions" {
+                    let receipt: Value = read_json(from)?;
+                    if receipt["actor_id"] != *old {
+                        return Err(io::Error::other("Saved Actor identity does not match"));
+                    }
+                }
+                moves.push(name.clone());
+            }
+        }
+        let cursors = inbox::cursors(home, id)?;
+        if cursors.contains_key(new) {
+            return Err(io::Error::other("Destination already has a mail cursor"));
+        }
+        let event = Event::new("actor.rename", id);
+        Ok(Self {
+            old: old.clone(),
+            new: new.to_owned(),
+            generation: actors::generation_identity(actor),
+            group_generation: group.generation.clone(),
+            id: event.id,
+            ts: event.ts,
+            steps: Steps {
+                task_ids: ContextStore::new(home.clone())?.actor_rename_tasks(id, old, new)?,
+                cursor_event_id: cursors.get(old).cloned(),
+                files: moves,
+            },
+        })
+    }
+
+    fn rename_member(&self, doc: &mut GroupDoc) -> io::Result<Actor> {
+        let (old, new) = (&self.old, &self.new);
+        let member = match (actors::find(doc, old), actors::find(doc, new)) {
+            (Some(member), None) | (None, Some(member))
+                if doc.generation == self.group_generation
+                    && actors::generation_identity(member) == self.generation =>
+            {
+                member
+            }
+            _ => return Err(io::Error::other("Actor membership changed during rename")),
+        };
+        if member.id == *new {
+            return Ok(member.clone());
         }
         for key in [RUNTIME_STATES_KEY, actors::WEB_MODEL_BROWSER_TARGETS_KEY] {
             if let Some(states) = doc.extra.get_mut(key).and_then(Value::as_object_mut) {
-                if states.contains_key(&new) {
+                if states.contains_key(new) {
                     return Err(io::Error::other("Destination already has runtime state"));
                 }
-                if let Some(state) = states.remove(&old) {
+                if let Some(state) = states.remove(old) {
                     states.insert(new.clone(), state);
                 }
             }
         }
-        // Keep the generation, role order, launch settings and enabled flag.
-        let member = doc.actors.iter_mut().find(|item| item.id == old).expect("checked actor");
-        member.id.clone_from(&new);
-        member.updated_at = cccc_contracts::utc_now();
-        Ok(member.clone())
-    }, |_| {
-        contexts.rename_actor_with_rollback(id, &old, &new, |tasks| {
-            inbox::rename_cursor_with_rollback(home, id, &old, &new, |cursor| {
-                event.data = json!({"actor_id":old,"new_actor_id":new,"generation":actors::generation_identity(actor),
-                    "task_ids":tasks,"cursor_event_id":cursor}).as_object().expect("rename data").clone();
-                move_files(&files, &old, &new, || ledger::append(&ledger, &event))
-            })
+        let actor = doc
+            .actors
+            .iter_mut()
+            .find(|a| a.id == *old)
+            .expect("checked actor");
+        actor.id.clone_from(new);
+        actor.updated_at.clone_from(&self.ts);
+        Ok(actor.clone())
+    }
+
+    fn event(&self, group_id: &str) -> Event {
+        let mut event = Event::new("actor.rename", group_id);
+        event.id.clone_from(&self.id);
+        event.ts.clone_from(&self.ts);
+        event.by = "user".into();
+        event.data = json!({
+            "actor_id": self.old,
+            "new_actor_id": self.new,
+            "generation": self.generation,
+            "intent_id": self.id,
+            "task_ids": self.steps.task_ids,
+            "cursor_event_id": self.steps.cursor_event_id,
         })
-    }).map_err(OpError::io)?;
-    object(json!({"actor":renamed,"event":event}))
+        .as_object()
+        .expect("rename data")
+        .clone();
+        event
+    }
+
+    fn move_files(&self, files: &Files) -> io::Result<()> {
+        for name in &self.steps.files {
+            let (from, to) = files
+                .get(name)
+                .ok_or_else(|| io::Error::other("Unknown Actor file"))?;
+            match (from.try_exists()?, to.try_exists()?) {
+                (true, false) => std::fs::rename(from, to)?,
+                (false, true) => {}
+                _ => return Err(io::Error::other("Ambiguous Actor file during rename")),
+            }
+            boundary(name);
+            if name == "runtime_sessions" {
+                let mut receipt: Value = read_json(to)?;
+                if receipt["actor_id"] == self.old {
+                    receipt["actor_id"] = json!(self.new);
+                    write_json_committed(to, &receipt)?;
+                } else if receipt["actor_id"] != self.new {
+                    return Err(io::Error::other("Saved Actor identity does not match"));
+                }
+                boundary("receipt");
+            }
+        }
+        Ok(())
+    }
 }
 
-// The dispatch write permit excludes concurrent launches and private env
-// changes. Never put receipt contents or private environment values in events.
-fn move_files(
-    files: &[(PathBuf, PathBuf)],
-    old: &str,
-    new: &str,
-    commit: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
-    for (_, target) in files {
-        if target.try_exists()? {
-            return Err(io::Error::other("Destination already has saved Actor data"));
-        }
-    }
-    let (source, target) = &files[0];
-    let receipt = if source.try_exists()? {
-        Some(cccc_core::fs::read_json::<serde_json::Map<String, Value>>(
-            source,
-        )?)
-    } else {
-        None
-    };
-    let mut moved = Vec::new();
-    let result = (|| {
-        for (from, to) in files {
-            if from.try_exists()? {
-                std::fs::rename(from, to)?;
-                moved.push((from, to));
-            }
-        }
-        if let Some(mut updated) = receipt.clone() {
-            if updated.get("actor_id").is_some_and(|id| id != old) {
-                return Err(io::Error::other("Saved Actor identity does not match"));
-            }
-            updated.insert("actor_id".into(), json!(new));
-            cccc_core::fs::write_json_committed(target, &updated)?;
-        }
-        commit()
-    })();
-    if let Err(error) = result {
-        let mut failures = Vec::new();
-        for (from, to) in moved.into_iter().rev() {
-            if let Err(rollback) = std::fs::rename(to, from) {
-                failures.push(rollback.to_string());
-            }
-        }
-        if let Some(original) = receipt
-            && let Err(rollback) = cccc_core::fs::write_json_committed(source, &original)
+fn pending_has_fact(path: &Path, event: &Event) -> io::Result<bool> {
+    let mut found = false;
+    ledger::visit_newest_first(path, |candidate| {
+        if candidate.kind == "actor.rename"
+            && candidate.data.get("intent_id") == event.data.get("intent_id")
         {
-            failures.push(rollback.to_string());
+            found = true;
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
-        if !failures.is_empty() {
-            return Err(io::Error::other(format!(
-                "{error}; rollback failed: {}",
-                failures.join(", ")
-            )));
-        }
-        return Err(error);
+    })?;
+    Ok(found)
+}
+
+fn apply(
+    home: &HomeLayout,
+    id: &str,
+    start: Option<(&Actor, &str)>,
+) -> io::Result<Option<(Actor, Event)>> {
+    let store = GroupStore::new(home.clone())?;
+    let pending = store.state_dir(id)?.join(PENDING);
+    let ledger = store.ledger_path(id)?;
+    let plan = store.mutate_with_rollforward(
+        id,
+        |doc| {
+            let (intent, paths) = if let Some((actor, new)) = start {
+                if pending.try_exists()?
+                    || actors::find(doc, &actor.id) != Some(actor)
+                    || actors::find(doc, new).is_some()
+                {
+                    return Err(io::Error::other("Actor membership changed during rename"));
+                }
+                if ledger.try_exists()? && !ledger.is_file() {
+                    return Err(io::Error::other("Expected a ledger file"));
+                }
+                let paths = files(home, id, &actor.id, new)?;
+                (Intent::prepare(home, doc, actor, new, &paths)?, paths)
+            } else {
+                if !pending.try_exists()? {
+                    return Ok(None);
+                }
+                let intent: Intent = read_json(&pending)?;
+                if actors::validate_actor_id(&intent.old)? != intent.old
+                    || actors::validate_actor_id(&intent.new)? != intent.new
+                {
+                    return Err(io::Error::other("Invalid saved Actor ID"));
+                }
+                let paths = files(home, id, &intent.old, &intent.new)?;
+                (intent, paths)
+            };
+            let actor = intent.rename_member(doc)?;
+            if start.is_some() {
+                write_json(&pending, &intent)?;
+                boundary("intent");
+            }
+            let event = intent.event(id);
+            Ok(Some((actor, event, intent, paths)))
+        },
+        |(_, event, intent, paths)| {
+            boundary("group");
+            ContextStore::new(home.clone())?.rename_actor(id, &intent.old, &intent.new)?;
+            boundary("context");
+            inbox::rename_cursor(home, id, &intent.old, &intent.new)?;
+            boundary("cursor");
+            intent.move_files(paths)?;
+            // A fresh intent owns a new event ID. Only a retry can have appended it.
+            if start.is_some() || !pending_has_fact(&ledger, event)? {
+                ledger::append(&ledger, event)?;
+            }
+            boundary("ledger");
+            std::fs::remove_file(&pending)?;
+            boundary("clear");
+            Ok(())
+        },
+    )?;
+    Ok(plan.map(|(actor, event, _, _)| (actor, event)))
+}
+
+pub(crate) fn recover_pending(home: &HomeLayout, id: &str) -> Result<(), OpError> {
+    if cccc_core::group::validate_group_id(id).is_ok()
+        && home
+            .groups_dir()
+            .join(id)
+            .join("state")
+            .join(PENDING)
+            .try_exists()
+            .map_err(OpError::io)?
+    {
+        apply(home, id, None).map_err(OpError::io)?;
     }
     Ok(())
+}
+
+fn boundary(_step: &str) {
+    #[cfg(test)]
+    if std::env::var("CCCC_TEST_RENAME_EXIT").as_deref() == Ok(_step) {
+        // Exit without unwinding, dropping guards or running cleanup.
+        std::process::exit(86);
+    }
 }
 
 #[cfg(test)]
@@ -442,7 +617,188 @@ mod tests {
     }
 
     #[test]
-    fn rename_restores_the_original_actor_and_receipt_if_the_ledger_fails() {
+    fn rename_recovers_after_each_process_exit() {
+        // The parent owns the temporary home. The child exits while it
+        // still holds the Group lock, so no in-process cleanup can help.
+        if let Some(root) = std::env::var_os("CCCC_TEST_RENAME_HOME") {
+            let home = HomeLayout::from_path(PathBuf::from(root)).expect("child home");
+            let id = std::env::var("CCCC_TEST_RENAME_GROUP").expect("child group");
+            let response=crate::handle_request(&home,&DaemonRequest{
+                v:1,op:"actor_rename".into(),
+                args:json!({"by":"user","group_id":id,"actor_id":"first","new_actor_id":"second"}).as_object().expect("args").clone()
+            });
+            panic!("rename did not reach exit point: {:?}", response.error);
+        }
+        let points = [
+            "intent",
+            "group",
+            "context",
+            "cursor",
+            "environment",
+            "runtime_sessions",
+            "receipt",
+            "ledger",
+            "clear",
+        ];
+        for (index, point) in points.into_iter().enumerate() {
+            let f = Fixture::new();
+            let id = &f.group.group_id;
+            let store = GroupStore::new(f.home.clone()).expect("store");
+            let marker = store.state_dir(id).expect("state").join(PENDING);
+            f.record();
+            let env = BTreeMap::from([("EXAMPLE_SETTING".to_owned(), "fixture-only".to_owned())]);
+            actor_secrets::replace(&f.home, id, "first", env.clone()).expect("private env");
+            let contexts = ContextStore::new(f.home.clone()).expect("context");
+            let task = json!({"op":"task.create","title":"assignment","assignee":"first","handoff_to":"first"});
+            contexts
+                .sync(
+                    id,
+                    &[task.as_object().expect("task").clone()],
+                    None,
+                    "first",
+                    false,
+                )
+                .expect("assignment");
+            let mail = || {
+                f.append(
+                    "chat.message",
+                    json!({"message_mode":"mail","to":["first"],"text":"mail"}),
+                )
+            };
+            let read = mail();
+            inbox::consume_unread(&f.home, &f.group, "first", "first", 1).expect("consume");
+            let unread = mail();
+            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "ops::actors::rename::tests::rename_recovers_after_each_process_exit",
+                    "--nocapture",
+                ])
+                .env("CCCC_TEST_RENAME_EXIT", point)
+                .env("CCCC_TEST_RENAME_HOME", f.home.root())
+                .env("CCCC_TEST_RENAME_GROUP", id)
+                .status()
+                .expect("child");
+            assert_eq!(child.code(), Some(86), "{point}");
+            assert_eq!(marker.exists(), point != "clear", "{point}");
+            if point != "clear" {
+                assert!(
+                    !std::fs::read_to_string(&marker)
+                        .expect("intent")
+                        .contains("fixture-only")
+                );
+            }
+            if index % 2 == 0 {
+                crate::ops::runtime_restore::settle_stranded(&f.home).expect("startup");
+                assert!(!marker.exists());
+            }
+            let listed = crate::handle_request(
+                &f.home,
+                &DaemonRequest {
+                    v: 1,
+                    op: "actor_list".into(),
+                    args: json!({"by":"user","group_id":id})
+                        .as_object()
+                        .expect("args")
+                        .clone(),
+                },
+            );
+            assert!(listed.ok, "{point}: {:?}", listed.error);
+            assert_eq!(listed.result["actors"][0]["id"], "second");
+            assert!(!marker.exists(), "{point}");
+            recover_pending(&f.home, id).expect("second pass");
+            let group = f.load();
+            assert!(actors::find(&group, "first").is_none());
+            assert_eq!(group.actors.len(), 2);
+            let renamed = actors::find(&group, "second").expect("renamed");
+            assert_eq!(
+                actors::generation_identity(renamed),
+                actors::generation_identity(&f.group.actors[0])
+            );
+            let task = &contexts.load(id).expect("load tasks").tasks[0];
+            assert_eq!(task["assignee"], "second");
+            assert_eq!(task["handoff_to"], "second");
+            assert_eq!(task["rev"], 2);
+            assert!(
+                inbox::cursor(&f.home, id, "first")
+                    .expect("old cursor")
+                    .is_none()
+            );
+            assert_eq!(
+                inbox::cursor(&f.home, id, "second")
+                    .expect("cursor")
+                    .as_ref(),
+                Some(&read.id)
+            );
+            assert_eq!(
+                inbox::list_unread(&f.home, &group, "second", 10).expect("unread"),
+                vec![unread]
+            );
+            assert!(
+                actor_secrets::values(&f.home, id, "first")
+                    .expect("old env")
+                    .is_empty()
+            );
+            assert_eq!(
+                actor_secrets::values(&f.home, id, "second").expect("new env"),
+                env
+            );
+            assert!(
+                runtime_session::snapshot(&f.home, id, "first")
+                    .expect("old receipt")
+                    .is_none()
+            );
+            let receipt = runtime_session::snapshot(&f.home, id, "second")
+                .expect("receipt")
+                .expect("new");
+            assert_eq!(receipt["actor_id"], "second");
+            let attempt = runtime_session::prepare_codex_app_thread(
+                &f.home,
+                id,
+                "second",
+                f.temp.path(),
+                &renamed.command,
+                &renamed.env,
+            )
+            .expect("prepare")
+            .expect("resume");
+            assert_eq!(attempt.session_id, "thread-1");
+            let facts = ledger::read_all(&f.path())
+                .expect("events")
+                .into_iter()
+                .filter(|event| event.kind == "actor.rename")
+                .collect::<Vec<_>>();
+            assert_eq!(facts.len(), 1, "{point}");
+            let fact = &facts[0];
+            assert_eq!(fact.data["intent_id"], fact.id);
+            assert_eq!(fact.data["task_ids"], json!([task["id"]]));
+            assert_eq!(fact.data["cursor_event_id"], read.id);
+        }
+    }
+
+    #[test]
+    fn recovery_refuses_a_reused_actor_generation() {
+        let f = Fixture::new();
+        let id = &f.group.group_id;
+        let store = GroupStore::new(f.home.clone()).expect("store");
+        let marker = store.state_dir(id).expect("state").join(PENDING);
+        let paths = files(&f.home, id, "first", "second").expect("paths");
+        let intent = Intent::prepare(&f.home, &f.group, &f.group.actors[0], "second", &paths)
+            .expect("intent");
+        write_json(&marker, &intent).expect("save intent");
+        store
+            .mutate(id, |doc| {
+                doc.actors[0].generation = "replacement".into();
+                Ok(())
+            })
+            .expect("replacement");
+        assert!(recover_pending(&f.home, id).is_err());
+        assert_eq!(f.load().actors[0].id, "first");
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn rename_refuses_an_invalid_ledger_before_recording_intent() {
         let f = Fixture::new();
         f.record();
         let id = &f.group.group_id;

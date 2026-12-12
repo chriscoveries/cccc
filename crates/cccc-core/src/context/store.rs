@@ -108,51 +108,55 @@ impl ContextStore {
         })
     }
 
-    /// Keep task ownership and the member's working state together until the
-    /// caller commits the rename. Historical authorship stays unchanged.
-    pub fn rename_actor_with_rollback(
+    /// Plan the ledger fact before changing any task files. A crash may
+    /// leave just a prefix of those files at their new revisions.
+    pub fn actor_rename_tasks(
         &self,
         group_id: &str,
         old: &str,
         new: &str,
-        commit: impl FnOnce(&[String]) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<String>> {
+        let doc = self.load(group_id)?;
+        if doc.agent_states.contains_key(new) {
+            return Err(io::Error::other("destination already has agent state"));
+        }
+        Ok(doc
+            .tasks
+            .iter()
+            .filter(|task| {
+                ["assignee", "handoff_to"]
+                    .iter()
+                    .any(|key| task.get(*key).and_then(Value::as_str) == Some(old))
+            })
+            .filter_map(|task| task.get("id")?.as_str().map(str::to_owned))
+            .collect())
+    }
+
+    /// Only references to the original ID change. Replaying a completed
+    /// file leaves its revision, timestamp and historical authorship alone.
+    pub fn rename_actor(&self, group_id: &str, old: &str, new: &str) -> io::Result<()> {
         let paths = self.paths(group_id)?;
         with_exclusive_lock(&paths.lock_file, || {
             migrate_legacy_json(&paths)?;
             let before = yaml_storage::load(&paths)?;
             let mut next = before.clone();
-            let mut changed = Vec::new();
             for task in &mut next.tasks {
-                let mut touched = false;
                 for key in ["assignee", "handoff_to"] {
                     if task.get(key).and_then(Value::as_str) == Some(old) {
                         task.insert(key.into(), Value::from(new));
-                        touched = true;
-                    }
-                }
-                if touched {
-                    task.insert("updated_at".into(), Value::from(cccc_contracts::utc_now()));
-                    if let Some(id) = task.get("id").and_then(Value::as_str) {
-                        changed.push(id.to_owned());
+                        task.insert("updated_at".into(), Value::from(cccc_contracts::utc_now()));
                     }
                 }
             }
-            super::task_revision::advance(&before.tasks, &mut next.tasks)?;
-            if next.agent_states.contains_key(new) {
+            if next.tasks != before.tasks {
+                super::task_revision::advance(&before.tasks, &mut next.tasks)?;
+            }
+            if let Some(state) = next.agent_states.remove(old)
+                && next.agent_states.insert(new.to_owned(), state).is_some()
+            {
                 return Err(io::Error::other("destination already has agent state"));
             }
-            if let Some(state) = next.agent_states.remove(old) {
-                next.agent_states.insert(new.to_owned(), state);
-            }
-            let result =
-                yaml_storage::persist_diff(&paths, &before, &next).and_then(|_| commit(&changed));
-            if let Err(error) = result {
-                yaml_storage::persist_diff(&paths, &next, &before).map_err(|rollback| {
-                    io::Error::other(format!("{error}; context rollback failed: {rollback}"))
-                })?;
-                return Err(error);
-            }
+            yaml_storage::persist_diff(&paths, &before, &next)?;
             Ok(())
         })
     }

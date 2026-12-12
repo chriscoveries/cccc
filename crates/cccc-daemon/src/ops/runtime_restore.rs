@@ -31,6 +31,7 @@ pub fn restore_running(home: &HomeLayout) -> Result<(), OpError> {
 pub(crate) fn settle_stranded(home: &HomeLayout) -> Result<(), OpError> {
     let store = GroupStore::new(home.clone()).map_err(OpError::io)?;
     for meta in store.list().map_err(OpError::io)? {
+        super::actors::recover_pending(home, &meta.group_id)?;
         let Ok(group) = store.load(&meta.group_id) else {
             continue;
         };
