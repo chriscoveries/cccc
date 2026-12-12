@@ -17,6 +17,9 @@ use crate::ops::{
     actor_delivery, actor_profile_runtime, actor_runtime, actor_secrets, runtime_session,
 };
 
+#[path = "actor_rename.rs"]
+mod rename;
+
 const RUNTIME_STATES_KEY: &str = "runtime_states";
 
 #[cfg(all(test, unix))]
@@ -81,6 +84,7 @@ pub(super) fn resolve_operation(request: &DaemonRequest) -> Option<Operation> {
         "actor_prompt" => Operation::new(Read, prompt),
         "actor_add" => Operation::new(Write, add),
         "actor_update" => Operation::new(Write, update),
+        "actor_rename" => Operation::new(Write, rename::run),
         "actor_avatar_update" => Operation::new(Write, super::actor_avatar::update),
         "actor_remove" => Operation::new(Write, remove),
         "actor_start" => Operation::new(Write, |home, request| {

@@ -43,6 +43,18 @@ pub async fn run(client: &DaemonClient, home: &HomeLayout, args: ActorArgs) -> R
             )
             .await?
         }
+        ActorAction::Rename {
+            actor_id,
+            new_actor_id,
+            group_id,
+        } => {
+            let by = std::env::var("CCCC_ACTOR_ID").unwrap_or_else(|_| "user".into());
+            call(
+                client,
+                "actor_rename",
+                json!({"group_id":group(home,group_id)?,"actor_id":actor_id,"new_actor_id":new_actor_id,"by":by}),
+            ).await?
+        }
         ActorAction::Remove(target) => lifecycle(client, home, "actor_remove", target).await?,
         ActorAction::Start(target) => lifecycle(client, home, "actor_start", target).await?,
         ActorAction::Stop(target) => lifecycle(client, home, "actor_stop", target).await?,

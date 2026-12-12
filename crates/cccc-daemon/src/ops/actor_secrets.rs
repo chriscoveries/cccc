@@ -310,6 +310,16 @@ fn path(home: &HomeLayout, group_id: &str, actor_id: &str) -> Result<PathBuf, Op
         .join(actor_filename(actor_id)))
 }
 
+pub(super) fn rename_paths(
+    home: &HomeLayout,
+    group: &str,
+    old: &str,
+    new: &str,
+) -> Result<(PathBuf, PathBuf), OpError> {
+    migrate_legacy(home, group)?;
+    Ok((path(home, group, old)?, path(home, group, new)?))
+}
+
 fn actor_filename(actor_id: &str) -> String {
     let digest = format!("{:x}", Sha256::digest(actor_id.as_bytes()));
     let slug = actor_id

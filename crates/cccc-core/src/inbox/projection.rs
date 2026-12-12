@@ -21,7 +21,61 @@ struct Mailbox {
     page: VecDeque<MailRef>,
     count: usize,
 }
+// Resolve addresses only in the projection. Ledger records stay immutable.
+// Ordered offsets also work with same-timestamp messages and rotated sources.
+#[derive(Default)]
+struct MailRenames(Vec<(Location, String, String)>);
+
+impl MailRenames {
+    fn remember(&mut self, event: &Event, at: Location) {
+        if let Some((old, new)) = actor_rename(event) {
+            self.0.push((at, old.to_owned(), new.to_owned()));
+        }
+    }
+
+    fn apply(&self, event: &mut Event, at: Location) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mail = event.kind == "chat.message"
+            && event.data.get("message_mode").and_then(Value::as_str) == Some("mail");
+        for (boundary, old, new) in &self.0 {
+            if at >= *boundary {
+                continue;
+            }
+            if mail {
+                if event.by == *old {
+                    event.by.clone_from(new);
+                }
+                if let Some(to) = event.data.get_mut("to").and_then(Value::as_array_mut)
+                    && !to.is_empty()
+                {
+                    // A previous holder of the destination ID has a different inbox.
+                    to.retain(|id| id.as_str() != Some(new.as_str()));
+                    if to.is_empty() {
+                        // An empty recipient list means broadcast, so skip this source.
+                        event.kind.clear();
+                        return;
+                    }
+                    for id in to {
+                        if id.as_str() == Some(old.as_str()) {
+                            *id = Value::from(new.as_str());
+                        }
+                    }
+                }
+            } else if actor_add_id(event) == Some(old.as_str()) {
+                event.data.get_mut("actor").expect("actor.add")["id"] = json!(new);
+            } else if matches!(event.kind.as_str(), "mail.read" | "runtime.delivery")
+                && event.data.get("actor_id").and_then(Value::as_str) == Some(old.as_str())
+            {
+                event.data.insert("actor_id".into(), json!(new));
+            }
+        }
+    }
+}
+
 struct Projection {
+    renames: MailRenames,
     group: GroupDoc,
     routing: Value,
     cursors: BTreeMap<String, String>,
@@ -94,6 +148,7 @@ impl Projection {
         actor_ids: &[String],
     ) -> io::Result<Self> {
         let mut result = Self {
+            renames: MailRenames::default(),
             group: group.clone(),
             routing: routing(group),
             cursors: state.cursors.clone(),
@@ -116,14 +171,16 @@ impl Projection {
         // Both passes use the same identities and byte bounds, with no writer
         // lock. Only the rotating active file needs a pinned descriptor.
         let mut position = 0;
-        snapshot.visit(&[], |event, _| {
+        snapshot.visit(&[], |event, location| {
+            result.renames.remember(&event, location);
             result.notices.remember_references(&event);
             result.deliveries.remember_references(&event);
             result.deliveries.foreman_tenures.note(&event, position);
             position += 1;
             ControlFlow::Continue(())
         })?;
-        result.offsets = snapshot.visit(&[], |event, location| {
+        result.offsets = snapshot.visit(&[], |mut event, location| {
+            result.renames.apply(&mut event, location);
             result.note(&event, location);
             ControlFlow::Continue(())
         })?;
@@ -176,7 +233,8 @@ impl Projection {
                 for offset in &mut offsets[after.source + 1..] {
                     *offset = 0;
                 }
-                snapshot.visit(&offsets, |event, location| {
+                snapshot.visit(&offsets, |mut event, location| {
+                    self.renames.apply(&mut event, location);
                     if is_mail_for_actor(&self.group, &event, actor) {
                         mailbox.page.push_back(MailRef {
                             id: event.id,
@@ -263,6 +321,7 @@ fn with_projection_policy<T>(
                 {
                     let mut unknown = false;
                     snapshot.visit(&projection.offsets, |event, _| {
+                        unknown |= actor_rename(&event).is_some();
                         unknown |= !projection.notices.can_append(&event);
                         unknown |= !projection.deliveries.can_append(&event);
                         ControlFlow::Continue(())
@@ -639,7 +698,8 @@ pub(crate) fn note_append(path: &Path, event: &Event, source: Source, start: u64
     if projection.offsets[index] >= end {
         return;
     }
-    if projection.offsets[index] != start
+    if actor_rename(event).is_some()
+        || projection.offsets[index] != start
         || !projection.notices.can_append(event)
         || !projection.deliveries.can_append(event)
     {

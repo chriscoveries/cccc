@@ -290,6 +290,23 @@ fn selected_acp(
         .then_some(effective.runtime))
 }
 
+/// All saved surfaces, including inactive ACP receipts. The shared receipt
+/// comes first and also records the actor ID inside its JSON document.
+pub(super) fn receipt_paths(
+    home: &HomeLayout,
+    group: &str,
+    actor: &str,
+) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = vec![
+        path(home, group, actor)?,
+        antigravity::receipt_path(home, group, actor)?,
+    ];
+    for &runtime in native_acp::RUNTIMES {
+        paths.push(native_acp::receipt_path(home, group, actor, runtime)?);
+    }
+    Ok(paths)
+}
+
 fn selected_path(home: &HomeLayout, group: &str, actor: &str) -> std::io::Result<PathBuf> {
     surface_path(home, group, actor, selected_acp(home, group, actor)?)
 }

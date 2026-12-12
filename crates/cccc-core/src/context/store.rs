@@ -108,6 +108,55 @@ impl ContextStore {
         })
     }
 
+    /// Keep task ownership and the member's working state together until the
+    /// caller commits the rename. Historical authorship stays unchanged.
+    pub fn rename_actor_with_rollback(
+        &self,
+        group_id: &str,
+        old: &str,
+        new: &str,
+        commit: impl FnOnce(&[String]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let paths = self.paths(group_id)?;
+        with_exclusive_lock(&paths.lock_file, || {
+            migrate_legacy_json(&paths)?;
+            let before = yaml_storage::load(&paths)?;
+            let mut next = before.clone();
+            let mut changed = Vec::new();
+            for task in &mut next.tasks {
+                let mut touched = false;
+                for key in ["assignee", "handoff_to"] {
+                    if task.get(key).and_then(Value::as_str) == Some(old) {
+                        task.insert(key.into(), Value::from(new));
+                        touched = true;
+                    }
+                }
+                if touched {
+                    task.insert("updated_at".into(), Value::from(cccc_contracts::utc_now()));
+                    if let Some(id) = task.get("id").and_then(Value::as_str) {
+                        changed.push(id.to_owned());
+                    }
+                }
+            }
+            super::task_revision::advance(&before.tasks, &mut next.tasks)?;
+            if next.agent_states.contains_key(new) {
+                return Err(io::Error::other("destination already has agent state"));
+            }
+            if let Some(state) = next.agent_states.remove(old) {
+                next.agent_states.insert(new.to_owned(), state);
+            }
+            let result =
+                yaml_storage::persist_diff(&paths, &before, &next).and_then(|_| commit(&changed));
+            if let Err(error) = result {
+                yaml_storage::persist_diff(&paths, &next, &before).map_err(|rollback| {
+                    io::Error::other(format!("{error}; context rollback failed: {rollback}"))
+                })?;
+                return Err(error);
+            }
+            Ok(())
+        })
+    }
+
     fn paths(&self, group_id: &str) -> io::Result<ContextPaths> {
         let groups = GroupStore::new(self.home.clone())?;
         Ok(ContextPaths::new(&groups.group_dir(group_id)?))
