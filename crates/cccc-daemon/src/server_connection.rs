@@ -51,7 +51,10 @@ where
         if oversized {
             write_response(
                 stream.get_mut(),
-                &DaemonResponse::failure("request_too_large", "request exceeds 16 MiB"),
+                encode_response(DaemonResponse::failure(
+                    "request_too_large",
+                    "request exceeds 16 MiB",
+                ))?,
             )
             .await?;
             break;
@@ -61,12 +64,16 @@ where
             Err(error) => {
                 write_response(
                     stream.get_mut(),
-                    &DaemonResponse::failure("invalid_request", error.to_string()),
+                    encode_response(DaemonResponse::failure(
+                        "invalid_request",
+                        error.to_string(),
+                    ))?,
                 )
                 .await?;
                 continue;
             }
         };
+        drop(bytes);
         if request.op == "events_stream" {
             return crate::server_events_stream::handle(
                 stream,
@@ -88,25 +95,46 @@ where
             )
             .await;
         }
-        let response = response(&home, request, shutdown, dispatch_locks).await;
-        write_response(stream.get_mut(), &response).await?;
+        let payload =
+            response_with(&home, request, shutdown, dispatch_locks, encode_response).await?;
+        write_response(stream.get_mut(), payload).await?;
     }
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) async fn response(
     home: &HomeLayout,
     request: DaemonRequest,
     shutdown: &watch::Sender<bool>,
     dispatch_locks: &DispatchLocks,
 ) -> DaemonResponse {
+    response_with(
+        home,
+        request,
+        shutdown,
+        dispatch_locks,
+        std::convert::identity,
+    )
+    .await
+}
+
+async fn response_with<T: Send + 'static>(
+    home: &HomeLayout,
+    request: DaemonRequest,
+    shutdown: &watch::Sender<bool>,
+    dispatch_locks: &DispatchLocks,
+    finish: impl FnOnce(DaemonResponse) -> T + Clone + Send + 'static,
+) -> T {
     if request.op == "host_status" {
-        return crate::dispatch::response(dispatch_locks.host_status.get(home, &request).await);
+        return finish(crate::dispatch::response(
+            dispatch_locks.host_status.get(home, &request).await,
+        ));
     }
     if crate::ops::capabilities::staged::handles(&request) {
-        return crate::dispatch::response(
+        return finish(crate::dispatch::response(
             crate::ops::capabilities::staged::run(home, &request, dispatch_locks).await,
-        );
+        ));
     }
     let should_shutdown = matches!(
         request.op.as_str(),
@@ -114,25 +142,36 @@ pub(crate) async fn response(
     );
     let permit = dispatch_locks.acquire_for(home, &request).await;
     let home = home.clone();
-    let request_for_dispatch = request.clone();
-    let response = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        dispatch(&home, &request_for_dispatch)
+    let finish_on_worker = finish.clone();
+    let (ok, output) = tokio::task::spawn_blocking(move || {
+        let response = dispatch(&home, &request);
+        drop(permit);
+        drop(request);
+        // Encode and drop the response tree here. Only the wire bytes need
+        // to cross back to the async connection task.
+        (response.ok, finish_on_worker(response))
     })
     .await
-    .unwrap_or_else(|error| DaemonResponse::failure("dispatch_failed", error.to_string()));
-    if should_shutdown && response.ok {
+    .unwrap_or_else(|error| {
+        let response = DaemonResponse::failure("dispatch_failed", error.to_string());
+        (false, finish(response))
+    });
+    if should_shutdown && ok {
         shutdown.send(true).ok();
     }
-    response
+    output
 }
 
-async fn write_response<W>(write: &mut W, response: &DaemonResponse) -> Result<()>
+fn encode_response(response: DaemonResponse) -> serde_json::Result<Vec<u8>> {
+    let mut payload = serde_json::to_vec(&response)?;
+    payload.push(b'\n');
+    Ok(payload)
+}
+
+async fn write_response<W>(write: &mut W, payload: Vec<u8>) -> Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut payload = serde_json::to_vec(response)?;
-    payload.push(b'\n');
     write.write_all(&payload).await?;
     write.flush().await?;
     Ok(())
@@ -329,6 +368,38 @@ mod tests {
         assert!(response.contains("invalid_request"));
         client.shutdown().await.expect("shutdown");
         assert!(task.await.expect("join").is_ok());
+    }
+
+    #[tokio::test]
+    async fn ordinary_responses_are_encoded_off_the_connection_thread() {
+        let temp = tempfile::tempdir().expect("temporary home");
+        let home = HomeLayout::from_path(temp.path()).expect("home");
+        home.initialize().expect("initialize");
+        let (shutdown, _) = watch::channel(false);
+        let request = cccc_contracts::DaemonRequest {
+            v: 1,
+            op: "ping".into(),
+            args: Default::default(),
+        };
+        let locks = DispatchLocks::default();
+        let probe = locks.clone();
+        let (worker, payload) =
+            super::response_with(&home, request, &shutdown, &locks, move |response| {
+                assert!(
+                    probe.try_global_write().is_some(),
+                    "permit held during encoding"
+                );
+                (
+                    std::thread::current().id(),
+                    super::encode_response(response).expect("encode"),
+                )
+            })
+            .await;
+        assert_ne!(worker, std::thread::current().id());
+        assert_eq!(payload.last(), Some(&b'\n'));
+        let response: cccc_contracts::DaemonResponse =
+            serde_json::from_slice(&payload).expect("response");
+        assert!(response.ok);
     }
 
     #[tokio::test]
