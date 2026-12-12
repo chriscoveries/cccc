@@ -21,16 +21,6 @@ mod sys {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub use sys::trim_unused_pages;
 
-#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
-mod tests {
-    #[test]
-    fn trimming_preserves_live_allocations() {
-        let held = vec![37_u8; 64 * 1024];
-        let _released = super::trim_unused_pages();
-        assert!(held.iter().all(|byte| *byte == 37));
-    }
-}
-
 /// Count bytes requested by Rust in the isolated benchmark process.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[allow(unsafe_code)]
@@ -62,5 +52,15 @@ pub mod meter {
             REQUESTED.fetch_add(size as u64, Ordering::Relaxed);
             unsafe { System.realloc(ptr, layout, size) }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+mod tests {
+    #[test]
+    fn trimming_preserves_live_allocations() {
+        let held = vec![37_u8; 64 * 1024];
+        let _released = super::trim_unused_pages();
+        assert!(held.iter().all(|byte| *byte == 37));
     }
 }
