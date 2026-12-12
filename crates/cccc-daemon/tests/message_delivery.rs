@@ -1228,8 +1228,8 @@ fn inbox_read_consumes_only_mail_in_append_order() {
     assert!(empty.result["event"].is_null());
 }
 
-#[test]
-fn exact_message_history_is_visible_generation_scoped_and_non_consuming() {
+#[tokio::test]
+async fn exact_message_history_is_visible_generation_scoped_and_non_consuming() {
     let temp = tempfile::tempdir().expect("fixture");
     let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
     let group_id = stopped_peer_group(&home, "exact history");
@@ -1260,6 +1260,23 @@ fn exact_message_history_is_visible_generation_scoped_and_non_consuming() {
             .clone();
         ledger::append(&path, &newer).expect("newer event");
     }
+    // Both sends can append a delivery failure asynchronously because this
+    // fixture has no project root. Wait for those writes before testing reads.
+    let sources = [&old.result["event"]["id"], &private.result["event"]["id"]];
+    wait_until(|| {
+        ledger::inspect(&path, |events, _| {
+            sources.iter().all(|source| {
+                events.iter().any(|event| {
+                    event.kind == "runtime.delivery"
+                        && event.data.get("source_event_id") == Some(*source)
+                        && event.data["state"] == "failed"
+                        && event.data.get("retryable") != Some(&Value::Bool(true))
+                })
+            })
+        })
+        .expect("fixture deliveries")
+    })
+    .await;
     let before = std::fs::read(&path).expect("ledger before read");
     let exact = call(
         &home,
