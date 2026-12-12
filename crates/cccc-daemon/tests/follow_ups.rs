@@ -129,7 +129,14 @@ fn suppressed_for(event: &Event) -> Option<&str> {
 #[test]
 fn three_part_chain_releases_one_reply_at_a_time() {
     let fixture = fixture("follow-up-chain");
+    let hint = fixture
+        .home
+        .groups_dir()
+        .join(&fixture.group_id)
+        .join("state/follow_ups.state");
+    cccc_core::fs::atomic_write(&hint, b"none\n").expect("previously idle");
     let sequence = fixture.start_sequence(json!(["two", "three"]));
+    assert_eq!(std::fs::read(&hint).expect("pending state"), b"pending\n");
     let events = fixture.events();
     let first = events
         .iter()

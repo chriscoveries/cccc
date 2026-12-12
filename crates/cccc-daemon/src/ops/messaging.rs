@@ -583,6 +583,9 @@ fn send_with_audience_policy(
     }
     let scope_key = message_scope(kind, &data);
     let chet_answer = in_place.is_some() && by == cccc_core::actors::CHET_SERVICE_PRINCIPAL;
+    if kind == "chat.message" && data.get("follow_ups").is_some_and(Value::is_array) {
+        follow_ups::mark_pending(home, &group.group_id)?;
+    }
     let event = append_in_scope(
         home,
         &group.group_id,
