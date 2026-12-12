@@ -360,6 +360,14 @@ impl AnalystSession {
         Ok(session)
     }
 
+    pub(crate) fn launch_details(&self) -> (bool, Option<&str>) {
+        let rollout = match &self.protocol {
+            ManagedProtocol::Codex(client) => client.rollout_path.as_deref(),
+            _ => None,
+        };
+        (self.thread_resumed, rollout)
+    }
+
     pub(crate) fn generation(&self) -> &str {
         &self.generation
     }

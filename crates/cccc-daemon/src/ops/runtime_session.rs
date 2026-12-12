@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 pub(crate) mod antigravity;
+pub(crate) mod attribution;
 mod claude;
 mod grok;
 #[cfg(test)]

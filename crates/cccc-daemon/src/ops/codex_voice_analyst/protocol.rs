@@ -72,6 +72,7 @@ enum ProtocolCommand {
 }
 
 pub(super) struct ProtocolClient {
+    pub(super) rollout_path: Option<String>,
     commands: mpsc::Sender<ProtocolCommand>,
     pub(super) events: broadcast::Sender<AnalystEvent>,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -96,6 +97,7 @@ impl ProtocolClient {
             process,
         ));
         Self {
+            rollout_path: None,
             commands,
             events,
             task: Mutex::new(Some(task)),

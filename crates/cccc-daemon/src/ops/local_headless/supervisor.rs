@@ -354,6 +354,19 @@ pub(super) fn attach_managed(
     {
         return Err(cleanup_failed_start(&item, error));
     }
+    let current = lookup(&key);
+    if super::super::runtime_session::attribution::record(
+        home,
+        &group.group_id,
+        actor,
+        &cwd,
+        &app,
+        current.as_ref().map(|s| s.managed.generation()),
+    )
+    .is_err()
+    {
+        tracing::warn!("could not save session attribution");
+    }
     super::output::emit(&item, "headless.session.started", Map::new());
     super::super::runtime_session::announce_replaced(home, &group.group_id, &actor.id);
     Ok(())

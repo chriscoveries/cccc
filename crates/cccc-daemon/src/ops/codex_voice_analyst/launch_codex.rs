@@ -100,7 +100,7 @@ impl AnalystSession {
         process::validate_loopback_endpoint(&endpoint)?;
         let socket =
             lifecycle_timing::run("codex.connect", protocol::connect_with_retry(&endpoint)).await?;
-        let protocol = ProtocolClient::new(
+        let mut protocol = ProtocolClient::new(
             socket,
             generation.clone(),
             process.as_ref().map(Arc::downgrade),
@@ -269,6 +269,7 @@ impl AnalystSession {
                 "Codex app-server resumed a different thread",
             ));
         }
+        protocol.rollout_path = started["thread"]["path"].as_str().map(str::to_owned);
         if !thread_resumed {
             // thread/start reserves an id/path but does not persist an empty
             // rollout. Native TUI resume needs that rollout, even on the same
@@ -293,6 +294,9 @@ impl AnalystSession {
                     Duration::from_secs(20),
                 )
                 .await?;
+            if let Some(path) = persisted["thread"]["path"].as_str() {
+                protocol.rollout_path = Some(path.to_owned());
+            }
             if persisted["thread"]["id"].as_str() != Some(thread_id.as_str())
                 || !persisted["thread"]["turns"].is_array()
             {
