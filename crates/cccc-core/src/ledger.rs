@@ -32,6 +32,16 @@ pub fn visit_snapshot_oldest_first(
     Ok(())
 }
 
+/// Stream a fixed snapshot for a migration that must not skip a malformed
+/// record (for example a cancellation) or retain a full query index.
+pub fn visit_validated_snapshot(path: &Path, mut visit: impl FnMut(Event)) -> io::Result<()> {
+    snapshot::Snapshot::open(path)?.visit_validated(&[], |event, _| {
+        visit(event);
+        ControlFlow::Continue(())
+    })?;
+    Ok(())
+}
+
 /// A complete snapshot fold either resumes from its committed offsets or starts
 /// over when the ledger's identity or source sequence changed.
 #[derive(Default)]

@@ -89,6 +89,11 @@ fn restore_group(home: &HomeLayout, store: &GroupStore, group_id: &str) -> Resul
             })
             .map_err(OpError::io)?;
     }
+    // Include stopped groups. A failed migration remains retryable on the
+    // next start and must not prevent unrelated runtimes from restoring.
+    if let Err(error) = super::messaging::legacy_parts::drain(home, store, &group) {
+        tracing::warn!(group_id, code = %error.code, "legacy message migration incomplete");
+    }
     if !group.running || group.state == cccc_contracts::GroupState::Stopped {
         return Ok(());
     }
@@ -185,6 +190,91 @@ mod tests {
     use crate::ops::actor_runtime;
     use cccc_contracts::{Actor, ActorRuntime, GroupState, RunnerKind};
     use cccc_core::{GroupDoc, GroupStore, HomeLayout, Scope, ledger};
+
+    #[test]
+    fn startup_drains_held_parts_once_and_recovers_an_interrupted_append() {
+        use cccc_contracts::Event;
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().expect("fixture");
+        let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+        let store = GroupStore::new(home.clone()).expect("store");
+        let mut group = store.create("migration", "").expect("group");
+        cccc_core::actors::add(&mut group, Actor::new("peer")).expect("actor");
+        group.state = GroupState::Stopped;
+        store.save(&group).expect("save");
+        let id = &group.group_id;
+        let path = store.ledger_path(id).expect("path");
+        let append = |kind: &str, by: &str, data: serde_json::Value| {
+            let mut event = Event::new(kind, id);
+            event.by = by.into();
+            event.scope_key = "original".into();
+            event.data = data.as_object().cloned().expect("data");
+            ledger::append(&path, &event).expect("append");
+            event.id
+        };
+        let start = |parts| {
+            append(
+                "chat.message",
+                "user",
+                json!({
+                    "text":"first", "to":["peer"],"message_mode":"send","follow_ups":parts
+                }),
+            )
+        };
+        let open = start(json!([{"text":"second"},{"text":"third","only_if":"later"}]));
+        let partial = start(json!(["old", "already appended", "remaining"]));
+        append(
+            "chat.message",
+            "user",
+            json!({"text":"old","to":["peer"],"follow_up_of":partial,"part":2}),
+        );
+        append(
+            "chat.message",
+            "user",
+            json!({"text":"already appended","to":["peer"],
+            "client_id":format!("follow-up:{partial}:3"),"message_mode":"send"}),
+        );
+        let cancelled = start(json!(["cancelled"]));
+        append(
+            "chat.reply_request.cancelled",
+            "user",
+            json!({"source_event_id":cancelled}),
+        );
+        let stopped = start(json!([{"text":"stopped","stop_if":"stop"}]));
+        append(
+            "chat.message",
+            "peer",
+            json!({"reply_to":stopped,"text":"STOP"}),
+        );
+        let before = ledger::read_all(&path).expect("before").len();
+
+        restore_group(&home, &store, id).expect("upgrade");
+        let marker = store
+            .state_dir(id)
+            .expect("state")
+            .join("legacy-parts-v1.done");
+        assert!(marker.is_file());
+        let events = ledger::read_all(&path).expect("history");
+        let sent = &events[before..];
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0].data["client_id"], format!("follow-up:{open}:2"));
+        for (event, text) in sent.iter().zip(["second", "third", "remaining"]) {
+            assert_eq!(event.kind, "chat.message");
+            assert_eq!(event.scope_key, "original");
+            assert_eq!(event.by, "user");
+            assert_eq!(event.data["to"], json!(["peer"]));
+            assert_eq!(event.data["message_mode"], "send");
+            assert_eq!(event.data["text"], text);
+            assert!(!event.data.contains_key("follow_up_of"));
+        }
+        // Simulate exit between the last durable append and the marker.
+        std::fs::remove_file(&marker).expect("interrupt");
+        restore_group(&home, &store, id).expect("recover");
+        assert!(marker.is_file());
+        restore_group(&home, &store, id).expect("repeat");
+        assert_eq!(ledger::read_all(&path).expect("history"), events);
+    }
 
     #[test]
     fn paused_groups_restore_terminal_runtimes_but_not_non_terminal_runtimes() {
