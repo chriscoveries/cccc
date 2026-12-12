@@ -357,6 +357,51 @@ mod tests {
     }
 
     #[test]
+    fn rename_preserves_unread_mail_from_before_and_during_a_retired_membership() {
+        let f = Fixture::new();
+        let before = f.append(
+            "chat.message",
+            json!({"message_mode":"mail","to":["first"],"text":"before"}),
+        );
+        f.append("actor.add", json!({"actor":{"id":"second"}}));
+        let mut during = Event::new("chat.message", &f.group.group_id);
+        during.by = "second".into();
+        during.data = json!({"message_mode":"mail","to":["first"],"text":"during"})
+            .as_object()
+            .expect("message")
+            .clone();
+        ledger::append(&f.path(), &during).expect("mail");
+        f.append("actor.remove", json!({"actor_id":"second"}));
+        assert!(f.rename("first", "second", "user").ok);
+        assert_eq!(
+            inbox::consume_unread(&f.home, &f.load(), "second", "second", 10)
+                .expect("read")
+                .messages,
+            vec![before, during]
+        );
+    }
+
+    #[test]
+    fn rename_moves_private_environment_without_recording_its_contents() {
+        let f = Fixture::new();
+        let id = &f.group.group_id;
+        let values = BTreeMap::from([("EXAMPLE_SETTING".to_owned(), "fixture-only".to_owned())]);
+        actor_secrets::replace(&f.home, id, "first", values.clone()).expect("store");
+        let response = f.rename("first", "second", "user");
+        assert!(response.ok, "{:?}", response.error);
+        assert!(!response.result.to_string().contains("fixture-only"));
+        assert!(
+            actor_secrets::values(&f.home, id, "first")
+                .expect("old")
+                .is_empty()
+        );
+        assert_eq!(
+            actor_secrets::values(&f.home, id, "second").expect("new"),
+            values
+        );
+    }
+
+    #[test]
     fn rename_refuses_actor_callers_and_occupied_or_reserved_ids() {
         let f = Fixture::new();
         for (new, by, code) in [

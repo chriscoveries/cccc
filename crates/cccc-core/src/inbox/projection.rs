@@ -46,6 +46,9 @@ impl MailRenames {
             if mail {
                 if event.by == *old {
                     event.by.clone_from(new);
+                } else if event.by == *new {
+                    // Mail from a former holder is not a self-send.
+                    event.by.clear();
                 }
                 if let Some(to) = event.data.get_mut("to").and_then(Value::as_array_mut)
                     && !to.is_empty()
@@ -63,12 +66,25 @@ impl MailRenames {
                         }
                     }
                 }
-            } else if actor_add_id(event) == Some(old.as_str()) {
-                event.data.get_mut("actor").expect("actor.add")["id"] = json!(new);
+            } else if let Some(id) = actor_add_id(event) {
+                if id == new {
+                    // A retired destination's join must not reset the source mailbox.
+                    event.kind.clear();
+                    return;
+                }
+                if id == old {
+                    event.data.get_mut("actor").expect("actor.add")["id"] = json!(new);
+                }
             } else if matches!(event.kind.as_str(), "mail.read" | "runtime.delivery")
-                && event.data.get("actor_id").and_then(Value::as_str) == Some(old.as_str())
+                && let Some(id) = event.data.get("actor_id").and_then(Value::as_str)
             {
-                event.data.insert("actor_id".into(), json!(new));
+                if id == new {
+                    event.kind.clear();
+                    return;
+                }
+                if id == old {
+                    event.data.insert("actor_id".into(), json!(new));
+                }
             }
         }
     }
