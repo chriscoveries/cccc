@@ -2,7 +2,7 @@
 
 use cccc_contracts::{Actor, DaemonRequest};
 use cccc_core::{GroupStore, HomeLayout, actors, ledger, ledger_index};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -52,6 +52,7 @@ struct Fixture {
 fn request(home: &HomeLayout, op: &str, group: &Fixture) {
     let mut args = json!({"by":"user", "group_id":group.id});
     match op {
+        "actor_list" => {}
         "task_list" => args["limit"] = json!(100),
         "ledger_tail" | "ledger_search" => {
             args["kind"] = json!("chat");
@@ -106,6 +107,7 @@ fn replay(mode: &str, budget: u64, tail: bool) {
     }
     ledger_index::set_replay_budget(budget * MIB);
     for op in [
+        "actor_list",
         "task_list",
         "ledger_tail",
         "find_event",
