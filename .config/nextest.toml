@@ -141,3 +141,8 @@ package(cccc-pair-web) & (
   | test(=routes::presentation_browser::tests::concurrent_open_with_reuse_keeps_the_existing_shared_session)
 )
 '''
+
+[[profile.ci.overrides]]
+filter = 'binary(=idle_tick_cost)'
+success-output = "immediate"
+slow-timeout = { period = "120s", terminate-after = 5 }

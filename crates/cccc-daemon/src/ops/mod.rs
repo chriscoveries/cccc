@@ -162,3 +162,6 @@ pub(crate) fn resolve_operation(request: &DaemonRequest) -> Option<Operation> {
 }
 
 mod connect_cancellation;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub use messaging::follow_ups::measure_idle_tick;

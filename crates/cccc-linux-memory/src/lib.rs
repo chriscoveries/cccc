@@ -30,3 +30,37 @@ mod tests {
         assert!(held.iter().all(|byte| *byte == 37));
     }
 }
+
+/// Count bytes requested by Rust in the isolated benchmark process.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+pub mod meter {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static REQUESTED: AtomicU64 = AtomicU64::new(0);
+    pub struct Meter;
+    pub fn requested() -> u64 {
+        REQUESTED.load(Ordering::Relaxed)
+    }
+
+    // SAFETY: every operation forwards the original pointer and layout to
+    // System unchanged. The counter needs no memory allocation of its own.
+    unsafe impl GlobalAlloc for Meter {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            REQUESTED.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            REQUESTED.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            unsafe { System.alloc_zeroed(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            REQUESTED.fetch_add(size as u64, Ordering::Relaxed);
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+    }
+}

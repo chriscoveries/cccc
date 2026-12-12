@@ -601,3 +601,23 @@ mod tests {
         assert!(!suppresses_wake_for(&marked, "bob"));
     }
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub async fn measure_idle_tick(home: &HomeLayout, id: &str, original: bool) -> (u64, u128) {
+    use cccc_linux_memory::meter::requested;
+    let locks = crate::dispatch_concurrency::DispatchLocks::default();
+    let permit = locks.group_write(id).await;
+    let started = std::time::Instant::now();
+    let before = requested();
+    if original {
+        // Original tick up to its first return on a ledger with no sequence.
+        let path = store(home).expect("store").ledger_path(id).expect("path");
+        let events = cccc_core::ledger::read_all(&path).expect("ledger");
+        assert!(!events.iter().any(is_part));
+    } else {
+        tick(home, id);
+    }
+    let bytes = requested() - before;
+    drop(permit);
+    (bytes, started.elapsed().as_nanos())
+}

@@ -70,3 +70,6 @@ pub mod experimental_codex_voice {
     };
     pub use crate::ops::{GrokWorkspaceKey, grok_provider_cwd};
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub use ops::measure_idle_tick;
