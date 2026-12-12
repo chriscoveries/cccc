@@ -33,12 +33,18 @@ impl Operation {
     }
 
     pub(crate) fn execute(&self, home: &HomeLayout, request: &DaemonRequest) -> OpResult {
-        // A failed rename may have committed only the Group document.
-        // Settle it before observing membership or checking a saved binding.
-        if let Some(id) = request
-            .args
-            .get("group_id")
-            .and_then(serde_json::Value::as_str)
+        // Settle partial membership changes before writes and actor lifecycle
+        // changes. Inbox access and stops also take exclusive permits but must
+        // remain available while an operator repairs a broken intent.
+        if matches!(self.policy, Policy::Write | Policy::GlobalWrite)
+            && !matches!(
+                request.op.as_str(),
+                "inbox_peek" | "inbox_read" | "actor_stop" | "group_stop"
+            )
+            && let Some(id) = request
+                .args
+                .get("group_id")
+                .and_then(serde_json::Value::as_str)
         {
             super::actors::recover_pending(home, id)?;
         }

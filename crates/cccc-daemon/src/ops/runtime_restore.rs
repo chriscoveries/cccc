@@ -31,7 +31,11 @@ pub fn restore_running(home: &HomeLayout) -> Result<(), OpError> {
 pub(crate) fn settle_stranded(home: &HomeLayout) -> Result<(), OpError> {
     let store = GroupStore::new(home.clone()).map_err(OpError::io)?;
     for meta in store.list().map_err(OpError::io)? {
-        super::actors::recover_pending(home, &meta.group_id)?;
+        // A broken intent must not prevent IPC startup. Still settle delivery
+        // claims here, and gate actor recreation under the group write permit.
+        if let Err(error) = super::actors::recover_pending(home, &meta.group_id) {
+            tracing::warn!(group_id = %meta.group_id, message = %error.message, "actor rename remains pending");
+        }
         let Ok(group) = store.load(&meta.group_id) else {
             continue;
         };
@@ -79,6 +83,10 @@ fn restore_running_serialized(home: &HomeLayout, locks: &DispatchLocks) -> Resul
 }
 
 fn restore_group(home: &HomeLayout, store: &GroupStore, group_id: &str) -> Result<(), OpError> {
+    if let Err(error) = super::actors::recover_pending(home, group_id) {
+        tracing::warn!(%group_id, message = %error.message, "skipping runtime restore for pending actor rename");
+        return Ok(());
+    }
     let Ok(mut group) = store.load(group_id) else {
         return Ok(());
     };

@@ -46,12 +46,24 @@ pub(super) fn run(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     }
 
     let (renamed, event) = apply(home, id, Some((actor, &new)))
-        .map_err(OpError::io)?
+        .map_err(|error| {
+            let mut error = OpError::io(error);
+            if pending_path(home, id).exists() {
+                error.message.push_str(
+                    ". The rename will resume on the next group operation that changes the group or its actors. Reads and stops remain available.",
+                );
+            }
+            error
+        })?
         .ok_or_else(|| OpError::io(io::Error::other("Missing rename intent")))?;
     object(json!({"actor":renamed,"event":event}))
 }
 
 const PENDING: &str = "actor_rename.pending.json";
+
+fn pending_path(home: &HomeLayout, id: &str) -> PathBuf {
+    home.groups_dir().join(id).join("state").join(PENDING)
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Intent {
@@ -298,16 +310,21 @@ fn apply(
 }
 
 pub(crate) fn recover_pending(home: &HomeLayout, id: &str) -> Result<(), OpError> {
-    if cccc_core::group::validate_group_id(id).is_ok()
-        && home
-            .groups_dir()
-            .join(id)
-            .join("state")
-            .join(PENDING)
-            .try_exists()
-            .map_err(OpError::io)?
-    {
-        apply(home, id, None).map_err(OpError::io)?;
+    if cccc_core::group::validate_group_id(id).is_err() {
+        return Ok(());
+    }
+    let pending = pending_path(home, id);
+    let failed = |error: io::Error| {
+        OpError::new(
+            "rename_recovery_failed",
+            format!(
+                "Cannot resume actor rename from {}: {error}",
+                pending.display()
+            ),
+        )
+    };
+    if pending.try_exists().map_err(failed)? {
+        apply(home, id, None).map_err(failed)?;
     }
     Ok(())
 }
@@ -372,12 +389,25 @@ mod tests {
                 .expect("load")
         }
 
+        fn request(&self, op: &str, args: Value) -> DaemonResponse {
+            let mut args = args.as_object().expect("args").clone();
+            args.insert("group_id".into(), json!(self.group.group_id));
+            args.entry("by").or_insert(json!("user"));
+            crate::handle_request(
+                &self.home,
+                &DaemonRequest {
+                    v: 1,
+                    op: op.into(),
+                    args,
+                },
+            )
+        }
+
         fn rename(&self, old: &str, new: &str, by: &str) -> DaemonResponse {
-            crate::handle_request(&self.home, &DaemonRequest {
-                v:1, op:"actor_rename".into(),
-                args:json!({"by":by,"group_id":self.group.group_id,"actor_id":old,"new_actor_id":new})
-                    .as_object().expect("args").clone()
-            })
+            self.request(
+                "actor_rename",
+                json!({"by":by,"actor_id":old,"new_actor_id":new}),
+            )
         }
 
         fn record(&self) {
@@ -617,6 +647,71 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_rename_intent_allows_reads_and_stops_but_blocks_writes() {
+        let f = Fixture::new();
+        let marker = pending_path(&f.home, &f.group.group_id);
+        std::fs::write(&marker, b"{").expect("corrupt intent");
+        crate::ops::runtime_restore::restore_running(&f.home).expect("daemon startup");
+        for (op, args) in [
+            ("group_update", json!({"topic":"blocked"})),
+            (
+                "actor_update",
+                json!({"actor_id":"first","title":"blocked"}),
+            ),
+            ("actor_start", json!({"actor_id":"first"})),
+        ] {
+            let error = f.request(op, args).error.expect("blocked write");
+            assert_eq!(error.code, "rename_recovery_failed", "{op}");
+            assert!(
+                error.message.contains(&marker.display().to_string()),
+                "{op}"
+            );
+        }
+        assert_eq!(f.load().topic, f.group.topic);
+        for (op, args) in [
+            ("actor_list", json!({})),
+            ("inbox_peek", json!({"actor_id":"first"})),
+            ("inbox_read", json!({"actor_id":"first"})),
+            ("actor_stop", json!({"actor_id":"first"})),
+            ("group_stop", json!({})),
+        ] {
+            let response = f.request(op, args);
+            assert!(response.ok, "{op}: {:?}", response.error);
+        }
+        assert_eq!(f.load().state, cccc_contracts::GroupState::Stopped);
+        assert_eq!(
+            std::fs::read_to_string(&marker).expect("intent retained"),
+            "{"
+        );
+    }
+
+    #[test]
+    fn interrupted_rename_reports_resume_and_retries_only_on_write() {
+        let f = Fixture::new();
+        let marker = pending_path(&f.home, &f.group.group_id);
+        // The cursor lock is acquired only after saving the renamed member.
+        let lock = marker.with_file_name("read_cursors.json.lock");
+        std::fs::create_dir(&lock).expect("block cursor migration");
+        let error = f
+            .rename("first", "second", "user")
+            .error
+            .expect("interrupted");
+        assert!(
+            error
+                .message
+                .contains("rename will resume on the next group operation")
+        );
+        assert_eq!(f.load().actors[0].id, "second");
+        std::fs::remove_dir(&lock).expect("allow cursor migration");
+        assert!(f.request("actor_list", json!({})).ok);
+        assert!(marker.exists());
+        let updated = f.request("group_update", json!({"topic":"updated"}));
+        assert!(updated.ok, "{:?}", updated.error);
+        assert!(!marker.exists());
+        assert_eq!(f.load().topic, "updated");
+    }
+
+    #[test]
     fn rename_recovers_after_each_process_exit() {
         // The parent owns the temporary home. The child exits while it
         // still holds the Group lock, so no in-process cleanup can help.
@@ -690,22 +785,14 @@ mod tests {
             }
             if index % 2 == 0 {
                 crate::ops::runtime_restore::settle_stranded(&f.home).expect("startup");
-                assert!(!marker.exists());
+            } else {
+                let updated = f.request("group_update", json!({"topic":"updated"}));
+                assert!(updated.ok, "{point}: {:?}", updated.error);
             }
-            let listed = crate::handle_request(
-                &f.home,
-                &DaemonRequest {
-                    v: 1,
-                    op: "actor_list".into(),
-                    args: json!({"by":"user","group_id":id})
-                        .as_object()
-                        .expect("args")
-                        .clone(),
-                },
-            );
+            assert!(!marker.exists(), "{point}");
+            let listed = f.request("actor_list", json!({}));
             assert!(listed.ok, "{point}: {:?}", listed.error);
             assert_eq!(listed.result["actors"][0]["id"], "second");
-            assert!(!marker.exists(), "{point}");
             recover_pending(&f.home, id).expect("second pass");
             let group = f.load();
             assert!(actors::find(&group, "first").is_none());
@@ -824,7 +911,11 @@ mod tests {
         let ledger = f.path();
         std::fs::rename(&ledger, ledger.with_extension("backup")).expect("move ledger");
         std::fs::create_dir(&ledger).expect("prevent append");
-        assert!(!f.rename("first", "second", "user").ok);
+        let error = f
+            .rename("first", "second", "user")
+            .error
+            .expect("invalid ledger");
+        assert!(!error.message.contains("will resume"));
         assert_eq!(f.load().actors, f.group.actors);
         assert_eq!(contexts.load(id).expect("restored").tasks, before.tasks);
         assert_eq!(
