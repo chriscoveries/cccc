@@ -158,11 +158,19 @@ pub fn snapshot(
         return Ok(None);
     }
     let value: Value = cccc_core::fs::read_json(&session_path)?;
-    value
+    let document = value
         .as_object()
-        .cloned()
-        .map(Some)
-        .ok_or_else(|| std::io::Error::other("runtime session receipt is not an object"))
+        .ok_or_else(|| std::io::Error::other("runtime session receipt is not an object"))?;
+    // Older launches could leave only a recovery decision. There is no
+    // session to restore on rollback. Leave the original untouched here
+    // and preserve every other receipt shape, including provider extensions.
+    if document.len() == 2
+        && document.contains_key("last_recovery_decision")
+        && document.contains_key("updated_at")
+    {
+        return Ok(None);
+    }
+    Ok(Some(document.clone()))
 }
 
 pub fn restore_snapshot(
@@ -503,6 +511,52 @@ fn nullable_string(document: &Map<String, Value>, key: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_session_rollback_does_not_recreate_a_recovery_decision_as_a_receipt() {
+        let (_temp, home, group, cwd) = fixture();
+        let actor = "peer";
+        let receipt = path(&home, &group, actor).expect("receipt path");
+        let prepare = || {
+            prepare_claude_managed_session(
+                &home,
+                &group,
+                actor,
+                &cwd,
+                &["claude".into()],
+                &Default::default(),
+            )
+            .expect("prepare")
+        };
+        assert!(prepare().is_none());
+        assert!(!receipt.exists());
+
+        let mut saved = json!({
+            "last_recovery_decision":{"action":"fresh","session_id":""},
+            "updated_at":"2026-01-01T00:00:00Z"
+        });
+        cccc_core::fs::write_json(&receipt, &saved).expect("legacy diagnostic");
+        assert!(prepare().is_none());
+        let before = snapshot(&home, &group, actor).expect("snapshot");
+        assert!(before.is_none());
+        assert_eq!(
+            cccc_core::fs::read_json::<Value>(&receipt).expect("original"),
+            saved
+        );
+        remove(&home, &group, actor).expect("new session");
+        restore_snapshot(&home, &group, actor, before.as_ref()).expect("rollback");
+        assert!(!receipt.exists());
+
+        saved["provider_session_id"] = json!("existing-session");
+        cccc_core::fs::write_json(&receipt, &saved).expect("receipt");
+        let before = snapshot(&home, &group, actor).expect("snapshot");
+        remove(&home, &group, actor).expect("new session");
+        restore_snapshot(&home, &group, actor, before.as_ref()).expect("rollback");
+        assert_eq!(
+            cccc_core::fs::read_json::<Value>(&receipt).expect("restored"),
+            saved
+        );
+    }
 
     #[test]
     fn receipt_selection_uses_current_linked_profile_and_preserves_other_surface() {
