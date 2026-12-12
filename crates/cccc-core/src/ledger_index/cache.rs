@@ -381,3 +381,6 @@ mod tests {
         assert_eq!(Arc::strong_count(&second_index), 2);
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod cycles;

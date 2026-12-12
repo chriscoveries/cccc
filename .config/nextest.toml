@@ -141,3 +141,12 @@ package(cccc-pair-web) & (
   | test(=routes::presentation_browser::tests::concurrent_open_with_reuse_keeps_the_existing_shared_session)
 )
 '''
+
+[test-groups.ledger-replay]
+max-threads = 1
+
+[[profile.ci.overrides]]
+filter = 'test(ledger_index::cache::cycles::)'
+test-group = 'ledger-replay'
+success-output = "immediate"
+slow-timeout = { period = "120s", terminate-after = 5 }
