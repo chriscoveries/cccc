@@ -381,3 +381,9 @@ mod tests {
         assert_eq!(Arc::strong_count(&second_index), 2);
     }
 }
+
+pub(super) fn set_replay_budget(bytes: u64) {
+    let mut cache = cache().lock().expect("cache");
+    assert!(cache.entries.is_empty());
+    cache.max_source_bytes = bytes;
+}

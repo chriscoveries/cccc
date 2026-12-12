@@ -416,3 +416,12 @@ mod tests {
         );
     }
 }
+
+// Measurement branch only. Each nextest case runs in a fresh process.
+pub fn set_replay_budget(bytes: u64) {
+    cache::set_replay_budget(bytes);
+}
+
+pub fn replay_indexed_lookup(path: &Path, id: &str) -> io::Result<Option<Event>> {
+    find_event(path, id)
+}
