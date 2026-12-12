@@ -158,11 +158,19 @@ pub fn snapshot(
         return Ok(None);
     }
     let value: Value = cccc_core::fs::read_json(&session_path)?;
-    value
+    let document = value
         .as_object()
-        .cloned()
-        .map(Some)
-        .ok_or_else(|| std::io::Error::other("runtime session receipt is not an object"))
+        .ok_or_else(|| std::io::Error::other("runtime session receipt is not an object"))?;
+    // Older launches could leave only a recovery decision. There is no
+    // session to restore on rollback. Leave the original untouched here
+    // and preserve every other receipt shape, including provider extensions.
+    if document.len() == 2
+        && document.contains_key("last_recovery_decision")
+        && document.contains_key("updated_at")
+    {
+        return Ok(None);
+    }
+    Ok(Some(document.clone()))
 }
 
 pub fn restore_snapshot(
@@ -584,6 +592,41 @@ mod tests {
                 saved
             );
         }
+    }
+
+    #[test]
+    fn new_session_rollback_does_not_recreate_a_recovery_decision_as_a_receipt() {
+        let (_temp, home, group, _) = fixture();
+        let actor = "peer";
+        let receipt = path(&home, &group, actor).expect("receipt path");
+
+        // A decision-only document has no session: the snapshot is empty and
+        // a rollback leaves the original diagnostic in place.
+        let mut saved = json!({
+            "last_recovery_decision":{"action":"fresh","session_id":""},
+            "updated_at":"2026-01-01T00:00:00Z"
+        });
+        cccc_core::fs::write_json(&receipt, &saved).expect("legacy diagnostic");
+        let before = snapshot(&home, &group, actor).expect("snapshot");
+        assert!(before.is_none());
+        assert_eq!(
+            cccc_core::fs::read_json::<Value>(&receipt).expect("original"),
+            saved
+        );
+        remove(&home, &group, actor).expect("new session");
+        restore_snapshot(&home, &group, actor, before.as_ref()).expect("rollback");
+        assert!(!receipt.exists());
+
+        // Any real receipt, including provider extensions, is restored exactly.
+        saved["provider_session_id"] = json!("existing-session");
+        cccc_core::fs::write_json(&receipt, &saved).expect("receipt");
+        let before = snapshot(&home, &group, actor).expect("snapshot");
+        remove(&home, &group, actor).expect("new session");
+        restore_snapshot(&home, &group, actor, before.as_ref()).expect("rollback");
+        assert_eq!(
+            cccc_core::fs::read_json::<Value>(&receipt).expect("restored"),
+            saved
+        );
     }
 
     #[test]
