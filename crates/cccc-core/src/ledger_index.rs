@@ -257,7 +257,7 @@ pub fn stats() -> Stats {
     cache::stats()
 }
 
-pub(crate) fn invalidate_path(path: &Path) {
+pub fn invalidate_path(path: &Path) {
     cache::invalidate(path);
 }
 

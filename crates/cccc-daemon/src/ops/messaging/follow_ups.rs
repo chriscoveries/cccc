@@ -432,6 +432,31 @@ pub(crate) fn tick(home: &HomeLayout, group_id: &str) {
     }
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub async fn measure_idle_tick(home: &HomeLayout, group: &GroupDoc, case: &str) -> (u64, u128) {
+    use cccc_linux_memory::meter::requested;
+    let id = &group.group_id;
+    let mut reply = Map::from_iter([("reply_to".to_owned(), Value::String("ordinary".to_owned()))]);
+    let locks = crate::dispatch_concurrency::DispatchLocks::default();
+    let permit = locks.group_write(id).await;
+    let started = std::time::Instant::now();
+    let before = requested();
+    if case.starts_with("before_") {
+        // Original tick up to its first return on a ledger with no sequence.
+        let path = store(home).expect("store").ledger_path(id).expect("path");
+        let events = cccc_core::ledger::read_all(&path).expect("ledger");
+        assert!(!events.iter().any(is_part));
+    } else if case == "after_reply" {
+        mark_intermediate_reply(home, id, "peer", &mut reply);
+        release_due(home, group);
+    } else {
+        tick(home, id);
+    }
+    let bytes = requested() - before;
+    drop(permit);
+    (bytes, started.elapsed().as_nanos())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
