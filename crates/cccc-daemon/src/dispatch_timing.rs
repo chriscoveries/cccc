@@ -36,6 +36,7 @@ impl TimedPermit {
         let permit = match &self.permit {
             DispatchPermit::GroupRead { .. } => "group_read",
             DispatchPermit::GroupWrite { .. } => "group_write",
+            DispatchPermit::PairWrite { .. } => "pair_write",
             DispatchPermit::GlobalRead { .. } => "global_read",
             DispatchPermit::GlobalWrite { .. } => "global_write",
             DispatchPermit::RemoteAccess { .. } => "remote_access",
