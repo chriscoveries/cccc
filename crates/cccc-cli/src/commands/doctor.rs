@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod installation;
+#[cfg(target_os = "linux")]
+mod service;
 
 pub async fn run(
     home: &HomeLayout,
@@ -18,7 +20,15 @@ pub async fn run(
     let browser = cccc_web::system_browser_path();
     let xvfb = find_command("Xvfb");
     let x11vnc = find_command("x11vnc");
-    let daemon = daemon_status(home).await;
+    #[cfg(target_os = "linux")]
+    let service_home = service::fallback(home).await;
+    #[cfg(not(target_os = "linux"))]
+    let service_home: Option<HomeLayout> = None;
+    let home = service_home.as_ref().unwrap_or(home);
+    let mut daemon = daemon_status(home).await;
+    if service_home.is_some() {
+        daemon["service"] = json!("cccc.service");
+    }
     let report = report(
         home,
         product_version,
@@ -67,7 +77,14 @@ fn summary(report: &Value) -> String {
             short(daemon_build.as_deref())
         )
     } else {
-        "not reachable; normal before CCCC is first started".to_owned()
+        match daemon["failure"].as_str() {
+            Some("permission_denied") => "permission denied connecting to the daemon",
+            Some("timeout") => "daemon ping timed out",
+            Some("exchange") => "daemon ping did not complete",
+            _ if daemon["service"].is_string() => "service active, daemon not reachable",
+            _ => "not reachable; normal before CCCC is first started",
+        }
+        .to_owned()
     };
     let agents = report["runtimes"]
         .as_array()
@@ -119,7 +136,27 @@ async fn daemon_status(home: &HomeLayout) -> Value {
             "running":false,
             "error":response.error.map(|error| error.message),
         }),
-        Err(error) => json!({"running":false,"error":error.to_string()}),
+        Err(error) => {
+            use cccc_client::ClientError;
+            let mut status = json!({"running":false,"error":error.to_string()});
+            match error {
+                ClientError::Transport(error)
+                    if error.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    status["failure"] = json!("permission_denied");
+                }
+                ClientError::Timeout => status["failure"] = json!("timeout"),
+                ClientError::OutcomeUnknown { message, .. } => {
+                    status["failure"] = if message.starts_with("request timed out") {
+                        json!("timeout")
+                    } else {
+                        json!("exchange")
+                    };
+                }
+                _ => {}
+            }
+            status
+        }
     }
 }
 
@@ -234,6 +271,22 @@ mod tests {
                 .iter()
                 .all(|runtime| runtime["name"] != "custom")
         );
+    }
+
+    #[test]
+    fn summary_distinguishes_service_errors_from_a_first_start() {
+        for (failure, message) in [
+            ("permission_denied", "permission denied"),
+            ("timeout", "ping timed out"),
+            ("exchange", "ping did not complete"),
+            ("other", "service active, daemon not reachable"),
+        ] {
+            let text = summary(&json!({
+                "daemon":{"running":false,"service":"cccc.service","failure":failure}
+            }));
+            assert!(text.contains(message));
+            assert!(!text.contains("normal before"));
+        }
     }
 
     #[test]
