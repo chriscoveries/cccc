@@ -154,10 +154,10 @@ fn required_yaml_map(path: &Path) -> io::Result<Map<String, Value>> {
             format!("cannot read context file {}: {error}", path.display()),
         )
     })?;
-    value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| invalid_data(path, "expected an object"))
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err(invalid_data(path, "expected an object")),
+    }
 }
 
 pub(super) fn invalid_data(path: &Path, detail: &str) -> io::Error {

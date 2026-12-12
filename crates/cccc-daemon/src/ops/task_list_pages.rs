@@ -26,15 +26,11 @@ pub(super) fn page(
                 filter.assignee,
             )
         })
-        .cloned()
         .collect::<Vec<_>>();
     sort_tasks(&mut matching, status);
     let total_count = matching.len();
-    let items = matching
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .collect::<Vec<_>>();
+    let start = offset.min(total_count);
+    let items = &matching[start..start.saturating_add(limit).min(total_count)];
     let count = items.len();
     json!({
         "tasks":items,

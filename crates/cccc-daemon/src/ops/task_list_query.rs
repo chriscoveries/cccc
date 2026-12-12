@@ -91,7 +91,7 @@ pub(super) fn facets(tasks: &[Map<String, Value>]) -> Value {
     })
 }
 
-pub(super) fn sort_tasks(tasks: &mut [Map<String, Value>], status: Option<&str>) {
+pub(super) fn sort_tasks(tasks: &mut [&Map<String, Value>], status: Option<&str>) {
     let date_key = if status == Some("planned") {
         "created_at"
     } else {

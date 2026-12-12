@@ -66,11 +66,26 @@ fn pagination_is_stable_and_reports_facets() {
 }
 
 #[test]
+fn page_past_the_end_preserves_counts_without_wrapping() {
+    let (_temp, home, group_id) = seeded();
+    let result = run(
+        &home,
+        &request(&group_id, json!({"offset":usize::MAX,"limit":10})),
+    )
+    .expect("past the end");
+    assert_eq!(result["tasks"], json!([]));
+    assert_eq!(result["count"], 0);
+    assert_eq!(result["total_count"], 35);
+    assert_eq!(result["has_more"], false);
+}
+
+#[test]
 fn legacy_listing_and_exact_task_remain_compatible() {
     let (_temp, home, group_id) = seeded();
     let listed = run(&home, &request(&group_id, json!({}))).expect("listed");
     assert_eq!(listed["tasks"].as_array().expect("tasks").len(), 35);
     assert!(listed.get("total_count").is_none());
+    assert!(listed.get("facets").is_none());
 
     let exact = run(&home, &request(&group_id, json!({"task_id":"T001"}))).expect("exact");
     assert_eq!(exact["task"]["id"], "T001");
