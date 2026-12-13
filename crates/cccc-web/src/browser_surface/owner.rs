@@ -245,11 +245,23 @@ impl BrowserOwner {
             .await
             .context(super::KeptBrowserEnding)
             .context("connect to the preserved browser")?;
+        let browser_pid = preserved.metadata["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid != 0);
         let handler = tokio::spawn(async move {
-            while let Some(message) = handler.next().await {
-                if message.is_err() {
-                    break;
+            let connection = async move {
+                while let Some(message) = handler.next().await {
+                    if message.is_err() {
+                        break;
+                    }
                 }
+            };
+            // A dead browser can leave the connection pending. Ending this
+            // task lets the existing supervisor reconnect through the owner.
+            tokio::select! {
+                () = connection => {},
+                () = held_browser_exit(browser_pid) => {},
             }
         });
         Ok(Self {
@@ -302,4 +314,45 @@ impl BrowserOwner {
         self.profile_lease = None;
         Ok(())
     }
+}
+
+/// This Web never waits on or signals the owner's child. Only a confirmed
+/// exit (including a Linux zombie) or replacement ends the connection early.
+async fn held_browser_exit(pid: Option<u32>) {
+    use cccc_core::local_sessions::NativeHost;
+    let Some(pid) = pid else {
+        return std::future::pending().await;
+    };
+    let browser = match NativeHost::capture(pid) {
+        Ok(browser) => browser,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => return std::future::pending().await,
+    };
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if browser.has_exited() {
+            return;
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn a_zombie_ends_the_connection_watch_without_reaping_another_owners_child() {
+    use std::time::Duration;
+    let mut child = cccc_runtime::background_command("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .expect("browser stand-in");
+    let pid = child.id();
+    let watch = held_browser_exit(Some(pid));
+    tokio::pin!(watch);
+    let running = tokio::time::timeout(Duration::from_millis(20), &mut watch).await;
+    child.kill().expect("end stand-in");
+    let ended = tokio::time::timeout(Duration::from_secs(6), &mut watch).await;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+    child.wait().expect("reap stand-in");
+    assert!(running.is_err(), "live child must stay connected");
+    assert!(ended.is_ok(), "an unreaped child has exited");
+    assert!(stat.expect("still owned").contains(") Z "));
 }

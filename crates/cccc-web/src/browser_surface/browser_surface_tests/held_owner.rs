@@ -276,7 +276,12 @@ async fn kept_browser_returns_to_the_next_web_and_reopens_after_it_ends() {
         .status()
         .expect("run kill");
     assert!(killed.success(), "end the kept browser");
-    wait_until("the browser to end", || !running(browser)).await;
+    // No browser operation or observation should be needed to reap the child.
+    wait_until("the owner to reap the browser before reconnect", || {
+        std::fs::metadata(format!("/proc/{browser}/stat"))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    })
+    .await;
     let mut restarted = None;
     let deadline = Instant::now() + Duration::from_secs(15);
     while restarted.is_none() {

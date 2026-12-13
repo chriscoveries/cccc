@@ -43,13 +43,37 @@ struct Entry {
     spec: BrowserLaunchSpec,
     process: Option<Box<dyn BrowserProcess>>,
     native: Option<NativeHost>,
+    reaped: bool,
     sessions: Vec<BrowserPage>,
     pages_epoch: u64,
     busy: bool,
     issue: Option<String>,
 }
 
+impl Entry {
+    fn try_reap(&mut self) {
+        if !self.reaped
+            && let Some(process) = &mut self.process
+        {
+            match process.try_reap() {
+                Ok(exited) => self.reaped = exited,
+                Err(error) => tracing::warn!(kind = ?error.kind(), "could not check browser child"),
+            }
+        }
+    }
+}
+
 impl Browsers {
+    /// SIGCHLD may cover multiple exits, including unrelated children. Keep
+    /// the display and lease until close, and never wait on another owner.
+    pub(super) fn reap_children(&self) {
+        if let Ok(mut state) = self.state() {
+            for entry in state.entries.values_mut() {
+                entry.try_reap();
+            }
+        }
+    }
+
     pub(super) fn new(owner_id: String, instance: String) -> Self {
         Self {
             owner_id,
@@ -182,6 +206,7 @@ impl Browsers {
                         spec: spec.clone(),
                         process: None,
                         native: None,
+                        reaped: false,
                         sessions: Vec::new(),
                         pages_epoch: 0,
                         busy: true,
@@ -276,6 +301,8 @@ impl Browsers {
                 entry.process = Some(process);
                 entry.native = native.ok();
                 entry.issue = issue;
+                // The signal may already have arrived during launch.
+                entry.try_reap();
                 entry.busy = false;
                 self.changed.notify_all();
                 self.resource(entry)
@@ -303,6 +330,8 @@ impl Browsers {
     fn observation(&self, entry: &Entry) -> BrowserResource {
         let state = if entry.busy {
             BrowserResourceState::Pending
+        } else if entry.reaped {
+            BrowserResourceState::Exited
         } else if let Some(native) = &entry.native {
             match NativeHost::capture(native.pid) {
                 Ok(current) if current == *native && entry.issue.is_none() => {
@@ -407,6 +436,8 @@ impl Browsers {
             state.entries.remove(&profile);
         } else if let Some(entry) = state.entries.get_mut(&profile) {
             entry.process = Some(process);
+            // The child could have exited while stop held the handle.
+            entry.try_reap();
             entry.busy = false;
         }
         self.changed.notify_all();
@@ -534,6 +565,9 @@ mod tests {
         }
         fn connection(&self) -> &BrowserConnection {
             &self.connection
+        }
+        fn try_reap(&mut self) -> std::io::Result<bool> {
+            Ok(self.child.try_wait()?.is_some())
         }
         fn initialization_error(&self) -> Option<&str> {
             self.issue.then_some("injected initialization failure")
@@ -903,6 +937,11 @@ mod tests {
                 .native
                 .clone()
                 .expect("native child");
+            browsers.reap_children();
+            assert_eq!(
+                browsers.list().expect("running")[0].state,
+                BrowserResourceState::Ready
+            );
             // The fixture still owns its unreaped Child, so the PID cannot be reused.
             nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(native.pid as i32),
@@ -918,6 +957,25 @@ mod tests {
                 browsers.list().expect("positive exit")[0].state,
                 BrowserResourceState::Exited
             );
+            #[cfg(target_os = "linux")]
+            let stat = format!("/proc/{}/stat", native.pid);
+            #[cfg(target_os = "linux")]
+            assert!(
+                std::fs::read_to_string(&stat)
+                    .expect("zombie retained")
+                    .contains(") Z ")
+            );
+            browsers.reap_children();
+            browsers.reap_children();
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                std::fs::metadata(&stat).expect_err("child reaped").kind(),
+                std::io::ErrorKind::NotFound
+            );
+            let reaped = browsers.list().expect("retained until close").remove(0);
+            assert_eq!(reaped.resource_id, resource.resource_id);
+            assert_eq!(reaped.state, BrowserResourceState::Exited);
+            assert!(reaped.connection.is_none());
             let close = Mutation::BrowserClose {
                 resource_id: resource.resource_id.clone(),
                 instance: resource.instance,

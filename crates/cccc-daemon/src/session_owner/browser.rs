@@ -126,6 +126,11 @@ pub trait BrowserLauncher: Send + Sync {
 pub trait BrowserProcess: Send {
     fn pid(&self) -> u32;
     fn connection(&self) -> &BrowserConnection;
+    /// Nonblocking check of this launch's own child only. A browser opened
+    /// by another service has no child handle here.
+    fn try_reap(&mut self) -> std::io::Result<bool> {
+        Ok(false)
+    }
     fn stop(&mut self) -> BoxFuture<'_, Result<()>>;
     fn initialization_error(&self) -> Option<&str> {
         None

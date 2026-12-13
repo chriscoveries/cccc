@@ -105,6 +105,14 @@ impl BrowserProcess for Held {
         &self.connection
     }
 
+    fn try_reap(&mut self) -> std::io::Result<bool> {
+        let Some(child) = self.owner.browser.get_mut_child() else {
+            return Ok(false);
+        };
+        // Tokio caches the status for the later explicit stop.
+        Ok(child.as_mut_inner().try_wait()?.is_some())
+    }
+
     fn initialization_error(&self) -> Option<&str> {
         self.initialization_error.as_deref()
     }

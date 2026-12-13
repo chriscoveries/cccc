@@ -128,6 +128,7 @@ pub(super) async fn run(
     });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut children = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     cccc_core::fs::write_json(&owner_guard.paths.address, &service.address)?;
     let connections = Arc::new(Semaphore::new(64));
@@ -137,6 +138,7 @@ pub(super) async fn run(
                 owner_guard.retired = service.backend.is_empty().unwrap_or(false);
                 break;
             },
+            Some(()) = children.recv() => service.backend.browsers.reap_children(),
             _ = terminate.recv() => {
                 if stop_for_signal(service.clone()).await { owner_guard.retired = true; break; }
             },
