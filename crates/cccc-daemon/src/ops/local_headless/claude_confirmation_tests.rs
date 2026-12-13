@@ -219,7 +219,12 @@ fn declined_confirmation_keeps_claimed_work_for_one_explicit_retry() {
     f.wait(|| waiting(&f) && f.config.join("prompt_stage").exists());
     assert!(!f.config.join("received").exists());
     input(&f, b"yes\r");
-    f.wait(|| f.delivery_state(&event_id).as_deref() == Some("accepted"));
+    // Acceptance can precede the fixture process reading its input.
+    f.wait(|| {
+        f.delivery_state(&event_id).as_deref() == Some("accepted")
+            && std::fs::read_to_string(f.config.join("received"))
+                .is_ok_and(|text| text.contains("PENDING_TASK"))
+    });
     let received = std::fs::read_to_string(f.config.join("received")).expect("fixture receipt");
     assert_eq!(received.matches("PENDING_TASK").count(), 1);
     assert!(!f.config.join("unexpected_confirmation_tasks").exists());

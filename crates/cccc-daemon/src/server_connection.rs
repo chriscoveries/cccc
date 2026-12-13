@@ -217,18 +217,25 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
-            tokio::time::sleep(Duration::from_millis(2100)).await;
-            let next = tokio::time::timeout(
-                Duration::from_secs(5),
-                super::response(&home, request("host_status"), &shutdown, &locks),
-            )
+            // A CPU counter discontinuity invalidates one interval. Require
+            // an actual measured window, allowing the sampler a new baseline.
+            let window = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(2100)).await;
+                    let next =
+                        super::response(&home, request("host_status"), &shutdown, &locks).await;
+                    assert!(next.ok);
+                    assert_ne!(next.result["sampled_at"], status.sampled_at);
+                    let cpu = &next.result["cpu"];
+                    if let Some(window) = cpu["window_ms"].as_u64() {
+                        assert!(cpu["busy_percent"].is_number());
+                        break window;
+                    }
+                    assert!(cpu["busy_percent"].is_null() && cpu["window_ms"].is_null());
+                }
+            })
             .await
-            .expect("repeat the read outside the global lock");
-            assert!(next.ok);
-            assert_ne!(next.result["sampled_at"], status.sampled_at);
-            let window = next.result["cpu"]["window_ms"]
-                .as_u64()
-                .expect("CPU window");
+            .expect("CPU window outside the global lock");
             assert!(
                 window >= 2000,
                 "should reuse the previous CPU observation: {window} ms"
