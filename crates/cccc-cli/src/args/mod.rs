@@ -667,6 +667,43 @@ mod tests {
     }
 
     #[test]
+    fn actor_add_distinguishes_implicit_runtime_from_preset_and_manual_launch() {
+        for (extra, expected) in [
+            (vec![], None),
+            (vec!["--preset", "alternate"], Some("alternate")),
+        ] {
+            let cli =
+                Cli::try_parse_from(["cccc", "actor", "add", "worker"].into_iter().chain(extra))
+                    .expect("add");
+            let Some(CommandKind::Actor(ActorArgs {
+                action: ActorAction::Add {
+                    preset, runtime, ..
+                },
+            })) = cli.command
+            else {
+                panic!("wrong command");
+            };
+            assert_eq!(preset.as_deref(), expected);
+            assert!(runtime.is_none());
+        }
+        for option in ["--command", "--runtime"] {
+            assert!(
+                Cli::try_parse_from([
+                    "cccc",
+                    "actor",
+                    "add",
+                    "worker",
+                    "--preset",
+                    "alternate",
+                    option,
+                    "codex"
+                ])
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn parses_the_actor_model_label_on_add_and_update() {
         let cli = Cli::try_parse_from([
             "cccc",

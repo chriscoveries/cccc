@@ -431,6 +431,9 @@ export function AppModals({
     Record<string, string[]>
   >({});
   const {
+    actorPresets,
+    selectedPreset,
+    setPresetChoice,
     actorProfiles,
     actorProfilesBusy,
     editActorNotesBusy,
@@ -518,9 +521,10 @@ export function AppModals({
   const pickNewActorRuntime = useCallback(
     (runtime: SupportedRuntime) => {
       newActorRuntimePickedRef.current = true;
+      if (!actorPresets) setPresetChoice("");
       setNewActorRuntime(runtime);
     },
-    [setNewActorRuntime],
+    [actorPresets, setPresetChoice, setNewActorRuntime],
   );
 
   const rememberPresentationViewerSlot = useCallback((groupId: string, slotId: string) => {
@@ -1900,6 +1904,9 @@ export function AppModals({
         busy={busy}
         hasForeman={hasForeman}
         runtimes={runtimes}
+        presets={actorPresets?.items}
+        selectedPreset={selectedPreset}
+        onChangePreset={setPresetChoice}
         suggestedActorId={suggestedActorId}
         actorId={newActorId}
         onChangeActorId={setNewActorId}

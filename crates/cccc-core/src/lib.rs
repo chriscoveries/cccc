@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 pub mod access_tokens;
 pub mod active;
+pub mod actor_presets;
 pub mod actors;
 #[cfg(test)]
 mod actors_tests;

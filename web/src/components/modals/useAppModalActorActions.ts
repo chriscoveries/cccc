@@ -113,6 +113,13 @@ export function useAppModalActorActions(args: {
   } = args;
 
   const [actorProfiles, setActorProfiles] = useState<ActorProfile[]>([]);
+  const [actorPresets, setActorPresets] = useState<api.ActorPresets>();
+  // null follows the configured default. An empty string explicitly selects manual setup.
+  const [presetChoice, setPresetChoice] = useState<string | null>(null);
+  const selectedPreset =
+    !newActorUseProfile && !isWebModelRuntime(newActorRuntime)
+      ? actorPresets?.items.find((item) => item.name === (presetChoice ?? actorPresets.default))
+      : undefined;
   const [actorProfilesBusy, setActorProfilesBusy] = useState(false);
   const [editActorNotesBusy, setEditActorNotesBusy] = useState(false);
   const [editActorNotesError, setEditActorNotesError] = useState(false);
@@ -137,7 +144,10 @@ export function useAppModalActorActions(args: {
   );
 
   useEffect(() => {
-    if (!addActorModalOpen) newProfileSaveRef.current = null;
+    if (!addActorModalOpen) {
+      newProfileSaveRef.current = null;
+      setPresetChoice(null);
+    }
   }, [addActorModalOpen]);
 
   const editingActorId = editingActor?.id;
@@ -237,6 +247,7 @@ export function useAppModalActorActions(args: {
         showError(resp.error?.message || t("failedToLoadActorProfiles"));
         return;
       }
+      setActorPresets(resp.result?.presets);
       setActorProfiles(Array.isArray(resp.result?.profiles) ? resp.result.profiles : []);
     } finally {
       if (seq === profileLoadSeqRef.current) setActorProfilesBusy(false);
@@ -915,15 +926,17 @@ export function useAppModalActorActions(args: {
         (item) => actorProfileIdentityKey(item) === String(newActorProfileId || "").trim(),
       ) || null;
     const profileRuntime = String(selectedProfile?.runtime || "").trim();
-    const prefix = newActorUseProfile
-      ? profileRuntime || "actor"
-      : isWebModelRuntime(newActorRuntime)
-        ? newActorRuntime === "chatgpt_dots"
-          ? "chatgpt-dots"
-          : newActorRuntime === "grok_web_model"
-            ? "grok-web"
-            : "chatgpt-web"
-        : newActorRuntime;
+    const prefix =
+      selectedPreset?.runtime ??
+      (newActorUseProfile
+        ? profileRuntime || "actor"
+        : isWebModelRuntime(newActorRuntime)
+          ? newActorRuntime === "chatgpt_dots"
+            ? "chatgpt-dots"
+            : newActorRuntime === "grok_web_model"
+              ? "grok-web"
+              : "chatgpt-web"
+          : newActorRuntime);
     const existing = new Set(actors.map((a) => String(a.id || "")));
     for (let i = 1; i <= 999; i++) {
       const candidate = `${prefix}-${i}`;
@@ -933,7 +946,8 @@ export function useAppModalActorActions(args: {
   })();
 
   const canAddActor = (() => {
-    if (busy === "actor-add") return false;
+    if (busy === "actor-add" || actorProfilesBusy) return false;
+    if (selectedPreset) return true;
     if (newActorUseProfile) return Boolean(String(newActorProfileId || "").trim());
     if (isWebModelRuntime(newActorRuntime)) return true;
     const rtInfo = runtimes.find((r) => r.name === newActorRuntime);
@@ -946,7 +960,7 @@ export function useAppModalActorActions(args: {
   })();
 
   const addActorDisabledReason = (() => {
-    if (busy === "actor-add") return "";
+    if (busy === "actor-add" || selectedPreset || actorProfilesBusy) return "";
     if (newActorUseProfile && !String(newActorProfileId || "").trim()) {
       return t("profileRequired");
     }
@@ -995,7 +1009,7 @@ export function useAppModalActorActions(args: {
     }
 
     let secretsSetVars: Record<string, string> = {};
-    if (!newActorUseProfile && !isWebModelRuntime(newActorRuntime)) {
+    if (!selectedPreset && !newActorUseProfile && !isWebModelRuntime(newActorRuntime)) {
       const parsedSecrets = parsePrivateEnvSetText(secretsText);
       if (!parsedSecrets.ok) {
         setAddActorError(parsedSecrets.error);
@@ -1008,7 +1022,7 @@ export function useAppModalActorActions(args: {
     setAddActorError("");
     try {
       const commandToUse =
-        newActorUseProfile || isWebModelRuntime(newActorRuntime)
+        selectedPreset || newActorUseProfile || isWebModelRuntime(newActorRuntime)
           ? ""
           : newActorUseDefaultCommand
             ? ""
@@ -1017,7 +1031,8 @@ export function useAppModalActorActions(args: {
         selectedGroupId,
         actorId,
         newActorRole,
-        newActorUseProfile ? String(selectedProfile?.runtime || "codex") : newActorRuntime,
+        selectedPreset?.runtime ??
+          (newActorUseProfile ? String(selectedProfile?.runtime || "codex") : newActorRuntime),
         commandToUse,
         newActorUseProfile
           ? undefined
@@ -1036,7 +1051,11 @@ export function useAppModalActorActions(args: {
           : {
               capabilityAutoload,
               defaultScopeKey,
-              ...(supportsAcpMode(newActorRuntime) ? { runtimeMode } : {}),
+              ...(selectedPreset
+                ? { preset: selectedPreset.name }
+                : supportsAcpMode(newActorRuntime)
+                  ? { runtimeMode }
+                  : {}),
               ...(!avatarFile && avatarBadge ? { avatarBadge } : {}),
             },
       );
@@ -1186,6 +1205,9 @@ export function useAppModalActorActions(args: {
   }, [setEditActorNotes, setEditingActor]);
 
   return {
+    actorPresets,
+    selectedPreset,
+    setPresetChoice,
     actorProfiles,
     actorProfilesBusy,
     editActorNotesBusy,

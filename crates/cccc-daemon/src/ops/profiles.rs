@@ -39,7 +39,15 @@ fn store(home: &HomeLayout) -> Result<ProfileStore, OpError> {
 }
 fn list(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     let profiles = store(home)?.list().map_err(OpError::io)?;
-    object(json!({"profiles":super::profile_access::list(request, profiles)?}))
+    let mut result = object(json!({"profiles":super::profile_access::list(request, profiles)?}))?;
+    if request.args.get("view").and_then(Value::as_str) == Some("accessible")
+        && let Some(choices) = cccc_core::actor_presets::ActorPresets::load(home)
+            .map_err(OpError::invalid)?
+            .choices()
+    {
+        result.insert("presets".into(), choices);
+    }
+    Ok(result)
 }
 fn get(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     let profile_id = required_arg(request, "profile_id")?;

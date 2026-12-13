@@ -274,6 +274,9 @@ export interface CreateActorConfigProps extends ActorConfigBaseProps {
   mode: "create";
   initialExistingSessions?: boolean;
   hasForeman: boolean;
+  presets?: api.ActorPreset[];
+  selectedPreset?: api.ActorPreset;
+  onChangePreset?: (name: string) => void;
   suggestedActorId: string;
   actorId: string;
   onChangeActorId: (id: string) => void;
@@ -388,6 +391,9 @@ function CreateActorConfigModal({
   onScopeAttached,
   hasForeman,
   runtimes,
+  presets,
+  selectedPreset,
+  onChangePreset,
   suggestedActorId,
   actorId,
   onChangeActorId,
@@ -541,10 +547,12 @@ function CreateActorConfigModal({
   const selectedProfileRuntime = String(selectedProfile?.runtime || "").trim() as SupportedRuntime;
   const runtimeInfo = runtimes.find((r) => r.name === runtime);
   const defaultCommand = runtimeCommandHint(runtime, runtimeMode, runtimeInfo?.recommended_command);
-  const previewRuntime = useProfile ? selectedProfileRuntime || null : runtime;
+  const previewRuntime =
+    selectedPreset?.runtime ?? (useProfile ? selectedProfileRuntime || null : runtime);
+  const manual = !useProfile && !selectedPreset;
   const previewTitle = String(actorId || "").trim() || suggestedActorId;
-  const showRuntimeSetup = !useProfile && runtime === "custom";
-  const webModelSetupIsActorBound = !useProfile && isWebModelRuntime(runtime);
+  const showRuntimeSetup = manual && runtime === "custom";
+  const webModelSetupIsActorBound = manual && isWebModelRuntime(runtime);
   const secretsPlaceholder = (SECRETS_PLACEHOLDER[runtime] ?? DEFAULT_SECRETS_PLACEHOLDER).set;
   const parsedSecrets = parsePrivateEnvSetText(secretsSetText);
   const initialSecrets = parsedSecrets.ok ? parsedSecrets.setVars : {};
@@ -552,13 +560,13 @@ function CreateActorConfigModal({
     normalizeDeepSeekSettings(deepSeekChanges),
   );
   const deepSeekError =
-    runtime === "deepseek" && !useProfile
+    runtime === "deepseek" && manual
       ? deepSeekSettingsError(applyActorSecretSaveChanges(initialSecrets, deepSeekSaveChanges))
       : "";
   const createAdvancedTabIds: AdvancedTabId[] = [
-    ...(!useProfile && !isWebModelRuntime(runtime) ? ["launch" as const] : []),
+    ...(manual && !isWebModelRuntime(runtime) ? ["launch" as const] : []),
     ...(previewRuntime ? ["capabilities" as const] : []),
-    ...(!useProfile ? ["profile" as const] : []),
+    ...(manual ? ["profile" as const] : []),
   ];
   const activeAdvancedTab =
     advancedTab && createAdvancedTabIds.includes(advancedTab)
@@ -572,8 +580,8 @@ function CreateActorConfigModal({
   const advancedOpen = advancedOpenChoice ?? showRuntimeSetup;
   const advancedChanges = actorAdvancedChanges({
     commandOverridden:
-      !useProfile && !isWebModelRuntime(runtime) && runtime !== "custom" && !useDefaultCommand,
-    environmentText: !useProfile && !isWebModelRuntime(runtime) ? secretsSetText : "",
+      manual && !isWebModelRuntime(runtime) && runtime !== "custom" && !useDefaultCommand,
+    environmentText: manual && !isWebModelRuntime(runtime) ? secretsSetText : "",
     capabilityIds: parseCapabilityIdInput(capabilityAutoloadText),
   });
   const advancedSummary = advancedChanges
@@ -588,7 +596,7 @@ function CreateActorConfigModal({
       onChangeError(t(`deepseek.${deepSeekError}`));
       return;
     }
-    if (String(secretsSetText || "").trim() && (useProfile || isWebModelRuntime(runtime))) {
+    if (String(secretsSetText || "").trim() && (!manual || isWebModelRuntime(runtime))) {
       onChangeError(t("secretDraftNotApplied"));
       return;
     }
@@ -603,7 +611,7 @@ function CreateActorConfigModal({
     try {
       const resolvedRuntimeMode = supportsAcpMode(runtime) ? runtimeMode : "default";
       const ok = await Promise.resolve(
-        runtime === "deepseek" && !useProfile
+        runtime === "deepseek" && manual
           ? avatarBadgeDraft
             ? onCreate(
                 avatarFile,
@@ -876,7 +884,28 @@ function CreateActorConfigModal({
                       onChange={handleTabChange}
                     />
 
-                    <div className="mt-4">
+                    {createCategory === "managed" && presets?.length ? (
+                      <label className="mt-4 block text-sm font-medium">
+                        {t("launchPreset")}
+                        <select
+                          className="mt-1 block w-full rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-primary)] p-2"
+                          value={selectedPreset?.name ?? ""}
+                          disabled={busy === "actor-add"}
+                          onChange={(event) => {
+                            onChangeUseProfile(false);
+                            onChangePreset?.(event.target.value);
+                          }}
+                        >
+                          <option value="">{t("manualLaunch")}</option>
+                          {presets.map((preset) => (
+                            <option key={preset.name} value={preset.name}>
+                              {preset.name} · {preset.runtime}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : null}
+                    <div className="mt-4" hidden={Boolean(selectedPreset)}>
                       <RuntimeConfigurationModePicker
                         value={useProfile ? "profile" : "custom"}
                         disabled={busy === "actor-add"}
@@ -892,7 +921,7 @@ function CreateActorConfigModal({
                       />
                     </div>
 
-                    <div className="mt-4 space-y-4">
+                    <div className="mt-4 space-y-4" hidden={Boolean(selectedPreset)}>
                       {useProfile ? (
                         <RuntimeProfilePicker
                           value={profileId}
@@ -1091,7 +1120,7 @@ function CreateActorConfigModal({
                                 },
                               ]
                             : []),
-                          ...(!useProfile
+                          ...(manual
                             ? [
                                 {
                                   id: "profile",

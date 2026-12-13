@@ -1,4 +1,6 @@
 {
+  "launchPreset": "启动预设",
+  "manualLaunch": "手动配置或使用配置文件",
   "agentNotFound": "未找到智能体",
   "loadingAgent": "加载智能体中…",
   "foreman": "领班",

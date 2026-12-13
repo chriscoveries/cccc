@@ -1,4 +1,6 @@
 {
+  "launchPreset": "Launch preset",
+  "manualLaunch": "Configure manually or use a profile",
   "agentNotFound": "Agent not found",
   "loadingAgent": "Loading agent…",
   "foreman": "foreman",

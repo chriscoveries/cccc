@@ -1568,3 +1568,25 @@ it.each(["common:save", "saveAndRestart"])(
     }
   },
 );
+
+it("shows the declared launch preset and lets the user choose a different one or manual setup", async () => {
+  props.presets = [
+    { name: "primary", runtime: "custom" },
+    { name: "alternate", runtime: "codex" },
+  ];
+  props.selectedPreset = props.presets[0];
+  props.onChangePreset = vi.fn();
+  await renderModal();
+  const select = [...document.querySelectorAll("select")].find((item) =>
+    item.closest("label")?.textContent?.includes("launchPreset"),
+  );
+  expect(select?.value).toBe("primary");
+  if (!select) throw new Error("Missing preset picker");
+  for (const name of ["alternate", ""]) {
+    await act(async () => {
+      select.value = name;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(props.onChangePreset).toHaveBeenLastCalledWith(name);
+  }
+});

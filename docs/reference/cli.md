@@ -313,6 +313,28 @@ Options:
 - `--title`: Display title
 - `--model-label`: Optional model name the operator declares for people and external tools; CCCC does not check it or use it to launch the runtime
 
+The CLI and the web Add Agent form share launch presets from the daemon's
+`$CCCC_HOME/actor-presets.toml`. For example, with this file, both
+`cccc actor add worker` and `cccc actor add worker --preset primary` use the
+same command and environment.
+
+```toml
+v = 1
+default = "primary"
+
+[presets.primary]
+runtime = "custom"
+command = ["my-agent", "--name", "{id}"]
+
+[presets.primary.env]
+DISPLAY_NAME = "{id}"
+```
+
+The daemon substitutes the validated actor ID in each argument and environment
+value. Use only public environment values here. Explicit `--env` entries win.
+Choose manual setup in the web form or supply `--runtime` to skip the default.
+Presets are copied at creation, so editing the file leaves existing actors alone.
+
 For a ChatGPT Web Model agent, create and start the agent from the target Group in the CCCC Web UI, then finish ChatGPT sign-in, MCP URL and chat binding in **Settings → This instance → Web Models → ChatGPT**.
 
 ### `cccc actor`

@@ -961,3 +961,81 @@ fn profile_secret_copy_checks_source_identity_independently_of_target() {
         assert_eq!(keys.result["masked_values"]["OWNED_KEY"], "********");
     }
 }
+
+#[test]
+fn actor_add_and_profile_picker_share_launch_presets_without_linking_a_profile() {
+    let temp = tempfile::tempdir().expect("home");
+    let home = HomeLayout::from_path(temp.path()).expect("home");
+    let group =
+        call(&home, "group_create", json!({"title":"Example"})).result["group"]["group_id"].clone();
+    let add = |id: &str, extra: Value| {
+        let mut args = json!({"group_id":group,"actor_id":id,"by":"user"});
+        args.as_object_mut()
+            .expect("args")
+            .extend(extra.as_object().expect("extra").clone());
+        raw_call(&home, "actor_add", args)
+    };
+    let original = add("first", json!({}));
+    assert!(original.ok, "{:?}", original.error);
+    assert_eq!(original.result["actor"]["runtime"], "codex");
+    let file = home.root().join("actor-presets.toml");
+    std::fs::write(
+        &file,
+        r#"
+v = 1
+default = "primary"
+[presets.primary]
+runtime = "custom"
+command = ["example", "--name", "{id}", "one argument"]
+[presets.primary.env]
+DISPLAY_NAME = "{id}"
+CONTACT = "{id}@example.invalid"
+COLOR = "blue"
+[presets."other/model"]
+runtime = "codex"
+command = ["codex", "-m", "example-model"]
+"#,
+    )
+    .expect("preset set");
+    let list = call(
+        &home,
+        "actor_profile_list",
+        json!({"view":"accessible","by":"user"}),
+    );
+    assert_eq!(
+        list.result["presets"],
+        json!({
+            "default":"primary",
+            "items":[{"name":"other/model","runtime":"codex"},{"name":"primary","runtime":"custom"}]
+        })
+    );
+    let default = add("worker", json!({"env":{"COLOR":"green"}}));
+    assert!(default.ok, "{:?}", default.error);
+    let actor = &default.result["actor"];
+    assert_eq!(actor["runtime"], "custom");
+    assert_eq!(
+        actor["command"],
+        json!(["example", "--name", "worker", "one argument"])
+    );
+    assert_eq!(
+        actor["env"],
+        json!({"DISPLAY_NAME":"worker","CONTACT":"worker@example.invalid","COLOR":"green"})
+    );
+    let named = add("other", json!({"preset":"other/model"}));
+    assert!(named.ok, "{:?}", named.error);
+    assert_eq!(
+        named.result["actor"]["command"],
+        json!(["codex", "-m", "example-model"])
+    );
+    assert!(named.result["actor"].get("preset").is_none());
+    let manual = add(
+        "manual",
+        json!({"runtime":"custom","command":["manual-tool"]}),
+    );
+    assert!(manual.ok, "{:?}", manual.error);
+    assert_eq!(manual.result["actor"]["command"], json!(["manual-tool"]));
+    assert!(!add("missing", json!({"preset":"unknown"})).ok);
+    assert!(!add("conflict", json!({"runtime":"codex","preset":"primary"})).ok);
+    std::fs::write(file, "v = 1\ndefault = 'unknown'\n[presets]\n").expect("invalid default");
+    assert!(!add("invalid", json!({})).ok);
+}

@@ -21,6 +21,7 @@ pub async fn run(client: &DaemonClient, home: &HomeLayout, args: ActorArgs) -> R
             actor_id,
             title,
             model_label,
+            preset,
             runtime,
             runtime_mode,
             command,
@@ -32,16 +33,18 @@ pub async fn run(client: &DaemonClient, home: &HomeLayout, args: ActorArgs) -> R
         } => {
             let command = parse_command(&command)?;
             let scope = canonical_scope_key(&scope)?;
-            call(
-                client,
-                "actor_add",
-                json!({
-                    "group_id":group(home,group_id)?,"actor_id":actor_id,"title":title,
-                    "model_label":model_label,"runtime":runtime,"runtime_mode":runtime_mode,"command":command,"env":env(raw_env)?,
-                    "default_scope_key":scope,"submit":submit,"by":by
-                }),
-            )
-            .await?
+            let mut args = json!({
+                "group_id":group(home,group_id)?,"actor_id":actor_id,"title":title,
+                "model_label":model_label,"runtime_mode":runtime_mode,"command":command,"env":env(raw_env)?,
+                "default_scope_key":scope,"submit":submit,"by":by
+            });
+            if let Some(runtime) = runtime {
+                args["runtime"] = json!(runtime);
+            }
+            if let Some(preset) = preset {
+                args["preset"] = json!(preset);
+            }
+            call(client, "actor_add", args).await?
         }
         ActorAction::Remove(target) => lifecycle(client, home, "actor_remove", target).await?,
         ActorAction::Start(target) => lifecycle(client, home, "actor_start", target).await?,

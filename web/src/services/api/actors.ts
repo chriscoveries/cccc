@@ -4,6 +4,7 @@ import type {
   ActorAvatarBadgeColor,
   ActorProfile,
   ActorProfileUsage,
+  SupportedRuntime,
 } from "../../types";
 import { normalizeAvatarBadge } from "../../utils/actorAvatarBadge";
 import { actorProfileIdentityKey } from "../../utils/actorProfiles";
@@ -17,6 +18,10 @@ import {
   clearGroupsReadRequest,
   reuseSharedReadRequest,
 } from "./base";
+
+export type ActorPreset = { name: string; runtime: SupportedRuntime };
+export type ActorPresets = { default: string | null; items: ActorPreset[] };
+type ProfileList = { profiles: ActorProfile[]; presets?: ActorPresets };
 
 export type ProfileView = "global" | "my" | "all" | "accessible";
 export type ProfileScope = "global" | "user";
@@ -164,6 +169,7 @@ export async function addActor(
   command: string,
   envPrivate?: Record<string, string>,
   options?: {
+    preset?: string;
     runtimeMode?: "default" | "acp";
     profileId?: string;
     profileScope?: ProfileScope;
@@ -182,9 +188,13 @@ export async function addActor(
       body: JSON.stringify({
         actor_id: actorId,
         role,
-        runtime,
-        ...(options?.runtimeMode ? { runtime_mode: options.runtimeMode } : {}),
-        command,
+        ...(options?.preset
+          ? { preset: options.preset }
+          : {
+              runtime,
+              command,
+              ...(options?.runtimeMode ? { runtime_mode: options.runtimeMode } : {}),
+            }),
         env: {},
         env_private: envPrivate && Object.keys(envPrivate).length ? envPrivate : undefined,
         profile_id: options?.profileId || undefined,
@@ -546,7 +556,7 @@ export async function updateActorPrivateEnv(
 }
 
 export async function listProfiles(view: ProfileView = "global") {
-  return apiJson<{ profiles: ActorProfile[] }>(`/api/v1/profiles?view=${encodeURIComponent(view)}`);
+  return apiJson<ProfileList>(`/api/v1/profiles?view=${encodeURIComponent(view)}`);
 }
 
 export async function getProfile(profileId: string, opts?: ProfileLookupOptions) {
@@ -589,7 +599,7 @@ export async function deleteProfile(profileId: string, opts?: ProfileDeleteOptio
   });
 }
 
-export async function listActorProfiles(): Promise<ApiResponse<{ profiles: ActorProfile[] }>> {
+export async function listActorProfiles(): Promise<ApiResponse<ProfileList>> {
   const accessibleRes = await listProfiles("accessible");
   if (!accessibleRes.ok) return accessibleRes;
   const seen = new Set<string>();
@@ -601,7 +611,7 @@ export async function listActorProfiles(): Promise<ApiResponse<{ profiles: Actor
       profiles.push(profile);
     }
   }
-  return { ok: true, result: { profiles } };
+  return { ok: true, result: { ...accessibleRes.result, profiles } };
 }
 
 export async function getActorProfile(profileId: string) {

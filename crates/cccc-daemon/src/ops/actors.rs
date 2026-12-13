@@ -127,6 +127,26 @@ fn add(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     let group = store(home)?.load(&group_id).map_err(OpError::not_found)?;
     authorize(&group, request, ActorAction::Add, "")?;
     let mut actor = actor_from_args(request)?;
+    let preset = request
+        .args
+        .get("preset")
+        .map(|_| required_arg(request, "preset"))
+        .transpose()?;
+    let explicit = request.args.contains_key("actor")
+        || request.args.contains_key("runtime")
+        || !actor.command.is_empty()
+        || !actor.profile_id.is_empty()
+        || actor.runtime_mode != RuntimeMode::Default;
+    if explicit && preset.is_some() {
+        return Err(OpError::invalid(
+            "a preset cannot be combined with an explicit launch or profile",
+        ));
+    }
+    if !explicit {
+        cccc_core::actor_presets::ActorPresets::load(home)
+            .and_then(|set| set.apply(&mut actor, preset.as_deref()))
+            .map_err(OpError::invalid)?;
+    }
     actor.runtime.require_active()?;
     let private_env = private_env_arg(request)?;
     let by = string_arg(request, "by").unwrap_or_else(|| "user".into());
@@ -1503,6 +1523,7 @@ fn actor_from_args(request: &DaemonRequest) -> Result<Actor, OpError> {
             key.as_str(),
             "group_id"
                 | "actor_id"
+                | "preset"
                 | "by"
                 | "caller_id"
                 | "is_admin"

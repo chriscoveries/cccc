@@ -1,4 +1,6 @@
 {
+  "launchPreset": "起動プリセット",
+  "manualLaunch": "手動設定またはプロファイルを使用",
   "agentNotFound": "エージェントが見つかりません",
   "loadingAgent": "エージェントを読み込み中…",
   "foreman": "フォアマン",

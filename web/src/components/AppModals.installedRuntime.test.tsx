@@ -10,15 +10,18 @@ vi.mock("react-i18next", async (original) => ({
   ...(await original<typeof import("react-i18next")>()),
   useTranslation: () => ({ t }),
 }));
+const listProfiles = vi.hoisted(() => vi.fn());
 vi.mock("../services/api", () => ({
   fetchGroupPrompts: async () => ({ ok: true, result: { help: { content: "" } } }),
-  listActorProfiles: async () => ({ ok: true, result: { profiles: [] } }),
+  listActorProfiles: listProfiles,
 }));
 // The form is reduced to the choices a reader can make about how the new agent runs.
 vi.mock("./modals/ActorConfigModal", () => ({
   ActorConfigModal: ({
     mode,
     isOpen,
+    selectedPreset,
+    onChangePreset,
     onChangeRuntime,
     onChangeCommand,
     onChangeUseDefaultCommand,
@@ -26,6 +29,8 @@ vi.mock("./modals/ActorConfigModal", () => ({
   }: {
     mode: string;
     isOpen: boolean;
+    selectedPreset?: { name: string };
+    onChangePreset?: (name: string) => void;
     onChangeRuntime?: (value: SupportedRuntime) => void;
     onChangeCommand?: (value: string) => void;
     onChangeUseDefaultCommand?: (value: boolean) => void;
@@ -33,6 +38,10 @@ vi.mock("./modals/ActorConfigModal", () => ({
   }) =>
     mode === "create" && isOpen ? (
       <>
+        <button
+          data-preset={selectedPreset?.name ?? ""}
+          onClick={() => onChangePreset?.("other")}
+        />
         <button data-pick-codex onClick={() => onChangeRuntime?.("codex")} />
         <button data-pick-pi onClick={() => onChangeRuntime?.("pi")} />
         <button
@@ -67,6 +76,7 @@ const onlyClaude: RuntimeInfo[] = [
 let host: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 beforeEach(async () => {
+  listProfiles.mockResolvedValue({ ok: true, result: { profiles: [] } });
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   useModalStore.setState({
     modals: { ...useModalStore.getState().modals, addActor: true },
@@ -166,4 +176,26 @@ it("leaves the runtime alone while the reader uses a Runtime Profile", async () 
     newActorRuntime: "codex",
     newActorUseProfile: true,
   });
+});
+
+it("uses the declared default on open and retains a named selection during detection", async () => {
+  await act(async () => useModalStore.getState().closeModal("addActor"));
+  listProfiles.mockResolvedValue({
+    ok: true,
+    result: {
+      profiles: [],
+      presets: {
+        default: "primary",
+        items: [
+          { name: "primary", runtime: "custom" },
+          { name: "other", runtime: "codex" },
+        ],
+      },
+    },
+  });
+  await act(async () => useModalStore.getState().openModal("addActor"));
+  expect(host.querySelector("[data-preset]")?.getAttribute("data-preset")).toBe("primary");
+  await click("[data-preset]");
+  await finishDetection();
+  expect(host.querySelector("[data-preset]")?.getAttribute("data-preset")).toBe("other");
 });

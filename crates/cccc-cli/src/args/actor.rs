@@ -24,9 +24,12 @@ pub enum ActorAction {
         /// Optional operator-maintained model declaration; does not configure launch.
         #[arg(long, default_value = "")]
         model_label: String,
-        /// Agent runtime to configure or launch.
-        #[arg(long, default_value = "codex")]
-        runtime: String,
+        /// Use a named launch preset from the daemon's actor-presets.toml.
+        #[arg(long, conflicts_with_all = ["runtime", "command", "runtime_mode"])]
+        preset: Option<String>,
+        /// Override the default launch preset with an explicit runtime.
+        #[arg(long)]
+        runtime: Option<String>,
         /// Runtime adapter mode: default or acp.
         #[arg(long, default_value = "default", value_parser = ["default", "acp"])]
         runtime_mode: String,
