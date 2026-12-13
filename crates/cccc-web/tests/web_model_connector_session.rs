@@ -84,12 +84,43 @@ async fn grok_actors_reject_browser_apis_without_launching_a_browser() {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_scope(None)
+    }
+
+    // Isolate the public directory in a child test. Never set the process
+    // environment in parallel tests or write into a caller's public root.
+    fn with_public_files(test: &str) -> Option<Self> {
+        const MARKER: &str = "CCCC_TEST_CONNECTOR_PUBLIC_ROOT_CHILD";
+        if std::env::var(MARKER).as_deref() == Ok(test) {
+            let path = std::env::var_os("CCCC_WEB_MODEL_FILE_ROOT").expect("child scope");
+            return Some(Self::with_scope(Some(path.into())));
+        }
+        let temp = tempfile::tempdir().expect("public directory parent");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", test, "--nocapture"])
+            .env(MARKER, test)
+            .env("CCCC_WEB_MODEL_FILE_ROOT", temp.path().join("repo"))
+            .output()
+            .expect("run isolated connector fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success()
+                && stdout
+                    .lines()
+                    .any(|line| line.starts_with("test result: ok. 1 passed;")),
+            "{stdout}\n{stderr}"
+        );
+        None
+    }
+
+    fn with_scope(scope: Option<std::path::PathBuf>) -> Self {
         let temp = tempfile::tempdir().expect("valid test fixture");
         let home = HomeLayout::from_path(temp.path().join("home")).expect("valid test fixture");
         home.initialize().expect("valid test fixture");
         let groups = GroupStore::new(home.clone()).expect("valid test fixture");
         let group = groups.create("fixture", "").expect("valid test fixture");
-        let root = temp.path().join("repo");
+        let root = scope.unwrap_or_else(|| temp.path().join("repo"));
         std::fs::create_dir(&root).expect("valid test fixture");
         std::fs::write(root.join("sample.txt"), "local fixture content")
             .expect("valid test fixture");
@@ -257,9 +288,12 @@ async fn one_catalog_before_pairing_and_strict_authentication() {
         "cccc_connector_status",
         "cccc_file",
         "cccc_file_send",
-        "cccc_code_exec",
     ] {
         assert!(tools.iter().any(|t| t["name"] == name));
+    }
+    // Host tools are never offered to Web Model connectors.
+    for &name in cccc_core::UNPROFILED_TOOL_NAMES {
+        assert!(!tools.iter().any(|t| t["name"] == name), "{name} offered");
     }
     for (name, read_only) in [
         ("cccc_file", true),
@@ -302,7 +336,11 @@ async fn one_catalog_before_pairing_and_strict_authentication() {
 
 #[tokio::test]
 async fn file_read_and_send_keep_distinct_effects_and_bound_identity() {
-    let f = Fixture::new();
+    let Some(f) =
+        Fixture::with_public_files("file_read_and_send_keep_distinct_effects_and_bound_identity")
+    else {
+        return;
+    };
     let _daemon = start_daemon(&f.home).await;
     f.bind("alpha", "chat-a");
     let groups = GroupStore::new(f.home.clone()).expect("groups");
@@ -368,19 +406,17 @@ async fn file_read_and_send_keep_distinct_effects_and_bound_identity() {
     let blobs = groups.state_dir(&f.group).expect("state").join("blobs");
     assert!(!blobs.exists() || std::fs::read_dir(&blobs).expect("blobs").next().is_none());
 
+    // Code mode is refused to Web Model actors, so no nested send can run.
     let nested = f.call("cccc_code_exec", json!({
         "source":"await tools.cccc_file({action:'send', path:'sample.txt', to:'user', mode:'send'});",
         "yield_time_ms":10000
     }), meta("chat-a")).await;
-    assert_eq!(
-        nested["result"]["structuredContent"]["status"], "failed",
-        "{nested}"
-    );
+    assert_eq!(nested["result"]["isError"], true, "{nested}");
     assert!(
-        nested["result"]["structuredContent"]["error_text"]
-            .as_str()
-            .expect("nested error")
-            .contains("use cccc_file_send")
+        nested
+            .to_string()
+            .contains("not available to Web Model actors"),
+        "{nested}"
     );
     assert_eq!(std::fs::read(&ledger).expect("ledger bytes"), before);
 
@@ -418,16 +454,22 @@ async fn file_read_and_send_keep_distinct_effects_and_bound_identity() {
         "source":"const sent = await tools.cccc_file_send({path:'sample.txt', to:'user', mode:'send', by:'user', actor_id:'beta'}); text(sent.result.event.by);",
         "yield_time_ms":10000
     }), meta("chat-a")).await;
-    assert_eq!(
-        nested["result"]["structuredContent"]["status"], "completed",
+    assert_eq!(nested["result"]["isError"], true, "{nested}");
+    assert!(
+        nested
+            .to_string()
+            .contains("not available to Web Model actors"),
         "{nested}"
     );
-    assert_eq!(nested["result"]["structuredContent"]["output"], "alpha");
     cccc_mcp::shutdown(&f.home).await;
 }
 #[tokio::test]
 async fn routes_two_conversations_across_refresh_without_exposing_raw_metadata() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::with_public_files(
+        "routes_two_conversations_across_refresh_without_exposing_raw_metadata",
+    ) else {
+        return;
+    };
     let _daemon = start_daemon(&f.home).await;
     f.bind("alpha", "chat-a");
     f.bind("beta", "chat-b");
@@ -467,7 +509,11 @@ async fn routes_two_conversations_across_refresh_without_exposing_raw_metadata()
 
 #[tokio::test]
 async fn legacy_actor_binding_authorizes_its_conversation_without_changing_identity() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::with_public_files(
+        "legacy_actor_binding_authorizes_its_conversation_without_changing_identity",
+    ) else {
+        return;
+    };
     let groups = GroupStore::new(f.home.clone()).expect("groups");
     groups
         .mutate(&f.group, |group| {
@@ -750,7 +796,11 @@ async fn closing_login_does_not_depend_on_actor_lifecycle_or_group_parsing() {
 
 #[tokio::test]
 async fn grok_execution_routes_real_tools_and_nested_management_without_identity_metadata() {
-    let mut f = Fixture::new();
+    let Some(mut f) = Fixture::with_public_files(
+        "grok_execution_routes_real_tools_and_nested_management_without_identity_metadata",
+    ) else {
+        return;
+    };
     let groups = GroupStore::new(f.home.clone()).expect("valid test fixture");
     let group = groups
         .mutate(&f.group, |g| {
@@ -881,41 +931,53 @@ async fn grok_execution_routes_real_tools_and_nested_management_without_identity
         read["result"]["structuredContent"]["content"], "local fixture content",
         "{read}"
     );
-    let nested = f.call("cccc_code_exec",json!({"actor_token":tokens[0],"source":"const r=await tools.cccc_file({rel_path:'sample.txt'});text(r);","yield_time_ms":10000}),json!({})).await;
-    assert_eq!(
-        nested["result"]["structuredContent"]["status"], "completed",
-        "{nested}"
-    );
-    assert!(!nested.to_string().contains(&tokens[0]));
-    let stopped = f.call("cccc_code_exec",json!({"actor_token":tokens[0],"source":"text(await tools.cccc_capability_use({tool_name:'cccc_actor',tool_arguments:{action:'stop',actor_id:'beta'}}));","yield_time_ms":10000}),json!({})).await;
-    assert_eq!(
-        stopped["result"]["structuredContent"]["status"], "completed",
-        "{stopped}"
-    );
+    // Code mode, and nested management through it, is refused to Web Model
+    // actors: neither call runs, and beta stays enabled.
+    for source in [
+        "const r=await tools.cccc_file({rel_path:'sample.txt'});text(r);",
+        "text(await tools.cccc_capability_use({tool_name:'cccc_actor',tool_arguments:{action:'stop',actor_id:'beta'}}));",
+    ] {
+        let nested = f
+            .call(
+                "cccc_code_exec",
+                json!({"actor_token":tokens[0],"source":source,"yield_time_ms":10000}),
+                json!({}),
+            )
+            .await;
+        assert_eq!(nested["result"]["isError"], true, "{nested}");
+        assert!(
+            nested
+                .to_string()
+                .contains("not available to Web Model actors"),
+            "{nested}"
+        );
+        assert!(!nested.to_string().contains(&tokens[0]));
+    }
     let doc = groups.load(&f.group).expect("valid test fixture");
-    assert!(
-        doc.actors
-            .iter()
-            .find(|a| a.id == "alpha")
-            .expect("valid test fixture")
-            .enabled
-    );
-    assert!(
-        !doc.actors
-            .iter()
-            .find(|a| a.id == "beta")
-            .expect("valid test fixture")
-            .enabled,
-        "{stopped}"
-    );
-    let denied = f
+    for id in ["alpha", "beta"] {
+        assert!(
+            doc.actors
+                .iter()
+                .find(|a| a.id == id)
+                .expect("valid test fixture")
+                .enabled,
+            "{id} must stay enabled"
+        );
+    }
+    // beta was not stopped (nested management is refused), so its token
+    // still answers for beta alone.
+    let still = f
         .call(
             "cccc_connector_status",
             json!({"actor_token":tokens[1]}),
             json!({}),
         )
         .await;
-    assert_eq!(denied["result"]["isError"], true);
+    assert_ne!(still["result"]["isError"], true, "{still}");
+    assert_eq!(
+        still["result"]["structuredContent"]["actor_id"], "beta",
+        "{still}"
+    );
     let ledger = std::fs::read_to_string(groups.ledger_path(&f.group).expect("valid test fixture"))
         .expect("valid test fixture");
     for token in tokens {
