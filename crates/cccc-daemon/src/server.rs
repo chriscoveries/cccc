@@ -88,7 +88,7 @@ async fn run_with_restore_resuming(
     let actor_activity = ActorActivityService::start(lifecycle.paths.home.clone());
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     let memory_maintenance = crate::server_memory::MemoryMaintenance::start();
-    let dispatch_locks = DispatchLocks::default();
+    let dispatch_locks = DispatchLocks::for_home(&lifecycle.paths.home)?;
 
     let result = if use_tcp() {
         serve_tcp(

@@ -1,5 +1,5 @@
 use cccc_contracts::DaemonRequest;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{
     Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
@@ -9,6 +9,7 @@ use crate::ops::operation::Policy;
 
 #[derive(Clone, Default)]
 pub struct DispatchLocks {
+    migration: Option<Arc<FirstWrite>>,
     global: Arc<RwLock<()>>,
     remote_access: Arc<AsyncMutex<()>>,
     groups: Arc<Mutex<HashMap<String, Weak<RwLock<()>>>>>,
@@ -42,7 +43,60 @@ pub enum DispatchPermit {
     },
 }
 
+struct FirstWrite {
+    home: cccc_core::HomeLayout,
+    pending: Mutex<HashSet<String>>,
+}
+
+impl FirstWrite {
+    fn contains(&self, id: &str) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(id)
+    }
+
+    fn take(&self, id: &str) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id)
+    }
+}
+
 impl DispatchLocks {
+    pub(crate) fn for_home(home: &cccc_core::HomeLayout) -> std::io::Result<Self> {
+        // New groups cannot have stored multipart messages. Only register
+        // existing IDs here. Never wait for their histories before IPC.
+        let groups = cccc_core::GroupStore::new(home.clone())?.list()?;
+        Ok(Self {
+            migration: Some(Arc::new(FirstWrite {
+                home: home.clone(),
+                pending: Mutex::new(groups.into_iter().map(|g| g.group_id).collect()),
+            })),
+            ..Self::default()
+        })
+    }
+
+    async fn first_write(&self, permit: DispatchPermit, id: &str) -> DispatchPermit {
+        let Some(migration) = &self.migration else {
+            return permit;
+        };
+        if !migration.take(id) {
+            return permit;
+        }
+        let home = migration.home.clone();
+        let id = id.to_owned();
+        // Keep ownership even if the request times out while the blocking
+        // worker is running. No other group-specific writer waits on this one.
+        tokio::task::spawn_blocking(move || {
+            crate::ops::migrate(&home, &id);
+            permit
+        })
+        .await
+        .expect("migration worker")
+    }
+
     pub(crate) async fn acquire_for(
         &self,
         home: &cccc_core::HomeLayout,
@@ -72,7 +126,7 @@ impl DispatchLocks {
     }
 
     pub async fn acquire(&self, request: &DaemonRequest) -> DispatchPermit {
-        match access(request) {
+        let mut permit = match access(request) {
             Access::ResourceOwned => DispatchPermit::ResourceOwned,
             Access::GlobalRead => DispatchPermit::GlobalRead {
                 _guard: self.global.clone().read_owned().await,
@@ -82,10 +136,24 @@ impl DispatchLocks {
             },
             // Acquire remote ownership first. A queued global mutation must not
             // queue a global writer while it waits for account network I/O.
-            Access::GlobalWrite => DispatchPermit::GlobalWrite {
-                _remote: self.remote_access.clone().lock_owned().await,
-                _guard: self.global.clone().write_owned().await,
-            },
+            Access::GlobalWrite => {
+                // Do any first-touch work before acquiring global ownership.
+                // Release each group before considering the other destination.
+                for key in ["group_id", "dst_group_id"] {
+                    if let Some(id) = request.args.get(key).and_then(serde_json::Value::as_str)
+                        && self
+                            .migration
+                            .as_ref()
+                            .is_some_and(|m| m.contains(id.trim()))
+                    {
+                        drop(self.group_write(id.trim()).await);
+                    }
+                }
+                DispatchPermit::GlobalWrite {
+                    _remote: self.remote_access.clone().lock_owned().await,
+                    _guard: self.global.clone().write_owned().await,
+                }
+            }
             Access::PairWrite(mut first, mut second) => {
                 // Both directions must lock in the same order. Take the global
                 // read lock only once: a queued writer could block a second read
@@ -115,7 +183,19 @@ impl DispatchLocks {
                     _group: group,
                 }
             }
+        };
+        // Use the original IDs for migration. Only the permit keys are folded.
+        if matches!(
+            permit,
+            DispatchPermit::GroupWrite { .. } | DispatchPermit::PairWrite { .. }
+        ) {
+            for key in ["group_id", "dst_group_id"] {
+                if let Some(id) = request.args.get(key).and_then(serde_json::Value::as_str) {
+                    permit = self.first_write(permit, id.trim()).await;
+                }
+            }
         }
+        permit
     }
 
     pub async fn global_read(&self) -> DispatchPermit {
@@ -141,10 +221,11 @@ impl DispatchLocks {
     pub async fn group_write(&self, group_id: &str) -> DispatchPermit {
         let global = self.global.clone().read_owned().await;
         let group = self.group(lock_key(group_id)).write_owned().await;
-        DispatchPermit::GroupWrite {
+        let permit = DispatchPermit::GroupWrite {
             _global: global,
             _group: group,
-        }
+        };
+        self.first_write(permit, group_id).await
     }
 
     pub(crate) fn with_group_write_blocking<T>(
@@ -155,6 +236,11 @@ impl DispatchLocks {
         let _global = self.global.blocking_read();
         let group = self.group(lock_key(group_id));
         let _group = group.blocking_write();
+        if let Some(migration) = &self.migration
+            && migration.take(group_id)
+        {
+            crate::ops::migrate(&migration.home, group_id);
+        }
         operation()
     }
 
@@ -336,6 +422,34 @@ mod tests {
         assert!(locks.group_write("g_one").now_or_never().is_some());
         drop(held);
         assert!(locks.try_global_write().is_some());
+    }
+
+    #[tokio::test]
+    async fn cross_group_send_migrates_both_endpoints_before_dispatch() {
+        use cccc_core::{GroupStore, HomeLayout};
+        let temp = tempfile::tempdir().expect("temporary home");
+        let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+        let store = GroupStore::new(home.clone()).expect("store");
+        let from = store.create("source", "").expect("source").group_id;
+        let to = store
+            .create("destination", "")
+            .expect("destination")
+            .group_id;
+        let locks = DispatchLocks::for_home(&home).expect("locks");
+        let send = request(
+            "send_cross_group",
+            json!({"group_id":from,"dst_group_id":to}),
+        );
+        let _permit = locks.acquire_for(&home, &send).await;
+        for id in [&from, &to] {
+            assert!(
+                store
+                    .state_dir(id)
+                    .expect("state")
+                    .join("follow_ups.migrated")
+                    .is_file()
+            );
+        }
     }
 
     #[tokio::test]
