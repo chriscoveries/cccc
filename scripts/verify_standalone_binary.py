@@ -13,7 +13,7 @@ from pathlib import Path
 
 _ELF_VERSION_RE = re.compile(r"\b(GLIBCXX|GLIBC|CXXABI|GCC)_([0-9]+(?:\.[0-9]+)+)\b")
 _ELF_NEEDED_RE = re.compile(r"\(NEEDED\).*?\[([^\]]+)\]")
-_MACOS_DEPENDENCY_RE = re.compile(r"^\s+(\S+)\s+\(compatibility version ", re.MULTILINE)
+_MACOS_DEPENDENCY_RE = re.compile(r"^\s+(.+?)\s+\(compatibility version ", re.MULTILINE)
 
 _LINUX_VERSION_LIMITS = {
     "GLIBC": (2, 28),

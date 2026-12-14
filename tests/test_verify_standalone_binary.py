@@ -151,3 +151,25 @@ def test_linux_standalone_accepts_trailing_zero_glibc_2_28_0_and_rejects_2_28_1(
     assert validate_linux("Name: GLIBC_2.28.0\n", dynamic) == []
     errors = validate_linux("Name: GLIBC_2.28.1\n", dynamic)
     assert any("GLIBC_2.28.1" in error for error in errors)
+
+
+def test_macos_standalone_rejects_non_system_dylib_with_spaces_in_path() -> None:
+    build = """
+    Load command 10
+          cmd LC_BUILD_VERSION
+     platform MACOS
+        minos 11.0
+          sdk 15.4
+    """
+    libraries = """
+    cccc:
+        /usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1345.120.2)
+        /Applications/My App.app/Contents/Frameworks/libcustom.dylib (compatibility version 1.0.0, current version 1.0.0)
+    """
+
+    assert "/Applications/My App.app/Contents/Frameworks/libcustom.dylib" in parse_macos_dependencies(libraries)
+    errors = validate_macos(build, libraries)
+    assert any(
+        "/Applications/My App.app/Contents/Frameworks/libcustom.dylib" in error
+        for error in errors
+    )
