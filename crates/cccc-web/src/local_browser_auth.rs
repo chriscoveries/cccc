@@ -66,25 +66,46 @@ pub(crate) fn loopback_script_write(state: &AppState, request: &Request) -> bool
 }
 
 fn forwarded_client_is_remote(headers: &axum::http::HeaderMap) -> bool {
-    let mut values = ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"]
-        .into_iter()
-        .filter_map(|name| headers.get(name))
-        .filter_map(|value| value.to_str().ok())
-        .filter_map(|value| value.split(',').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    if let Some(value) = crate::request_origin::forwarded_parameter(headers, "for") {
-        values.push(value);
+    for name in ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"] {
+        for raw in headers.get_all(name) {
+            let Ok(value) = raw.to_str() else {
+                return true;
+            };
+            for item in value.split(',') {
+                let item = item.trim();
+                if !item.is_empty() && !forwarded_address_is_loopback(item) {
+                    return true;
+                }
+            }
+        }
     }
-    values
-        .iter()
-        .any(|value| !forwarded_address_is_loopback(value))
+    for raw in headers.get_all("forwarded") {
+        let Ok(value) = raw.to_str() else {
+            return true;
+        };
+        for element in value.split(',') {
+            for part in element.split(';') {
+                let Some((key, raw_value)) = part.split_once('=') else {
+                    continue;
+                };
+                if key.trim().eq_ignore_ascii_case("for")
+                    && !forwarded_address_is_loopback(raw_value)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn forwarded_address_is_loopback(value: &str) -> bool {
-    let value = value.trim().trim_matches('"');
+    let value = value.trim();
+    let value = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(value)
+        .trim();
     value
         .parse::<IpAddr>()
         .ok()
@@ -92,8 +113,8 @@ fn forwarded_address_is_loopback(value: &str) -> bool {
         .or_else(|| {
             value
                 .strip_prefix('[')
-                .and_then(|value| value.split_once(']'))
-                .and_then(|(address, _)| address.parse::<IpAddr>().ok())
+                .and_then(|value| value.strip_suffix(']'))
+                .and_then(|address| address.parse::<IpAddr>().ok())
         })
         .is_some_and(|address| address.is_loopback())
 }
@@ -194,5 +215,64 @@ mod tests {
                 .expect("request");
             assert!(!allowed_with_proxy(&request, true, true), "{name}");
         }
+    }
+
+    #[test]
+    fn multi_hop_and_repeated_proxy_headers_cannot_hide_a_remote_client() {
+        for (name, value) in [
+            ("x-forwarded-for", "127.0.0.1, 203.0.113.10"),
+            (
+                "forwarded",
+                "for=127.0.0.1;proto=http, for=203.0.113.10;proto=https",
+            ),
+            (
+                "forwarded",
+                "for=\"[::1]:4711\", for=\"[2001:db8::1]:4711\"",
+            ),
+            ("forwarded", "for=\"127.0.0.1, 203.0.113.10\""),
+            ("forwarded", "for=\"[::1]junk\""),
+        ] {
+            let request = Request::builder()
+                .uri("/api/v1/groups")
+                .header(header::HOST, "127.0.0.1:8848")
+                .header(name, value)
+                .body(Body::empty())
+                .expect("request");
+            assert!(!allowed_with_proxy(&request, true, true), "{name}: {value}");
+        }
+
+        for (name, first, second) in [
+            ("x-forwarded-for", "127.0.0.1", "203.0.113.10"),
+            ("forwarded", "for=127.0.0.1", "for=203.0.113.10"),
+        ] {
+            let request = Request::builder()
+                .uri("/api/v1/groups")
+                .header(header::HOST, "127.0.0.1:8848")
+                .header(name, first)
+                .header(name, second)
+                .body(Body::empty())
+                .expect("request");
+            assert!(!allowed_with_proxy(&request, true, true), "{name}");
+        }
+
+        let non_utf8 = Request::builder()
+                .uri("/api/v1/groups")
+            .header(header::HOST, "127.0.0.1:8848")
+            .header(
+                "x-forwarded-for",
+                axum::http::HeaderValue::from_bytes(&[0xff]).expect("header value"),
+            )
+            .body(Body::empty())
+            .expect("request");
+        assert!(!allowed_with_proxy(&non_utf8, true, true));
+
+        let loopback_chain = Request::builder()
+            .uri("/api/v1/groups")
+            .header(header::HOST, "127.0.0.1:8848")
+            .header("x-forwarded-for", "127.0.0.1, ::1")
+            .header("forwarded", "for=127.0.0.1, for=\"[::1]:4711\", for=\"[::1]\"")
+            .body(Body::empty())
+            .expect("request");
+        assert!(allowed_with_proxy(&loopback_chain, true, true));
     }
 }
