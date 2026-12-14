@@ -104,6 +104,7 @@ async fn workspace_defaults_inspect_and_edit_the_active_scope() {
     actor.runtime = cccc_contracts::ActorRuntime::WebModel;
     actor.normalize_runtime_constraints();
     cccc_core::actors::add(&mut group, actor).expect("actor");
+    cccc_core::actors::add(&mut group, cccc_contracts::Actor::new("native")).expect("native actor");
     store.save(&group).expect("save");
     cccc_core::group_scope::attach(
         &store,
@@ -137,19 +138,34 @@ async fn workspace_defaults_inspect_and_edit_the_active_scope() {
     })
     .await
     .expect("daemon ready");
+    let edit = json!({"path":"note.txt", "old_text":"before", "new_text":"after"});
     let mut results = Vec::new();
-    for (tool, args) in [
-        ("cccc_repo", json!({})),
-        ("cccc_repo", json!({"action":"read", "path":"note.txt"})),
+    for (actor, tool, args) in [
+        ("web-peer", "cccc_repo", json!({})),
         (
-            "cccc_repo_edit",
-            json!({"path":"note.txt", "old_text":"before", "new_text":"after"}),
+            "web-peer",
+            "cccc_repo",
+            json!({"action":"read", "path":"note.txt"}),
         ),
-        ("cccc_git", json!({})),
+        ("web-peer", "cccc_repo_edit", edit.clone()),
+        ("native", "cccc_repo_edit", edit),
+        ("native", "cccc_git", json!({})),
     ] {
         let response = cccc_mcp::handle_request_for_actor(&home,
             &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}}),
-            &group.group_id,"web-peer").await;
+            &group.group_id,actor).await;
+        if actor == "web-peer" && tool == "cccc_repo_edit" {
+            assert_eq!(response["result"]["isError"], true, "{response}");
+            assert_eq!(
+                response["result"]["structuredContent"]["error"]["message"],
+                "cccc_repo_edit is not available to Web Model actors"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("note.txt")).expect("read"),
+                "before"
+            );
+            continue;
+        }
         assert_ne!(response["result"]["isError"], true, "{tool}: {response}");
         results.push(response["result"]["structuredContent"].clone());
     }
