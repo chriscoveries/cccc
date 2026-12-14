@@ -73,6 +73,7 @@ mod message_idempotency;
 mod message_metadata;
 mod message_pins;
 mod messaging;
+pub(crate) use messaging::legacy_parts::migrate;
 pub(crate) use messaging::reply_crosses_groups;
 mod messaging_inbox;
 mod messaging_query;
