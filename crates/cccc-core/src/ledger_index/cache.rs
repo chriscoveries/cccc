@@ -196,9 +196,17 @@ impl IndexCache {
 
 fn cache() -> &'static Mutex<IndexCache> {
     static CACHE: OnceLock<Mutex<IndexCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(IndexCache::new(MAX_ENTRIES, MAX_SOURCE_BYTES)))
+    CACHE.get_or_init(|| Mutex::new(IndexCache::new(MAX_ENTRIES, configured_max_source_bytes())))
 }
 
+fn parse_max_source_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|mib| mib.saturating_mul(1024 * 1024))
+        .unwrap_or(MAX_SOURCE_BYTES)
+}
+fn configured_max_source_bytes() -> u64 {
+    parse_max_source_bytes(std::env::var("CCCC_LEDGER_CACHE_MAX_MIB").ok().as_deref())
+}
 pub(super) fn entry(path: &Path, source_bytes: u64) -> Arc<RwLock<LedgerIndex>> {
     let (index, retired) = cache()
         .lock()
@@ -379,5 +387,13 @@ mod tests {
         assert!(!cache.entries.contains_key(first));
         assert!(cache.entries.contains_key(second));
         assert_eq!(Arc::strong_count(&second_index), 2);
+    }
+    #[test]
+    fn parse_max_source_bytes_accepts_mib_and_defaults() {
+        assert_eq!(parse_max_source_bytes(None), MAX_SOURCE_BYTES);
+        assert_eq!(parse_max_source_bytes(Some("")), MAX_SOURCE_BYTES);
+        assert_eq!(parse_max_source_bytes(Some("invalid")), MAX_SOURCE_BYTES);
+        assert_eq!(parse_max_source_bytes(Some("0")), 0);
+        assert_eq!(parse_max_source_bytes(Some(" 16 ")), 16 * 1024 * 1024);
     }
 }
