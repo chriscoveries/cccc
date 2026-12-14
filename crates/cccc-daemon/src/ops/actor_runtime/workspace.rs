@@ -50,7 +50,14 @@ pub(crate) fn effective_scope(group: &GroupDoc, actor: Option<&Actor>) -> Option
     // With no managed owner, including Native sessions, this is only the CCCC
     // tool configuration. It does not observe or control the original app's cwd
     // or lifetime; an explicit same-key attachment rebind changes that config.
-    let configured = || group_scope::configured_scope(group, actor);
+    let configured = || {
+        let mut scope = group_scope::configured_scope(group, actor)?;
+        if let Some(actor) = actor.filter(|actor| !actor.launch_cwd.is_empty()) {
+            scope.path = super::working_directory(group, actor).ok()?;
+            scope.source = "actor_launch_cwd".into();
+        }
+        Some(scope)
+    };
     let scope = if let Some(actor) = actor {
         if let Some((running, workspace)) =
             super::super::local_headless::registered_workspace(&group.group_id, &actor.id)
