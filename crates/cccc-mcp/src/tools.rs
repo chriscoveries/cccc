@@ -41,6 +41,23 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    fn web_model_profile_excludes_local_power_tools() {
+        let names = cccc_core::web_model_tool_names().collect::<BTreeSet<_>>();
+        for forbidden in [
+            "cccc_shell",
+            "cccc_exec_command",
+            "cccc_apply_patch",
+            "cccc_repo_edit",
+            "cccc_code_exec",
+        ] {
+            assert!(
+                !names.contains(forbidden),
+                "{forbidden} in Web Model profile"
+            );
+        }
+    }
+
+    #[test]
     fn every_published_tool_has_an_intended_exposure_path() {
         let ordinary = cccc_core::actor_base_tool_names("peer", None);
         let temp = tempfile::tempdir().expect("temp");
