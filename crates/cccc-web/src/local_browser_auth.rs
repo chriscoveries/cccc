@@ -49,15 +49,22 @@ fn allowed_with_proxy(request: &Request, trust_proxy: bool, peer_is_loopback: bo
 fn forwarded_client_is_remote(headers: &axum::http::HeaderMap) -> bool {
     let mut values = ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"]
         .into_iter()
-        .filter_map(|name| headers.get(name))
-        .filter_map(|value| value.to_str().ok())
-        .filter_map(|value| value.split(',').next())
+        .flat_map(|name| headers.get_all(name))
+        .map(|value| value.to_str().unwrap_or("invalid"))
+        .flat_map(|value| value.split(','))
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    if let Some(value) = crate::request_origin::forwarded_parameter(headers, "for") {
-        values.push(value);
+    for value in headers.get_all("forwarded") {
+        let Ok(text) = value.to_str() else { return true; };
+        values.extend(
+            text.split(',')
+                .flat_map(|e| e.split(';'))
+                .filter_map(|p| p.split_once('='))
+                .filter(|(k, _)| k.trim().eq_ignore_ascii_case("for"))
+                .map(|(_, v)| v.to_owned()),
+        );
     }
     values
         .iter()
@@ -138,6 +145,8 @@ mod tests {
                 "forwarded",
                 "for=203.0.113.10;proto=http;host=127.0.0.1:8848",
             ),
+            ("x-forwarded-for", "127.0.0.1, 203.0.113.10"),
+            ("forwarded", "for=127.0.0.1;proto=http, for=203.0.113.10"),
         ] {
             let request = Request::builder()
                 .uri("/api/v1/groups")
@@ -147,5 +156,9 @@ mod tests {
                 .expect("request");
             assert!(!allowed_with_proxy(&request, true, true), "{name}");
         }
+        let mut h = axum::http::HeaderMap::new();
+        h.append("x-forwarded-for", "127.0.0.1".parse().unwrap());
+        h.append("x-forwarded-for", "203.0.113.10".parse().unwrap());
+        assert!(forwarded_client_is_remote(&h));
     }
 }
