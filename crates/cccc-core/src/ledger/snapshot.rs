@@ -15,6 +15,7 @@ use std::time::SystemTime;
 #[cfg(test)]
 thread_local! {
     static GZIP_READERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PLAIN_READERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -169,6 +170,8 @@ impl Snapshot {
             io::copy(&mut decoded.by_ref().take(offset), &mut io::sink())?;
             Ok(Box::new(BufReader::new(decoded)))
         } else {
+            #[cfg(test)]
+            PLAIN_READERS.with(|count| count.set(count.get() + 1));
             file.seek(SeekFrom::Start(offset))?;
             Ok(Box::new(BufReader::new(
                 file.take(token.len.saturating_sub(offset)),
@@ -206,7 +209,7 @@ impl Snapshot {
         let mut ends = Vec::new();
         for (source, token) in self.sources.iter().enumerate() {
             let mut offset = offsets.get(source).copied().unwrap_or(0);
-            if offset == u64::MAX {
+            if offset == u64::MAX || (!is_gzip(&token.path) && offset >= token.len) {
                 ends.push(offset);
                 continue;
             }
