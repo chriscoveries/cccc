@@ -6,29 +6,6 @@ use cccc_client::DaemonClient;
 use cccc_core::HomeLayout;
 use std::time::Duration;
 
-mod engine;
-
-tokio::task_local! {
-    static NATIVE_ENGINE_FIXTURE: Owner;
-}
-
-// Scope the engine adapter to one fixture invocation and generation. The
-// public MCP route and the compiled production engine retain their gates.
-pub(super) fn native_fixture_matches(
-    home: &HomeLayout,
-    group_id: &str,
-    actor: &cccc_contracts::Actor,
-) -> bool {
-    NATIVE_ENGINE_FIXTURE
-        .try_with(|owner| {
-            owner.home == home.root()
-                && owner.group_id == group_id
-                && owner.actor_id == actor.id
-                && owner.generation == cccc_core::actors::generation_identity(actor)
-        })
-        .unwrap_or(false)
-}
-
 static CODE_CELL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[test]
