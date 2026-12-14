@@ -17,6 +17,7 @@ export const RUNTIME_LOGO_FILE_BY_RUNTIME: Partial<Record<RuntimeLogoRuntime, st
   antigravity: "logos/antigravity.svg",
   droid: "logos/droid.png",
   grok: "logos/grok.svg",
+  hark: "logos/hark.svg",
   hermes: "logos/hermes.svg",
   qoder: "logos/qoder.svg",
   vibe: "logos/mistral.svg",
