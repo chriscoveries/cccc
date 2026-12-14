@@ -146,3 +146,50 @@ fn reserved_actor_ids_are_named_as_reserved() {
     }
     assert_eq!(actors::validate_actor_id(" lead ").expect("lead"), "lead");
 }
+
+#[test]
+fn voice_secretary_guard_rejects_trimmed_and_mixed_case_ids() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+    let mut group = GroupStore::new(home)
+        .expect("store")
+        .create("voice secretary guard", "")
+        .expect("group");
+    for id in ["voice-secretary", " voice-secretary ", "Voice-Secretary"] {
+        let error = actors::add(&mut group, Actor::new(id))
+            .expect_err(id)
+            .to_string();
+        assert!(error.contains("Voice Secretary"), "{id}: {error}");
+    }
+    assert!(group.actors.is_empty());
+}
+
+#[test]
+fn update_rejects_internal_actors_with_web_model_runtime() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+    let mut group = GroupStore::new(home)
+        .expect("store")
+        .create("internal web_model guard", "")
+        .expect("group");
+
+    let mut internal = Actor::new("pet");
+    internal.internal_kind = Some("pet".into());
+    actors::add(&mut group, internal).expect("add internal");
+    let patch = json!({"runtime": "web_model"});
+    let error = actors::update(&mut group, "pet", patch.as_object().expect("patch"))
+        .expect_err("internal actor cannot switch to web_model")
+        .to_string();
+    assert!(error.contains("internal actors cannot use web_model runtime"));
+    assert_eq!(group.actors[0].runtime, ActorRuntime::Codex);
+
+    let mut web = Actor::new("web");
+    web.runtime = ActorRuntime::WebModel;
+    actors::add(&mut group, web).expect("add web_model");
+    let patch = json!({"internal_kind": "pet"});
+    let error = actors::update(&mut group, "web", patch.as_object().expect("patch"))
+        .expect_err("web_model actor cannot become internal")
+        .to_string();
+    assert!(error.contains("internal actors cannot use web_model runtime"));
+    assert_eq!(group.actors[1].internal_kind, None);
+}

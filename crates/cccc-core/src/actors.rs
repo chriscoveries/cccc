@@ -163,7 +163,7 @@ pub fn effective_role(group: &GroupDoc, actor_id: &str) -> Option<ActorRole> {
 }
 
 pub fn add(group: &mut GroupDoc, mut actor: Actor) -> io::Result<Actor> {
-    if actor.id == "voice-secretary" {
+    if actor.id.trim().eq_ignore_ascii_case("voice-secretary") {
         return Err(io::Error::other(
             "Voice Secretary is an instance service, not a Group Actor",
         ));
@@ -268,6 +268,11 @@ pub fn update(
         .runtime_mode
         .validate(actor.runtime)
         .map_err(io::Error::other)?;
+    if actor.internal_kind.is_some() && actor.runtime.is_web_model() {
+        return Err(io::Error::other(
+            "internal actors cannot use web_model runtime",
+        ));
+    }
     actor.normalize_runtime_constraints();
     group.actors[index] = actor.clone();
     actor.role = effective_role(group, actor_id);
