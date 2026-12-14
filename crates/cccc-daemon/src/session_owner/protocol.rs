@@ -116,6 +116,10 @@ pub(super) enum Mutation {
     Stop {
         actor: ActorRef,
     },
+    StopIfIdle {
+        actor: ActorRef,
+        turn_generation: String,
+    },
     StopAll,
     Submit {
         source: OperationSource,
