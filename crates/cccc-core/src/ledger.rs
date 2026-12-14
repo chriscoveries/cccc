@@ -32,6 +32,40 @@ pub fn visit_snapshot_oldest_first(
     Ok(())
 }
 
+/// Stream a migration's relevant suffix, including sealed segments. Until
+/// the first matching serialized field there is no state to reconstruct.
+/// From there on a malformed record must not hide a cancellation.
+pub fn visit_validated_suffix(
+    path: &Path,
+    field: &str,
+    mut visit: impl FnMut(Event),
+) -> io::Result<()> {
+    let snapshot = snapshot::Snapshot::open(path)?;
+    let mut started = false;
+    let mut line = String::new();
+    for (index, source) in snapshot.sources.iter().enumerate() {
+        let mut reader = snapshot.reader(index, 0)?;
+        let mut number = 0;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            number += 1;
+            // Ledger keys are emitted by serde_json in canonical ASCII.
+            if !started && !line.contains(field) {
+                continue;
+            }
+            started = true;
+            let raw = trim_ascii(line.as_bytes());
+            if !raw.is_empty() {
+                visit(decode_validated(raw, &source.path, number).map_err(io::Error::other)?);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A complete snapshot fold either resumes from its committed offsets or starts
 /// over when the ledger's identity or source sequence changed.
 #[derive(Default)]
