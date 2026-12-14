@@ -725,7 +725,8 @@ async fn v3_hermes_old_host_environment_is_not_a_change_of_conversation() {
     .expect("receipt path");
     let mut earlier = config.environment.clone();
     earlier.insert("HERMES_ACP_SKIP_CONFIGURED_MCP".into(), "1".into());
-    let (identity, parts) = receipts::launch(&config.workdir, &config.command, &earlier);
+    let (identity, parts) =
+        receipts::launch(config.runtime, &config.workdir, &config.command, &earlier);
     receipts::record(&receipt, &identity, &parts, &saved, true, None).expect("earlier receipt");
     for host in ["one", "two"] {
         config
