@@ -15,6 +15,7 @@ pub(crate) mod cross_group_attachments;
 mod cross_group_preflight;
 pub(super) mod files;
 pub(crate) mod install_command;
+pub(super) mod legacy_parts;
 mod message_validation;
 mod message_wake;
 pub(crate) mod reply_questions;
