@@ -486,13 +486,14 @@ mod tests {
     async fn stalled_response_write_times_out() {
         let (_client, mut server) = tokio::io::duplex(16);
         let response = cccc_contracts::DaemonResponse::failure("err", "x".repeat(64));
-        let error = super::write_response_with_timeout(
-            &mut server,
-            &response,
-            Duration::from_millis(25),
-        )
-        .await
-        .expect_err("stalled client must time out response write");
-        assert!(error.to_string().contains("daemon response write timed out"));
+        let error =
+            super::write_response_with_timeout(&mut server, &response, Duration::from_millis(25))
+                .await
+                .expect_err("stalled client must time out response write");
+        assert!(
+            error
+                .to_string()
+                .contains("daemon response write timed out")
+        );
     }
 }

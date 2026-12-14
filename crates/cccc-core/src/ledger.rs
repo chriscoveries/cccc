@@ -1378,14 +1378,22 @@ mod tests {
         let ids = |items: Vec<Event>| items.into_iter().map(|event| event.id).collect::<Vec<_>>();
 
         assert_eq!(
-            ids(read_gzip_tail(&gzip, usize::MAX, None, "g_test", Some(&events[1].id))
-                .expect("cursor inside gzip")),
+            ids(
+                read_gzip_tail(&gzip, usize::MAX, None, "g_test", Some(&events[1].id))
+                    .expect("cursor inside gzip")
+            ),
             vec![events[2].id.clone(), events[1].id.clone()]
         );
         assert_eq!(
-            ids(read_gzip_tail(&gzip, usize::MAX, None, "g_test", Some("missing"))
-                .expect("cursor before gzip")),
-            vec![events[2].id.clone(), events[1].id.clone(), events[0].id.clone()]
+            ids(
+                read_gzip_tail(&gzip, usize::MAX, None, "g_test", Some("missing"))
+                    .expect("cursor before gzip")
+            ),
+            vec![
+                events[2].id.clone(),
+                events[1].id.clone(),
+                events[0].id.clone()
+            ]
         );
         assert_eq!(
             ids(read_gzip_tail(&gzip, 2, None, "g_test", Some("missing"))
