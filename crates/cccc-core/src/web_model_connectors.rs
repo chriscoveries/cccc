@@ -16,6 +16,7 @@ mod grok;
 pub use grok::{bind_grok, grok_bot_url};
 mod dots;
 pub mod grok_webhook;
+pub mod hark;
 pub use dots::{
     DOTS_URL, begin_dots_pairing, bind_dots, confirm_dots_pairing, dots_binding_for_token,
     dots_claim_binding, dots_invalidate, dots_subscription_binding, dots_subscription_token,
@@ -342,7 +343,10 @@ pub fn actor_binding<'a>(
     actor: &cccc_contracts::Actor,
 ) -> Option<(&'a Value, Value)> {
     let provider = actor.runtime.web_model_provider()?;
-    let connector = connectors.iter().find(|c| c["provider"] == provider)?;
+    let connector = connectors.iter().find(|c| {
+        c["provider"] == provider
+            && (provider != "hark" || (c["group_id"] == group_id && c["actor_id"] == actor.id))
+    })?;
     let binding = binding_for_actor(
         connector,
         group_id,
@@ -387,13 +391,18 @@ pub fn validate_binding(home: &HomeLayout, expected: &Value) -> io::Result<()> {
     {
         return Err(error("paired_actor_runtime_changed"));
     }
-    if !actor.enabled {
+    if !(actor.enabled
+        || connector["kind"] == "hark_connector" && expected["hark_stage"] == "claim")
+    {
         return Err(error("paired_actor_stopped"));
     }
     let current = binding_for_actor(&connector, group_id, actor_id, generation)
         .ok_or_else(|| error("conversation_not_paired"))?;
     if current["revision"] != expected["revision"] {
         return Err(error("conversation_pairing_changed"));
+    }
+    if connector["kind"] == "hark_connector" {
+        hark::validate(&connector, expected, &group)?;
     }
     if actor.runtime == cccc_contracts::ActorRuntime::GrokWebModel {
         grok_webhook::validate(&connector, expected, &group)?;

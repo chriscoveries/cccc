@@ -1734,6 +1734,7 @@ export const SUPPORTED_RUNTIMES = [
   "vibe",
   "web_model",
   "chatgpt_dots",
+  "hark",
   "grok_web_model",
   "custom",
 ] as const;
@@ -1749,7 +1750,10 @@ export function isRetiredRuntime(runtime: string | null | undefined): boolean {
 
 export function isWebModelRuntime(runtime: string | undefined): boolean {
   return (
-    runtime === "chatgpt_dots" || runtime === "grok_web_model" || isBrowserWebModelRuntime(runtime)
+    runtime === "hark" ||
+    runtime === "chatgpt_dots" ||
+    runtime === "grok_web_model" ||
+    isBrowserWebModelRuntime(runtime)
   );
 }
 
@@ -1788,6 +1792,7 @@ export const RUNTIME_INFO: Record<string, { label: string; desc: string }> = {
     label: "ChatGPT Web Model",
     desc: "ChatGPT browser delivery + remote MCP connector",
   },
+  hark: { label: "Hark (pull)", desc: "Scheduled pull + agent-bound remote MCP connector" },
   chatgpt_dots: {
     label: "ChatGPT Dots",
     desc: "ChatGPT event tasks + shared remote MCP connector",
