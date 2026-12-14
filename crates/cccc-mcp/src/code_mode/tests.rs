@@ -441,7 +441,7 @@ async fn nested_management_preserves_target_and_authenticated_caller() {
     let mut group = store.create("nested management", "").expect("group");
     for id in ["alpha", "beta"] {
         let mut actor = Actor::new(id);
-        actor.runtime = ActorRuntime::WebModel;
+        actor.runtime = ActorRuntime::Custom;
         actor.enabled = true;
         cccc_core::actors::add(&mut group, actor).expect("actor");
     }
