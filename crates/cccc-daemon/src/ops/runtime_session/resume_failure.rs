@@ -312,7 +312,7 @@ mod tests {
     use super::*;
     use crate::ops::runtime_session as receipt;
     use cccc_contracts::ActorRuntime;
-    use receipt::{grok, opencode, read};
+    use receipt::{CodexLaunch, grok, opencode, read};
     use std::{collections::BTreeMap, path::Path};
 
     fn record(runtime: ActorRuntime, home: &HomeLayout, cwd: &Path, id: &str) {
@@ -362,7 +362,7 @@ mod tests {
                 home,
                 "g_resume",
                 "peer",
-                &receipt::CodexLaunch::new(cwd, &command, &command[1..], &BTreeMap::new()),
+                &CodexLaunch::new(cwd, &command, &[], &BTreeMap::new()),
             ),
             ActorRuntime::Grok => {
                 grok::prepare_managed(home, "g_resume", "peer", cwd, &command, &BTreeMap::new())
