@@ -1272,7 +1272,24 @@ fn exact_message_history_is_visible_generation_scoped_and_non_consuming() {
             .contains(&body)
     );
     assert_eq!(exact.result["has_more"], false);
-    assert_eq!(std::fs::read(&path).expect("ledger after read"), before);
+    let after = std::fs::read(&path).expect("ledger after read");
+    let appended = after
+        .strip_prefix(before.as_slice())
+        .expect("exact history must preserve existing ledger bytes");
+    for line in appended
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        // The two preceding sends may finish asynchronous delivery after the
+        // snapshot. An exact history read must not consume or append anything
+        // beyond those already queued deliveries.
+        let delivery: Event = serde_json::from_slice(line).expect("appended ledger event");
+        assert_eq!(delivery.kind, "runtime.delivery");
+        assert!(
+            delivery.data["source_event_id"] == json!(old_id)
+                || delivery.data["source_event_id"] == json!(private_id)
+        );
+    }
     let notice = call(
         &home,
         "system_notify",
