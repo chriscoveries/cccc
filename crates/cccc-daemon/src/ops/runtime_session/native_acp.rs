@@ -73,10 +73,24 @@ pub(crate) fn receipt_path(
 
 /// The identity a receipt is matched by, and the parts of its fingerprint.
 pub(crate) fn launch(
+    runtime: ActorRuntime,
     cwd: &Path,
     command: &[String],
     env: &BTreeMap<String, String>,
 ) -> (Value, LaunchParts) {
+    let stable;
+    let env = if runtime == ActorRuntime::Hermes {
+        // These describe the systemd invocation, rather than the provider or
+        // its store. Keep them in the child environment, outside its identity.
+        stable = env
+            .iter()
+            .filter(|(key, _)| !systemd_invocation_variable(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        &stable
+    } else {
+        env
+    };
     // Hash launch settings, including provider storage/auth selectors, without
     // separately hashing a model name. The complete command is included.
     let encoded = serde_json::to_vec(&(command, env)).expect("ACP identity serializes");
@@ -106,6 +120,53 @@ pub(crate) fn read_attempted(path: &Path) -> std::io::Result<Option<(Map<String,
         .ok_or_else(|| std::io::Error::other("Invalid ACP session receipt; use New Session"))?
         .to_owned();
     Ok(attempted.then_some((doc, id)))
+}
+
+fn systemd_invocation_variable(key: &str) -> bool {
+    matches!(
+        key,
+        "INVOCATION_ID" | "JOURNAL_STREAM" | "MANAGERPID" | "NOTIFY_SOCKET" | "SYSTEMD_EXEC_PID"
+    ) || key.starts_with("LISTEN_")
+}
+
+/// The saved session this launch loads. A launch whose `PATH` alone changed
+/// still loads it: the provider starts as a new process with the new `PATH`.
+pub(crate) fn prepare(
+    runtime: ActorRuntime,
+    path: &Path,
+    identity: &Value,
+    parts: &LaunchParts,
+    previous_default: Option<&(Value, LaunchParts)>,
+) -> std::io::Result<Option<String>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let value: Value = cccc_core::fs::read_json(path)?;
+    if runtime == ActorRuntime::Hermes
+        && let Some(migration) = value.get("hermes_supervisor_migration")
+    {
+        if !resume_enabled()
+            || value["v"] != 1
+            || value["attempted"] != true
+            || !replaced::identity_resumes(migration, identity, parts)
+        {
+            return Err(std::io::Error::other(
+                "Migrated Hermes resume identity no longer matches",
+            ));
+        }
+    } else if !resume_enabled()
+        || value["v"] != 1
+        || !(replaced::identity_resumes(&value, identity, parts)
+            || previous_default.is_some_and(|(identity, parts)| {
+                replaced::identity_resumes(&value, identity, parts)
+            }))
+    {
+        return Ok(None);
+    }
+    let Some((_, id)) = read_attempted(path)? else {
+        return Ok(None);
+    };
+    Ok(Some(id))
 }
 
 /// Keep the old launch fingerprint and its split intact for older readers.
@@ -171,6 +232,82 @@ mod tests {
     }
 
     #[test]
+    fn hermes_loads_across_systemd_invocations_and_migrates_the_same_session() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("receipt.json");
+        // Captured systemd launch shape. Provider and host values are redacted.
+        let command = ["hermes", "--profile", "default", "-m", "example-model"].map(str::to_owned);
+        let environment: BTreeMap<String, String> = [
+            ("CCCC_ACTOR_ID", "example-actor"),
+            ("CCCC_CLI", "/usr/local/bin/cccc"),
+            ("CCCC_GROUP_ID", "example-group"),
+            ("CCCC_HOME", "/example/cccc-home"),
+            ("DEVIN_PERMISSION_MODE", "redacted"),
+            ("HOME", "/home/example"),
+            ("INVOCATION_ID", "00000000000000000000000000000001"),
+            ("JOURNAL_STREAM", "0:1"),
+            ("LANG", "C.UTF-8"),
+            ("LOGNAME", "example"),
+            ("MALLOC_ARENA_MAX", "2"),
+            ("MALLOC_TRIM_THRESHOLD_", "redacted"),
+            (
+                "MEMORY_PRESSURE_WATCH",
+                "/sys/fs/cgroup/example/memory.pressure",
+            ),
+            ("MEMORY_PRESSURE_WRITE", "redacted"),
+            ("PATH", "/usr/local/bin:/usr/bin"),
+            ("SHELL", "/bin/bash"),
+            ("SYSTEMD_EXEC_PID", "101"),
+            ("USER", "example"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+        let mut next = environment.clone();
+        next.insert(
+            "INVOCATION_ID".into(),
+            "00000000000000000000000000000002".into(),
+        );
+        let (old, old_parts) = launch(ActorRuntime::Kimi, temp.path(), &command, &environment);
+        let (identity, parts) = launch(ActorRuntime::Hermes, temp.path(), &command, &environment);
+        let (next_identity, next_parts) =
+            launch(ActorRuntime::Hermes, temp.path(), &command, &next);
+        assert_eq!((&next_identity, &next_parts), (&identity, &parts));
+        assert_ne!(
+            launch(ActorRuntime::Kimi, temp.path(), &command, &next).0,
+            old
+        );
+
+        record(&path, &old, &old_parts, "acp-saved", true, None).expect("legacy record");
+        let mut saved: Value = cccc_core::fs::read_json(&path).expect("read legacy record");
+        saved["hermes_supervisor_migration"] = json!({"identity":identity,"launch_parts":parts});
+        cccc_core::fs::write_json(&path, &saved).expect("add migration binding");
+        let prepare_next = |env: &BTreeMap<String, String>| {
+            let (identity, parts) = launch(ActorRuntime::Hermes, temp.path(), &command, env);
+            prepare(ActorRuntime::Hermes, &path, &identity, &parts, None)
+        };
+        assert_eq!(
+            prepare_next(&next).expect("resume").as_deref(),
+            Some("acp-saved")
+        );
+        let mut wrong_home = next.clone();
+        wrong_home.insert("HOME".into(), "/home/different".into());
+        assert!(prepare_next(&wrong_home).is_err());
+
+        record(&path, &next_identity, &next_parts, "acp-saved", true, None)
+            .expect("record resumed session");
+        let saved: Value = cccc_core::fs::read_json(&path).expect("read normalized record");
+        assert!(saved.get("hermes_supervisor_migration").is_none());
+        next.insert("JOURNAL_STREAM".into(), "0:2".into());
+        next.insert("SYSTEMD_EXEC_PID".into(), "102".into());
+        next.insert("LISTEN_FDS".into(), "1".into());
+        assert_eq!(
+            prepare_next(&next).expect("resume").as_deref(),
+            Some("acp-saved")
+        );
+    }
+
+    #[test]
     fn a_receipt_saved_before_fingerprints_were_split_still_resumes() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("receipt.json");
@@ -196,6 +333,7 @@ mod tests {
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect();
         let (current, parts) = launch(
+            ActorRuntime::Kimi,
             temp.path(),
             &["agent".to_owned(), "--acp".to_owned()],
             &environment,
@@ -241,7 +379,7 @@ mod tests {
             }
             environment
         };
-        let (saved, parts) = launch(temp.path(), &command, &environment(&[]));
+        let (saved, parts) = launch(ActorRuntime::Kimi, temp.path(), &command, &environment(&[]));
         let env = environment(&[]);
         let current = adapter::parts(
             ActorRuntime::Kimi,
