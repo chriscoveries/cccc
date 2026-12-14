@@ -346,12 +346,12 @@ pub(crate) fn controlled(
                 .as_ref()
                 .is_some_and(|p| replaced::identity_resumes(&saved, &id, p));
         }
-        let (id, p) = native_acp::launch(cwd, prior, env);
+        let (id, p) = native_acp::launch(rt, cwd, prior, env);
         if replaced::identity_resumes(&saved, &id, &p) {
             return true;
         }
         if previous_default {
-            let (id, p) = native_acp::launch(cwd, &["kimi".into(), "--yolo".into()], env);
+            let (id, p) = native_acp::launch(rt, cwd, &["kimi".into(), "--yolo".into()], env);
             return replaced::identity_resumes(&saved, &id, &p);
         }
         false
