@@ -71,6 +71,7 @@ import {
   type ActorSecretSaveChanges,
 } from "./actorSecretManagerModel";
 import { WebModelActorSetup } from "../webModel/WebModelActorSetup";
+import { HarkActorPanel } from "../webModel/HarkActorPanel";
 import { DotsActorPanel } from "../webModel/DotsActorPanel";
 import { useGroupStore, useModalStore, useUIStore } from "../../stores";
 import { SUPPORTED_RUNTIMES } from "../../types";
@@ -110,6 +111,17 @@ function AdvancedSubsection({ title, children }: { title: string; children: Reac
 
 function WebModelRuntimeNotice({ runtime }: { runtime: string }) {
   const { t } = useTranslation("actors");
+  if (runtime === "hark") {
+    return (
+      <SettingsNotice>
+        <div className="font-medium">Hark (pull)</div>
+        <div className="mt-1">
+          After saving, create an agent-bound Hark connector below. Scheduled pull needs no browser
+          or inbound webhook.
+        </div>
+      </SettingsNotice>
+    );
+  }
   return (
     <SettingsNotice>
       <div className="font-medium">
@@ -2859,7 +2871,16 @@ function EditActorConfigModal({
               <p className="mb-3 text-xs text-[var(--color-text-muted)]">
                 {t("settings:webModelActor.immediateHint")}
               </p>
-              {conversationRuntime === "chatgpt_dots" ? (
+              {conversationRuntime === "hark" ? (
+                <HarkActorPanel
+                  groupId={groupId}
+                  actorId={actorId}
+                  isVisible={!suspended}
+                  canAccessConnection={canAccessGlobalSettings}
+                  onBusyChange={setConnectionBusy}
+                  saving={secretsBusy || busy === "actor-update"}
+                />
+              ) : conversationRuntime === "chatgpt_dots" ? (
                 <DotsActorPanel
                   key={`${groupId}/${actorId}/dots`}
                   groupId={groupId}
