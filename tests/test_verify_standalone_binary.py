@@ -116,3 +116,38 @@ def test_macos_standalone_rejects_newer_baseline_and_non_system_dylib() -> None:
     assert any("13.0" in error for error in errors)
     assert any("@rpath/libssl.3.dylib" in error for error in errors)
     assert any("/usr/local/lib/libcustom.dylib" in error for error in errors)
+
+
+def test_macos_standalone_accepts_three_part_11_0_0_and_rejects_11_0_1() -> None:
+    libraries = """
+    cccc:
+        /usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1345.120.2)
+    """
+    build_ok = """
+    Load command 10
+          cmd LC_BUILD_VERSION
+     platform MACOS
+        minos 11.0.0
+          sdk 15.4
+    """
+    build_new = """
+    Load command 10
+          cmd LC_BUILD_VERSION
+     platform MACOS
+        minos 11.0.1
+          sdk 15.4
+    """
+
+    assert validate_macos(build_ok, libraries) == []
+    errors = validate_macos(build_new, libraries)
+    assert any("11.0.1" in error for error in errors)
+
+
+def test_linux_standalone_accepts_trailing_zero_glibc_2_28_0_and_rejects_2_28_1() -> None:
+    dynamic = """
+      0x0000000000000001 (NEEDED) Shared library: [libc.so.6]
+    """
+
+    assert validate_linux("Name: GLIBC_2.28.0\n", dynamic) == []
+    errors = validate_linux("Name: GLIBC_2.28.1\n", dynamic)
+    assert any("GLIBC_2.28.1" in error for error in errors)

@@ -63,6 +63,11 @@ def _format_version(value: tuple[int, ...]) -> str:
     return ".".join(str(part) for part in value)
 
 
+def _exceeds_version(value: tuple[int, ...], limit: tuple[int, ...]) -> bool:
+    width = max(len(value), len(limit))
+    return value + (0,) * (width - len(value)) > limit + (0,) * (width - len(limit))
+
+
 def parse_elf_version_references(output: str) -> dict[str, set[tuple[int, ...]]]:
     references: dict[str, set[tuple[int, ...]]] = {}
     for family, raw_version in _ELF_VERSION_RE.findall(output):
@@ -108,7 +113,7 @@ def validate_linux(version_output: str, dynamic_output: str) -> list[str]:
         errors.append("ELF binary exposes no GLIBC version references")
     for family, limit in _LINUX_VERSION_LIMITS.items():
         versions = references.get(family, set())
-        newer = sorted(version for version in versions if version > limit)
+        newer = sorted(version for version in versions if _exceeds_version(version, limit))
         if newer:
             rendered = ", ".join(f"{family}_{_format_version(version)}" for version in newer)
             errors.append(
@@ -129,7 +134,7 @@ def validate_macos(build_output: str, libraries_output: str) -> list[str]:
     minimum_versions = parse_macos_minimum_versions(build_output)
     if not minimum_versions:
         errors.append("Mach-O binary exposes no macOS minimum deployment version")
-    too_new = sorted(version for version in minimum_versions if version > (11, 0))
+    too_new = sorted(version for version in minimum_versions if _exceeds_version(version, (11, 0)))
     if too_new:
         errors.append(
             "Mach-O binary exceeds the macOS 11.0 deployment boundary: "
