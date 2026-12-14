@@ -58,6 +58,7 @@ pub async fn run(client: &DaemonClient, home: &HomeLayout, args: ActorArgs) -> R
             runtime,
             runtime_mode,
             scope,
+            launch_cwd,
             command,
             env: raw_env,
             submit,
@@ -69,6 +70,7 @@ pub async fn run(client: &DaemonClient, home: &HomeLayout, args: ActorArgs) -> R
             optional(&mut patch, "model_label", model_label);
             optional(&mut patch, "runtime", runtime);
             optional(&mut patch, "runtime_mode", runtime_mode);
+            optional(&mut patch, "launch_cwd", launch_cwd);
             if let Some(scope) = scope {
                 patch.insert(
                     "default_scope_key".into(),
