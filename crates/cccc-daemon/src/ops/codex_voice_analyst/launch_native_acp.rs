@@ -55,10 +55,23 @@ impl AnalystSession {
             command.clone()
         };
         let (identity, launch_parts) = super::super::runtime_session::native_acp::launch(
+            runtime,
             &binding.root,
             &identity_command,
             &env,
         );
+        // The former inherited Kimi command used a different spelling for
+        // the same ACP mode. Use the same environment snapshot for both
+        // fingerprints, before MCP setup changes the child's environment.
+        let previous_default =
+            (actor.is_some() && runtime == ActorRuntime::Kimi && command.is_empty()).then(|| {
+                super::super::runtime_session::native_acp::launch(
+                    runtime,
+                    &binding.root,
+                    &identity_command,
+                    &env,
+                )
+            });
         let receipt_path = actor
             .map(|(g, a)| runtime_session::native_acp::receipt_path(home, g, a, runtime))
             .transpose()?;
@@ -128,6 +141,17 @@ impl AnalystSession {
             }
             serde_json::json!({"mcp_servers":[mcp.clone()]})
         });
+        let resume = if let Some(path) = &receipt_path {
+            super::super::runtime_session::native_acp::prepare(
+                runtime,
+                path,
+                &identity,
+                &launch_parts,
+                previous_default.as_ref(),
+            )?
+        } else {
+            resume
+        };
         if runtime == ActorRuntime::Qoder && purpose == SessionPurpose::VoiceSecretary {
             // Per-session task tools are the only MCP servers for this worker.
             launch_command.push("--strict-mcp-config".into());
