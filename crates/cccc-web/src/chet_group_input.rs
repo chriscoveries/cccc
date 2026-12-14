@@ -45,7 +45,7 @@ struct Work {
     key: SourceKey,
     id: Uuid,
     input: GroupInput,
-    event: Event,
+    event: Arc<Event>,
     /// Chet notes on it whether its message's wait ran out while a private
     /// input held the inbox, even before this worker reaches it.
     wait: Arc<GroupWaitDeadline>,
@@ -227,7 +227,7 @@ pub(crate) fn spawn_with_interval(state: AppState, every: Duration) {
                     let group_id = event.group_id.clone();
                     let event_id = event.id.clone();
                     if let Err(error) =
-                        register_event(&state, &mut known, event, &work_tx, &mut order).await
+                        register_event(&state, &mut known, Arc::new(event), &work_tx, &mut order).await
                     {
                         tracing::warn!(%error, "Chet Group input remains pending");
                         // A failed revalidation leaves a gap. A historical
@@ -749,7 +749,7 @@ fn input_for(
 async fn register_event(
     state: &AppState,
     known: &mut HashMap<SourceKey, KnownInput>,
-    event: Event,
+    event: Arc<Event>,
     work: &mpsc::Sender<Work>,
     order: &mut DispatchOrder,
 ) -> Result<()> {
@@ -1329,7 +1329,7 @@ mod tests {
         let (work_tx, mut work_rx) = mpsc::channel(1);
         let mut order = DispatchOrder::default();
         assert!(
-            register_event(&state, &mut known, event.clone(), &work_tx, &mut order)
+            register_event(&state, &mut known, Arc::new(event.clone()), &work_tx, &mut order)
                 .await
                 .is_err(),
             "an input not yet known to be attempted must still validate its sender"
@@ -1341,7 +1341,7 @@ mod tests {
                 .expect("known input")
                 .attempted
         );
-        register_event(&state, &mut known, event.clone(), &work_tx, &mut order)
+        register_event(&state, &mut known, Arc::new(event.clone()), &work_tx, &mut order)
             .await
             .expect("completed input is not revalidated after its sender was removed");
         assert!(matches!(
@@ -1352,7 +1352,7 @@ mod tests {
         // the old generation's known input must not make it disappear.
         group.generation = Uuid::new_v4().simple().to_string();
         groups.save(&group).expect("new Group generation");
-        let changed = register_event(&state, &mut known, event, &work_tx, &mut order)
+        let changed = register_event(&state, &mut known, Arc::new(event), &work_tx, &mut order)
             .await
             .expect_err("new Group generation must be inspected");
         assert!(
@@ -1788,7 +1788,7 @@ mod tests {
         let enqueue = async |known: &mut HashMap<SourceKey, KnownInput>,
                              order: &mut DispatchOrder,
                              event: &Event| {
-            register_event(&state, known, event.clone(), &tx, order)
+            register_event(&state, known, Arc::new(event.clone()), &tx, order)
                 .await
                 .expect("registration");
         };

@@ -27,7 +27,7 @@ struct HubInner {
     home: HomeLayout,
     groups_root: PathBuf,
     feeds: Mutex<HashMap<String, Arc<GroupFeed>>>,
-    global_sender: broadcast::Sender<Event>,
+    global_sender: broadcast::Sender<Arc<Event>>,
     global_followers: Mutex<HashMap<String, LedgerFollower>>,
     shutdown: watch::Sender<bool>,
     monitor_started: AtomicBool,
@@ -36,7 +36,7 @@ struct HubInner {
 struct GroupFeed {
     path: PathBuf,
     follower: Mutex<LedgerFollower>,
-    sender: broadcast::Sender<Event>,
+    sender: broadcast::Sender<Arc<Event>>,
     last_event_id: Mutex<Option<String>>,
 }
 
@@ -58,7 +58,10 @@ impl LedgerEventHub {
         Self { inner }
     }
 
-    pub(crate) fn subscribe_group(&self, group_id: &str) -> io::Result<broadcast::Receiver<Event>> {
+    pub(crate) fn subscribe_group(
+        &self,
+        group_id: &str,
+    ) -> io::Result<broadcast::Receiver<Arc<Event>>> {
         self.subscribe_group_with_cursor(group_id)
             .map(|(receiver, _)| receiver)
     }
@@ -66,7 +69,7 @@ impl LedgerEventHub {
     pub(crate) fn subscribe_group_with_cursor(
         &self,
         group_id: &str,
-    ) -> io::Result<(broadcast::Receiver<Event>, Option<String>)> {
+    ) -> io::Result<(broadcast::Receiver<Arc<Event>>, Option<String>)> {
         prune_deleted_groups(&self.inner);
         let (receiver, cursor) = {
             let mut feeds = self
@@ -102,7 +105,7 @@ impl LedgerEventHub {
         Ok((receiver, cursor))
     }
 
-    pub(crate) fn subscribe_global(&self) -> broadcast::Receiver<Event> {
+    pub(crate) fn subscribe_global(&self) -> broadcast::Receiver<Arc<Event>> {
         if self.inner.global_sender.receiver_count() == 0 {
             initialize_global_followers(&self.inner);
         }
@@ -355,12 +358,12 @@ fn publish_group_changes(inner: &HubInner, group_id: &str) {
         for event in events {
             if let Ok(mut cursor) = feed.last_event_id.lock() {
                 cursor.replace(event.id.clone());
-                feed.sender.send(event).ok();
+                feed.sender.send(Arc::new(event)).ok();
             }
         }
     }
     for event in poll_global_events(inner, group_id) {
-        inner.global_sender.send(event).ok();
+        inner.global_sender.send(Arc::new(event)).ok();
     }
 }
 
@@ -418,7 +421,7 @@ fn prune_deleted_groups(inner: &HubInner) {
         for group_id in deleted {
             let mut event = Event::new("group.deleted", &group_id);
             event.by = "system".into();
-            inner.global_sender.send(event).ok();
+            inner.global_sender.send(Arc::new(event)).ok();
         }
     }
 }
@@ -671,7 +674,7 @@ mod tests {
                         .await
                         .expect("delivery timeout")
                         .expect("event")
-                        .id,
+                        .id.clone(),
                 );
             }
             assert_eq!(actual, expected);
@@ -849,5 +852,56 @@ mod tests {
         assert_eq!(deleted.group_id, group.group_id);
         prune_deleted_groups(&hub.inner);
         assert!(global.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn broadcast_subscribers_share_arc_event_allocation() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+        let store = GroupStore::new(home.clone()).expect("store");
+        let group = store.create("arc sharing", "").expect("group");
+        let hub = LedgerEventHub::new(home);
+        let mut group_first = hub
+            .subscribe_group(&group.group_id)
+            .expect("first group subscriber");
+        let mut group_second = hub
+            .subscribe_group(&group.group_id)
+            .expect("second group subscriber");
+        let mut global_first = hub.subscribe_global();
+        let mut global_second = hub.subscribe_global();
+        let mut event = Event::new("chat.message", &group.group_id);
+        event.data.insert("text".into(), serde_json::json!("shared"));
+
+        ledger::append(
+            &store.ledger_path(&group.group_id).expect("ledger path"),
+            &event,
+        )
+        .expect("append");
+        publish_group_changes(&hub.inner, &group.group_id);
+
+        let received_group_first = tokio::time::timeout(Duration::from_secs(2), group_first.recv())
+            .await
+            .expect("first group timeout")
+            .expect("first group event");
+        let received_group_second =
+            tokio::time::timeout(Duration::from_secs(2), group_second.recv())
+                .await
+                .expect("second group timeout")
+                .expect("second group event");
+        let received_global_first =
+            tokio::time::timeout(Duration::from_secs(2), global_first.recv())
+                .await
+                .expect("first global timeout")
+                .expect("first global event");
+        let received_global_second =
+            tokio::time::timeout(Duration::from_secs(2), global_second.recv())
+                .await
+                .expect("second global timeout")
+                .expect("second global event");
+
+        assert_eq!(received_group_first.id, event.id);
+        assert_eq!(received_global_first.id, event.id);
+        assert!(Arc::ptr_eq(&received_group_first, &received_group_second));
+        assert!(Arc::ptr_eq(&received_global_first, &received_global_second));
     }
 }

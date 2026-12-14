@@ -260,7 +260,7 @@ async fn stream_event_names_match_frontend_listeners() {
             .await
             .contains("event: event\n")
     );
-    let group = encoded_event_name(group_ledger_event(event, false)).await;
+    let group = encoded_event_name(group_ledger_event(&event, false)).await;
     assert!(group.contains("event: ledger\n"));
     assert!(group.contains("id: "));
 }

@@ -49,7 +49,7 @@ pub(super) struct Realtime {
     chet_tasks: Vec<ChetTask>,
     chet_submissions: tokio::task::JoinSet<ChetSubmission>,
     waiting_chet_submissions: VecDeque<BoxFuture<'static, ChetSubmission>>,
-    early_replies: VecDeque<cccc_contracts::Event>,
+    early_replies: VecDeque<Arc<cccc_contracts::Event>>,
     shown_replies: HashSet<String>,
 }
 
@@ -316,10 +316,10 @@ impl Realtime {
     pub(super) async fn observe_reply(
         &mut self,
         conn: &mut Connection<'_>,
-        event: cccc_contracts::Event,
+        event: Arc<cccc_contracts::Event>,
     ) -> SocketResult {
         if let Some(reply) = conn.relay.observed_reply(&conn.state.home, &event) {
-            if self.shown_replies.insert(event.id) {
+            if self.shown_replies.insert(event.id.clone()) {
                 conn.send(reply).await?;
             }
         } else if conn.relay.awaiting_record(&event) {

@@ -26,14 +26,17 @@ fn should_replay_group_event(event: &cccc_contracts::Event) -> bool {
     event.kind != ACTOR_ACTIVITY_EVENT_KIND
 }
 
-fn group_ledger_event(mut event: cccc_contracts::Event, restrict: bool) -> StreamEvent {
-    if restrict {
-        cccc_core::ledger::restrict_browser_delivery_event(&mut event);
-    }
+fn group_ledger_event(event: &cccc_contracts::Event, restrict: bool) -> StreamEvent {
     let contains_browser_diagnostics =
-        !restrict && cccc_core::ledger::has_browser_delivery_diagnostics(&event);
+        !restrict && cccc_core::ledger::has_browser_delivery_diagnostics(event);
     let id = event.id.clone();
-    let mut message = StreamEvent::new(GROUP_LEDGER_EVENT_NAME, event).with_id(id);
+    let mut message = if restrict {
+        let mut restricted = event.clone();
+        cccc_core::ledger::restrict_browser_delivery_event(&mut restricted);
+        StreamEvent::new(GROUP_LEDGER_EVENT_NAME, restricted).with_id(id)
+    } else {
+        StreamEvent::new(GROUP_LEDGER_EVENT_NAME, event).with_id(id)
+    };
     message.contains_browser_diagnostics = contains_browser_diagnostics;
     message
 }
@@ -234,7 +237,7 @@ pub(super) fn group_source(
                     cursor.clone_from(&event.id);
                     remember_replayed(&mut replayed, &mut replayed_order, &event.id);
                     if should_replay_group_event(&event) {
-                        yield Ok(group_ledger_event(event, restrict));
+                        yield Ok(group_ledger_event(&event, restrict));
                     }
                 }
                 if count < 2048 { break; }
@@ -259,7 +262,7 @@ pub(super) fn group_source(
                         continue;
                     }
                     cursor.clone_from(&event.id);
-                    yield Ok(group_ledger_event(event, restrict));
+                    yield Ok(group_ledger_event(&event, restrict));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     if cursor.is_empty() {
@@ -288,7 +291,7 @@ pub(super) fn group_source(
                             cursor.clone_from(&event.id);
                             remember_replayed(&mut replayed, &mut replayed_order, &event.id);
                             if should_replay_group_event(&event) {
-                                yield Ok(group_ledger_event(event, restrict));
+                                yield Ok(group_ledger_event(&event, restrict));
                             }
                         }
                         if count < 2048 { break; }

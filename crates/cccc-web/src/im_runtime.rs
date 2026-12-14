@@ -791,7 +791,7 @@ where
                                 &matches,
                                 &send,
                                 &mut delivery,
-                                event,
+                                Arc::new(event),
                             )
                             .await;
                         }
@@ -824,7 +824,7 @@ async fn deliver_outbound<S, P, F, Fut>(
     matches: &P,
     send: &F,
     state: &mut OutboundDeliveryState,
-    event: Event,
+    event: Arc<Event>,
 ) where
     S: Send + Sync + 'static,
     P: Fn(&Event) -> bool + Send + Sync + 'static,
@@ -852,7 +852,7 @@ async fn deliver_outbound<S, P, F, Fut>(
         .await
         .unwrap_or_default();
     let targets = delivery_targets(chats, &event);
-    send(Arc::clone(sender), targets, event).await;
+    send(Arc::clone(sender), targets, Arc::unwrap_or_clone(event)).await;
 }
 
 fn delivery_targets(chats: Vec<AuthorizedChat>, event: &Event) -> Vec<AuthorizedChat> {
