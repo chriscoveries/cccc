@@ -272,10 +272,7 @@ fn resolve_owner(home: &HomeLayout, args: &Map<String, Value>) -> Result<Owner, 
         .iter()
         .find(|actor| actor.id == actor_id)
         .ok_or_else(|| format!("actor_not_found: actor not found: {actor_id}"))?;
-    let runtime_allowed = actor.runtime.is_web_model();
-    #[cfg(test)]
-    let runtime_allowed = runtime_allowed || tests::native_fixture_matches(home, group_id, actor);
-    if !runtime_allowed {
+    if !actor.runtime.is_web_model() {
         return Err(
             "invalid_actor_runtime: local-power MCP tools are only available to web_model actors"
                 .into(),
