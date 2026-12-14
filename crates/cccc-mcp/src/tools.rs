@@ -41,6 +41,23 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    fn web_model_profile_excludes_local_power_tools() {
+        let names = cccc_core::web_model_tool_names().collect::<BTreeSet<_>>();
+        for forbidden in [
+            "cccc_shell",
+            "cccc_exec_command",
+            "cccc_apply_patch",
+            "cccc_repo_edit",
+            "cccc_code_exec",
+        ] {
+            assert!(
+                !names.contains(forbidden),
+                "{forbidden} in Web Model profile"
+            );
+        }
+    }
+
+    #[test]
     fn every_published_tool_has_an_intended_exposure_path() {
         let ordinary = cccc_core::actor_base_tool_names("peer", None);
         let temp = tempfile::tempdir().expect("temp");
@@ -52,6 +69,7 @@ mod tests {
             .flat_map(|p| p.tool_names);
         let reachable = ordinary
             .chain(cccc_core::web_model_tool_names())
+            .chain(cccc_core::UNPROFILED_TOOL_NAMES.iter().copied())
             .chain(cccc_core::USER_CONTROL_TOOL_NAMES.iter().copied())
             .chain(cccc_core::LOCAL_SESSION_TOOL_NAMES.iter().copied())
             .chain(cccc_core::VOICE_SECRETARY_TASK_TOOL_NAMES.iter().copied())
