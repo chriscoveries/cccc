@@ -540,6 +540,7 @@ mod tests {
         .expect("ACP receipt path");
         let record = |provider_home: &str, id: &str| {
             let (identity, parts) = receipts::native_acp::launch(
+                cccc_contracts::ActorRuntime::Kimi,
                 &fixture.cwd,
                 &["kimi".to_owned()],
                 &BTreeMap::from([("KIMI_HOME".to_owned(), provider_home.to_owned())]),
@@ -722,6 +723,7 @@ mod tests {
         let acp = fixture.cwd.join("acp.json");
         for (cccc, id) in [("/a/cccc", "acp-1"), ("/b/cccc", "acp-2")] {
             let (identity, parts) = receipts::native_acp::launch(
+                cccc_contracts::ActorRuntime::Kimi,
                 &fixture.cwd,
                 &["kimi".to_owned()],
                 &environment(&[("CCCC_CLI", cccc), ("PATH", "/a")]),
