@@ -110,9 +110,7 @@ pub fn compact(home: &HomeLayout, group_id: &str, reason: &str) -> io::Result<Op
         fs::rename(&active, &destination)?;
         fs::File::create(&active)?.sync_all()?;
         let size = destination.metadata()?.len();
-        let line_count = BufReader::new(fs::File::open(&destination)?)
-            .lines()
-            .try_fold(0_u64, |count, line| line.map(|_| count + 1))?;
+        let line_count = count_segment_lines(&destination, false)?;
         let segment = json!({
             "id":format!("{sequence:06}"),
             "seq":sequence,
@@ -259,6 +257,12 @@ fn discover_segments(segments_dir: &Path) -> io::Result<BTreeMap<u64, PhysicalSe
         let Some((stamp, sequence, compressed, logical_name)) = parse_segment_name(name) else {
             continue;
         };
+        let replace = logical
+            .get(&logical_name)
+            .is_none_or(|current| compressed && !current.compressed);
+        if !replace {
+            continue;
+        }
         let relative_path = format!("state/ledger/segments/{name}");
         let candidate = PhysicalSegment {
             sequence,
@@ -269,12 +273,7 @@ fn discover_segments(segments_dir: &Path) -> io::Result<BTreeMap<u64, PhysicalSe
             relative_path,
             compressed,
         };
-        let replace = logical
-            .get(&logical_name)
-            .is_none_or(|current| candidate.compressed && !current.compressed);
-        if replace {
-            logical.insert(logical_name, candidate);
-        }
+        logical.insert(logical_name, candidate);
     }
     let mut by_sequence = BTreeMap::new();
     for segment in logical.into_values() {
@@ -315,15 +314,37 @@ pub(crate) fn parse_segment_name(name: &str) -> Option<(String, u64, bool, Strin
 }
 
 fn count_segment_lines(path: &Path, compressed: bool) -> io::Result<u64> {
+    let file = fs::File::open(path)?;
     if compressed {
-        BufReader::new(GzDecoder::new(fs::File::open(path)?))
-            .lines()
-            .try_fold(0_u64, |count, line| line.map(|_| count + 1))
+        count_lines(BufReader::new(GzDecoder::new(file)))
     } else {
-        BufReader::new(fs::File::open(path)?)
-            .lines()
-            .try_fold(0_u64, |count, line| line.map(|_| count + 1))
+        count_lines(BufReader::new(file))
     }
+}
+
+fn count_lines(mut reader: impl BufRead) -> io::Result<u64> {
+    let mut lines = 0_u64;
+    let mut has_trailing_bytes = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(chunk) => chunk,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let len = chunk.len();
+        for &byte in chunk {
+            if byte == b'\n' {
+                lines += 1;
+            }
+        }
+        has_trailing_bytes = chunk[len - 1] != b'\n';
+        reader.consume(len);
+    }
+    if has_trailing_bytes {
+        lines += 1;
+    }
+    Ok(lines)
 }
 
 #[cfg(test)]
@@ -798,5 +819,79 @@ mod tests {
         let result = handle.join().expect("snapshot thread").expect("snapshot");
         assert_eq!(result.last_event_id, writer_event.id);
         assert_eq!(result.event_count, 2);
+    }
+
+    #[test]
+    fn count_lines_matches_bufread_lines_across_boundaries_and_eof() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"\r\n",
+            b"single",
+            b"single\n",
+            b"first\nsecond",
+            b"first\nsecond\n",
+            b"first\r\nsecond\r\nthird",
+            b"\n\n\n",
+            b"{\"id\":\"1\"}\n{\"id\":\"2\"}\n{\"id\":\"3\"}",
+        ];
+        for &input in cases {
+            let expected = BufReader::new(io::Cursor::new(input))
+                .lines()
+                .try_fold(0_u64, |count, line| line.map(|_| count + 1))
+                .expect("reference line count");
+            for capacity in [1, 2, 3, 4, 7, 16, 64] {
+                let actual =
+                    count_lines(BufReader::with_capacity(capacity, io::Cursor::new(input)))
+                        .expect("count_lines");
+                assert_eq!(
+                    actual, expected,
+                    "mismatch for capacity={capacity}, len={}",
+                    input.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn count_segment_lines_handles_plain_and_gzip_segments() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let plain = temp.path().join("ledger.20260908T000000Z.000001.jsonl");
+        let payload = b"{\"seq\":1}\n{\"seq\":2}\n{\"seq\":3}";
+        fs::write(&plain, payload).expect("write plain segment");
+        assert_eq!(
+            count_segment_lines(&plain, false).expect("plain line count"),
+            3
+        );
+
+        let empty_plain = temp.path().join("ledger.20260908T000000Z.000002.jsonl");
+        fs::write(&empty_plain, b"").expect("write empty plain segment");
+        assert_eq!(
+            count_segment_lines(&empty_plain, false).expect("empty plain line count"),
+            0
+        );
+
+        let gzip_path = temp.path().join("ledger.20260908T000000Z.000003.jsonl.gz");
+        let mut encoder = flate2::write::GzEncoder::new(
+            fs::File::create(&gzip_path).expect("create gzip segment"),
+            flate2::Compression::default(),
+        );
+        encoder.write_all(payload).expect("write gzip payload");
+        encoder.finish().expect("finish gzip segment");
+        assert_eq!(
+            count_segment_lines(&gzip_path, true).expect("gzip line count"),
+            3
+        );
+
+        let empty_gzip = temp.path().join("ledger.20260908T000000Z.000004.jsonl.gz");
+        let encoder = flate2::write::GzEncoder::new(
+            fs::File::create(&empty_gzip).expect("create empty gzip segment"),
+            flate2::Compression::default(),
+        );
+        encoder.finish().expect("finish empty gzip segment");
+        assert_eq!(
+            count_segment_lines(&empty_gzip, true).expect("empty gzip line count"),
+            0
+        );
     }
 }
