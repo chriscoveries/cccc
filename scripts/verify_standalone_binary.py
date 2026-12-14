@@ -13,7 +13,7 @@ from pathlib import Path
 
 _ELF_VERSION_RE = re.compile(r"\b(GLIBCXX|GLIBC|CXXABI|GCC)_([0-9]+(?:\.[0-9]+)+)\b")
 _ELF_NEEDED_RE = re.compile(r"\(NEEDED\).*?\[([^\]]+)\]")
-_MACOS_DEPENDENCY_RE = re.compile(r"^\s+(\S+)\s+\(compatibility version ", re.MULTILINE)
+_MACOS_DEPENDENCY_RE = re.compile(r"^[ \t]+(.+?)[ \t]+\(compatibility version ", re.MULTILINE)
 
 _LINUX_VERSION_LIMITS = {
     "GLIBC": (2, 28),
@@ -63,6 +63,13 @@ def _format_version(value: tuple[int, ...]) -> str:
     return ".".join(str(part) for part in value)
 
 
+def _version_exceeds(version: tuple[int, ...], limit: tuple[int, ...]) -> bool:
+    width = max(len(version), len(limit))
+    padded_version = version + (0,) * (width - len(version))
+    padded_limit = limit + (0,) * (width - len(limit))
+    return padded_version > padded_limit
+
+
 def parse_elf_version_references(output: str) -> dict[str, set[tuple[int, ...]]]:
     references: dict[str, set[tuple[int, ...]]] = {}
     for family, raw_version in _ELF_VERSION_RE.findall(output):
@@ -108,7 +115,7 @@ def validate_linux(version_output: str, dynamic_output: str) -> list[str]:
         errors.append("ELF binary exposes no GLIBC version references")
     for family, limit in _LINUX_VERSION_LIMITS.items():
         versions = references.get(family, set())
-        newer = sorted(version for version in versions if version > limit)
+        newer = sorted(version for version in versions if _version_exceeds(version, limit))
         if newer:
             rendered = ", ".join(f"{family}_{_format_version(version)}" for version in newer)
             errors.append(
@@ -129,7 +136,7 @@ def validate_macos(build_output: str, libraries_output: str) -> list[str]:
     minimum_versions = parse_macos_minimum_versions(build_output)
     if not minimum_versions:
         errors.append("Mach-O binary exposes no macOS minimum deployment version")
-    too_new = sorted(version for version in minimum_versions if version > (11, 0))
+    too_new = sorted(version for version in minimum_versions if _version_exceeds(version, (11, 0)))
     if too_new:
         errors.append(
             "Mach-O binary exceeds the macOS 11.0 deployment boundary: "

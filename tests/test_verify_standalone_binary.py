@@ -116,3 +116,65 @@ def test_macos_standalone_rejects_newer_baseline_and_non_system_dylib() -> None:
     assert any("13.0" in error for error in errors)
     assert any("@rpath/libssl.3.dylib" in error for error in errors)
     assert any("/usr/local/lib/libcustom.dylib" in error for error in errors)
+
+
+def test_version_boundary_allows_equivalent_trailing_zero_components() -> None:
+    linux_ok = """
+      0x0010:   Name: GLIBC_2.28.0  Flags: none  Version: 11
+      0x0020:   Name: GCC_7.0  Flags: none  Version: 8
+    """
+    dynamic = """
+      0x0000000000000001 (NEEDED) Shared library: [libc.so.6]
+    """
+    assert validate_linux(linux_ok, dynamic) == []
+
+    linux_too_new = """
+      0x0010:   Name: GLIBC_2.28.1  Flags: none  Version: 11
+    """
+    linux_errors = validate_linux(linux_too_new, dynamic)
+    assert any("GLIBC_2.28.1" in error for error in linux_errors)
+
+    macos_ok = """
+    Load command 10
+          cmd LC_BUILD_VERSION
+     platform MACOS
+        minos 11.0.0
+          sdk 15.4
+    """
+    libraries = """
+    cccc:
+        /usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1345.120.2)
+    """
+    assert validate_macos(macos_ok, libraries) == []
+
+    macos_too_new = """
+    Load command 10
+          cmd LC_BUILD_VERSION
+     platform MACOS
+        minos 11.0.1
+          sdk 15.4
+    """
+    macos_errors = validate_macos(macos_too_new, libraries)
+    assert any("11.0.1" in error for error in macos_errors)
+
+
+def test_macos_standalone_rejects_non_system_dylib_with_spaces_in_path() -> None:
+    build = """
+    Load command 10
+          cmd LC_BUILD_VERSION
+     platform MACOS
+        minos 11.0
+          sdk 15.4
+    """
+    libraries = """
+    cccc:
+        /usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1345.120.2)
+        /Library/Application Support/Vendor/libcustom.dylib (compatibility version 1.0.0, current version 1.0.0)
+    """
+
+    assert parse_macos_dependencies(libraries) == {
+        "/Library/Application Support/Vendor/libcustom.dylib",
+        "/usr/lib/libSystem.B.dylib",
+    }
+    errors = validate_macos(build, libraries)
+    assert any("/Library/Application Support/Vendor/libcustom.dylib" in error for error in errors)
