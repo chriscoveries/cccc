@@ -1390,7 +1390,7 @@ fn message_deliver(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
         .ledger_path(&group.group_id)
         .map_err(OpError::io)?;
     let (source_position, generations) =
-        cccc_core::ledger::inspect_status(&ledger_path, |_events, positions, generations| {
+        cccc_core::ledger::inspect_status_metadata(&ledger_path, |positions, generations| {
             positions
                 .get(&source.id)
                 .copied()

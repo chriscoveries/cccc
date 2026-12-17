@@ -4,6 +4,7 @@
 //! the counts reveal no private exchange between the user and another member.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 
 use cccc_contracts::{DaemonRequest, Event};
 use cccc_core::context::ContextStore;
@@ -48,8 +49,10 @@ pub(super) fn activity(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     let path = store(home)?
         .ledger_path(&group.group_id)
         .map_err(OpError::io)?;
-    let counts = ledger::inspect_status(&path, |events, _, generations| {
-        count_events(&group, events, generations, &by, &since)
+    let mut counts = HashMap::<String, Counts>::new();
+    ledger::visit_status(&path, |index, event, _, generations| {
+        record_event(&group, &mut counts, index, event, generations, &by, &since);
+        ControlFlow::<()>::Continue(())
     })
     .map_err(OpError::io)?;
     let context = ContextStore::new(home.clone())
@@ -94,13 +97,15 @@ fn window_days(request: &DaemonRequest) -> Result<i64, OpError> {
         })
 }
 
-fn count_events(
+fn record_event(
     group: &GroupDoc,
-    events: &[Event],
+    counts: &mut HashMap<String, Counts>,
+    index: usize,
+    event: &Event,
     generations: &HashMap<String, usize>,
     reader: &str,
     since: &str,
-) -> HashMap<String, Counts> {
+) {
     // An event before an Actor's current generation belongs to a former registration.
     let current = |actor_id: &str, index: usize| {
         generations
@@ -110,42 +115,38 @@ fn count_events(
     let readable = |event: &Event| {
         reader == "user" || event.by == reader || inbox::is_for_actor(group, event, reader)
     };
-    let mut counts = HashMap::<String, Counts>::new();
-    for (index, event) in events.iter().enumerate() {
-        if event.ts.as_str() < since || !current(reader, index) {
-            continue;
-        }
-        match event.kind.as_str() {
-            "chat.message" if current(&event.by, index) && readable(event) => counts
-                .entry(event.by.clone())
-                .or_default()
-                .record_message(event),
-            // Automation notices written before manual runs have no run_kind.
-            "system.notify"
-                if event.data.get("kind").and_then(Value::as_str) == Some("automation")
-                    && event
-                        .data
-                        .get("context")
-                        .and_then(|context| context.get("run_kind"))
-                        .and_then(Value::as_str)
-                        != Some("manual") =>
-            {
-                if let Some(target) = event
-                    .data
-                    .get("target_actor_id")
-                    .and_then(Value::as_str)
-                    .filter(|target| current(target, index))
-                {
-                    counts
-                        .entry(target.to_owned())
-                        .or_default()
-                        .scheduled_notices += 1;
-                }
-            }
-            _ => {}
-        }
+    if event.ts.as_str() < since || !current(reader, index) {
+        return;
     }
-    counts
+    match event.kind.as_str() {
+        "chat.message" if current(&event.by, index) && readable(event) => counts
+            .entry(event.by.clone())
+            .or_default()
+            .record_message(event),
+        // Automation notices written before manual runs have no run_kind.
+        "system.notify"
+            if event.data.get("kind").and_then(Value::as_str) == Some("automation")
+                && event
+                    .data
+                    .get("context")
+                    .and_then(|context| context.get("run_kind"))
+                    .and_then(Value::as_str)
+                    != Some("manual") =>
+        {
+            if let Some(target) = event
+                .data
+                .get("target_actor_id")
+                .and_then(Value::as_str)
+                .filter(|target| current(target, index))
+            {
+                counts
+                    .entry(target.to_owned())
+                    .or_default()
+                    .scheduled_notices += 1;
+            }
+        }
+        _ => {}
+    }
 }
 
 fn counts_json(counts: Option<&Counts>) -> Value {
