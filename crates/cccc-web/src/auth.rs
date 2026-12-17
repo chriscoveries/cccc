@@ -215,25 +215,24 @@ fn request_token(request: &Request, cookie_name: &str) -> (String, TokenSource) 
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            value
-                .strip_prefix("Bearer ")
-                .or_else(|| value.strip_prefix("bearer "))
-        })
-        .map(str::trim)
+        .and_then(|value| value.trim().split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim())
         .unwrap_or("");
     if !bearer.is_empty() {
         return (bearer.into(), TokenSource::Bearer);
     }
+    let cookie_prefix = format!("{cookie_name}=");
     let cookie = request
         .headers()
-        .get(header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|cookies| {
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|cookies| {
             cookies.split(';').find_map(|cookie| {
                 cookie
                     .trim()
-                    .strip_prefix(&format!("{cookie_name}="))
+                    .strip_prefix(&cookie_prefix)
                     .map(decode_token)
             })
         });
