@@ -33,6 +33,7 @@ cccc-web = { package = "cccc-pair-web", version = "=0.4.76", path = "../cccc-web
 clap.workspace = true
 crossterm = "0.29"
 fs2.workspace = true
+mimalloc.workspace = true
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 reqwest.workspace = true
 rustls.workspace = true

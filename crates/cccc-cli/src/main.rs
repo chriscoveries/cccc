@@ -31,6 +31,8 @@ use commands::common::{call, print};
 use serde_json::json;
 use std::io::IsTerminal;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> Result<()> {
