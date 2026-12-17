@@ -96,6 +96,240 @@ pub(crate) struct SourceRevision {
     pub(crate) modified: Option<SystemTime>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EventLocation {
+    pub(crate) source: u32,
+    /// Byte start in the decoded stream for gzip, physical bytes otherwise.
+    pub(crate) offset: u64,
+    /// Byte length of the stored line (including trailing newline if present).
+    pub(crate) len: u32,
+}
+
+impl EventLocation {
+    pub(crate) fn new(source: usize, offset: u64, end: u64) -> io::Result<Self> {
+        let source = u32::try_from(source).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "ledger source count overflow")
+        })?;
+        let length = end
+            .checked_sub(offset)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid ledger range"))?;
+        let len = u32::try_from(length).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "ledger event exceeds 4 GiB")
+        })?;
+        Ok(Self {
+            source,
+            offset,
+            len,
+        })
+    }
+
+    pub(crate) fn end(self) -> u64 {
+        self.offset.saturating_add(u64::from(self.len))
+    }
+}
+
+impl Ord for EventLocation {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.source, self.offset, self.len).cmp(&(other.source, other.offset, other.len))
+    }
+}
+
+impl PartialOrd for EventLocation {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+pub(crate) struct IndexedEventRef<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) kind: &'a str,
+    pub(crate) group_id: &'a str,
+    pub(crate) by: &'a str,
+    pub(crate) client_id: Option<&'a str>,
+    pub(crate) src_group_id: Option<&'a str>,
+    pub(crate) src_event_id: Option<&'a str>,
+    pub(crate) actor_id: Option<&'a str>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawIndexedEvent<'a> {
+    #[serde(default)]
+    #[allow(dead_code)]
+    v: u8,
+    #[serde(default, borrow)]
+    id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    #[allow(dead_code)]
+    ts: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    kind: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    group_id: std::borrow::Cow<'a, str>,
+    #[serde(default, borrow)]
+    #[allow(dead_code)]
+    scope_key: std::borrow::Cow<'a, str>,
+    #[serde(default, borrow)]
+    by: std::borrow::Cow<'a, str>,
+    #[serde(default)]
+    data: RawIndexedEventData,
+}
+
+#[derive(Default)]
+struct RawIndexedEventData {
+    client_id: Option<String>,
+    src_group_id: Option<String>,
+    src_event_id: Option<String>,
+    actor_id: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for RawIndexedEventData {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = RawIndexedEventData;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut data = RawIndexedEventData::default();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "client_id" => data.client_id = map.next_value::<OptionalJsonString>()?.0,
+                        "src_group_id" => {
+                            data.src_group_id = map.next_value::<OptionalJsonString>()?.0;
+                        }
+                        "src_event_id" => {
+                            data.src_event_id = map.next_value::<OptionalJsonString>()?.0;
+                        }
+                        "actor" => data.actor_id = map.next_value::<OptionalActorId>()?.0,
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(data)
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+struct OptionalJsonString(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for OptionalJsonString {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = OptionalJsonString;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(OptionalJsonString(Some(value.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(OptionalJsonString(Some(value)))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptionalJsonString(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptionalJsonString(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                Ok(OptionalJsonString(None))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+struct OptionalActorId(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for OptionalActorId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = OptionalActorId;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptionalActorId(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptionalActorId(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptionalActorId(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptionalActorId(None))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptionalActorId(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptionalActorId(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptionalActorId(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptionalActorId(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut actor_id = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key.as_ref() == "id" {
+                        actor_id = map.next_value::<OptionalJsonString>()?.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(OptionalActorId(actor_id))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct LedgerFollower {
     initialized: bool,
@@ -341,9 +575,10 @@ fn append_locked(file: &mut File, encoded: &[u8]) -> io::Result<()> {
 #[track_caller]
 pub fn read_all(path: &Path) -> io::Result<Vec<Event>> {
     note_index_query("read_all");
-    crate::ledger_index::inspect(path, |events, _| events.to_vec())
+    crate::ledger_index::read_all(path)
 }
 
+#[allow(dead_code)]
 pub(crate) fn read_all_uncached(path: &Path) -> io::Result<Vec<Event>> {
     let group_id = ledger_group_id(path);
     let mut events = Vec::new();
@@ -351,6 +586,360 @@ pub(crate) fn read_all_uncached(path: &Path) -> io::Result<Vec<Event>> {
         events.extend(read_source(&source, &group_id)?);
     }
     Ok(events)
+}
+
+const LEDGER_READ_BUF_BYTES: usize = 64 * 1024;
+
+pub(crate) fn visit_sources_metadata(
+    path: &Path,
+    sources: &[SourceRevision],
+    mut visit: impl FnMut(&IndexedEventRef<'_>, EventLocation),
+) -> io::Result<()> {
+    let group_id = ledger_group_id(path);
+    for (source_index, revision) in sources.iter().enumerate() {
+        visit_source_lines(&revision.path, source_index, |raw, line_no, location| {
+            if let Some(event) =
+                decode_line::<RawIndexedEvent<'_>>(raw, &revision.path, line_no, &group_id)
+            {
+                let fallback_id = event.id.is_none().then(|| synthetic_event_id(location));
+                let meta = IndexedEventRef {
+                    id: event
+                        .id
+                        .as_deref()
+                        .or(fallback_id.as_deref())
+                        .unwrap_or_default(),
+                    kind: event.kind.as_ref(),
+                    group_id: event.group_id.as_ref(),
+                    by: event.by.as_ref(),
+                    client_id: event.data.client_id.as_deref(),
+                    src_group_id: event.data.src_group_id.as_deref(),
+                    src_event_id: event.data.src_event_id.as_deref(),
+                    actor_id: event.data.actor_id.as_deref(),
+                };
+                visit(&meta, location);
+            }
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn visit_sources_with_locations(
+    path: &Path,
+    sources: &[SourceRevision],
+    mut visit: impl FnMut(Event, EventLocation),
+) -> io::Result<()> {
+    let group_id = ledger_group_id(path);
+    for (source_index, revision) in sources.iter().enumerate() {
+        visit_source_lines(&revision.path, source_index, |raw, line_no, location| {
+            if let Some(event) =
+                decode_line::<RawStoredEvent>(raw, &revision.path, line_no, &group_id)
+            {
+                visit(event.into_event(location), location);
+            }
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn read_events_at_locations(
+    sources: &[SourceRevision],
+    locations: &[EventLocation],
+) -> io::Result<Vec<Event>> {
+    if locations.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ordered: Vec<(usize, EventLocation)> = locations.iter().copied().enumerate().collect();
+    ordered.sort_unstable_by_key(|(_, location)| *location);
+    let mut result: Vec<Option<Event>> = vec![None; locations.len()];
+    let mut start = 0;
+    while start < ordered.len() {
+        let source = ordered[start].1.source;
+        let mut end = start + 1;
+        while end < ordered.len() && ordered[end].1.source == source {
+            end += 1;
+        }
+        let source_path = &sources
+            .get(source as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing ledger source"))?
+            .path;
+        read_source_locations(source_path, &ordered[start..end], &mut result)?;
+        start = end;
+    }
+    result
+        .into_iter()
+        .map(|event| {
+            event.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing ledger event"))
+        })
+        .collect()
+}
+
+pub(crate) fn stream_source_locations<T>(
+    path: &Path,
+    base_position: usize,
+    locations: &[EventLocation],
+    mut on_event: impl FnMut(usize, Event) -> ControlFlow<T>,
+) -> io::Result<Option<T>> {
+    if locations.is_empty() {
+        return Ok(None);
+    }
+    if is_gzip(path) {
+        let mut decoder = GzDecoder::new(File::open(path)?);
+        let mut cursor = 0_u64;
+        let mut buf = Vec::new();
+        for (offset_index, &location) in locations.iter().enumerate() {
+            let skip = location.offset.checked_sub(cursor).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "overlapping ledger locations")
+            })?;
+            if skip > 0
+                && io::copy(&mut Read::by_ref(&mut decoder).take(skip), &mut io::sink())? != skip
+            {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let event = read_event_slice(&mut decoder, location, &mut buf)?;
+            cursor = location.end();
+            if let ControlFlow::Break(done) = on_event(base_position + offset_index, event) {
+                return Ok(Some(done));
+            }
+        }
+        return Ok(None);
+    }
+    let file = File::open(path)?;
+    FileExt::lock_shared(&file)?;
+    let mut outcome = None;
+    let read_result = (|| -> io::Result<()> {
+        let mut reader = BufReader::with_capacity(LEDGER_READ_BUF_BYTES, &file);
+        let mut cursor = 0_u64;
+        let mut buf = Vec::new();
+        for (offset_index, &location) in locations.iter().enumerate() {
+            if location.offset != cursor {
+                reader.seek(SeekFrom::Start(location.offset))?;
+            }
+            let event = read_event_slice(&mut reader, location, &mut buf)?;
+            cursor = location.end();
+            if let ControlFlow::Break(done) = on_event(base_position + offset_index, event) {
+                outcome = Some(done);
+                break;
+            }
+        }
+        Ok(())
+    })();
+    let unlock = FileExt::unlock(&file);
+    read_result.and(unlock)?;
+    Ok(outcome)
+}
+
+const FALLBACK_EVENT_TS: &str = "1970-01-01T00:00:00Z";
+
+fn synthetic_event_id(location: EventLocation) -> String {
+    format!("line-{}-{}-{}", location.source, location.offset, location.len)
+}
+
+const fn default_event_version() -> u8 {
+    1
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStoredEvent {
+    #[serde(default = "default_event_version")]
+    v: u8,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    ts: Option<String>,
+    kind: String,
+    group_id: String,
+    #[serde(default)]
+    scope_key: String,
+    #[serde(default)]
+    by: String,
+    #[serde(default)]
+    data: serde_json::Map<String, Value>,
+}
+
+impl RawStoredEvent {
+    fn into_event(self, location: EventLocation) -> Event {
+        Event {
+            v: self.v,
+            id: self.id.unwrap_or_else(|| synthetic_event_id(location)),
+            ts: self.ts.unwrap_or_else(|| FALLBACK_EVENT_TS.to_owned()),
+            kind: self.kind,
+            group_id: self.group_id,
+            scope_key: self.scope_key,
+            by: self.by,
+            data: self.data,
+        }
+    }
+}
+
+fn visit_source_lines(
+    path: &Path,
+    source_index: usize,
+    mut on_line: impl FnMut(&[u8], usize, EventLocation),
+) -> io::Result<()> {
+    if is_gzip(path) {
+        let reader = BufReader::with_capacity(
+            LEDGER_READ_BUF_BYTES,
+            GzDecoder::new(File::open(path)?),
+        );
+        return scan_lines(reader, source_index, false, &mut on_line);
+    }
+    let mut file = File::open(path)?;
+    FileExt::lock_shared(&file)?;
+    file.seek(SeekFrom::Start(0))?;
+    let result = scan_lines(
+        BufReader::with_capacity(LEDGER_READ_BUF_BYTES, &file),
+        source_index,
+        true,
+        &mut on_line,
+    );
+    let unlock = FileExt::unlock(&file);
+    result.and(unlock)
+}
+
+fn scan_lines(
+    mut reader: impl BufRead,
+    source_index: usize,
+    stop_on_partial_tail: bool,
+    on_line: &mut impl FnMut(&[u8], usize, EventLocation),
+) -> io::Result<()> {
+    let mut line = Vec::new();
+    let mut offset = 0_u64;
+    let mut line_no = 0_usize;
+    loop {
+        let read = reader.read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        line_no += 1;
+        let terminated = line.last() == Some(&b'\n');
+        let raw = trim_ascii(&line);
+        if stop_on_partial_tail
+            && !terminated
+            && !raw.is_empty()
+            && serde_json::from_slice::<Value>(raw).is_err()
+        {
+            break;
+        }
+        let end = offset + read as u64;
+        if !raw.is_empty() {
+            let location = EventLocation::new(source_index, offset, end)?;
+            on_line(raw, line_no, location);
+        }
+        offset = end;
+        line.clear();
+    }
+    Ok(())
+}
+
+fn decode_line<'a, T: serde::Deserialize<'a>>(
+    raw: &'a [u8],
+    source: &Path,
+    line_no: usize,
+    group_id: &str,
+) -> Option<T> {
+    match serde_json::from_slice(raw) {
+        Ok(event) => Some(event),
+        Err(error) => {
+            tracing::warn!(
+                group_id,
+                diagnostic_code = "invalid_data",
+                diagnostic_action = "ledger_decode",
+                source = %source.display(),
+                line = line_no,
+                %error,
+                "skipping invalid ledger event"
+            );
+            None
+        }
+    }
+}
+
+fn read_source_locations(
+    path: &Path,
+    ordered: &[(usize, EventLocation)],
+    result: &mut [Option<Event>],
+) -> io::Result<()> {
+    if is_gzip(path) {
+        let mut decoder = GzDecoder::new(File::open(path)?);
+        let mut cursor = 0_u64;
+        let mut buf = Vec::new();
+        let mut previous: Option<(EventLocation, usize)> = None;
+        for &(slot, location) in ordered {
+            if let Some((last, prev_slot)) = previous
+                && last == location
+            {
+                result[slot] = result[prev_slot].clone();
+                continue;
+            }
+            let skip = location.offset.checked_sub(cursor).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "overlapping ledger locations")
+            })?;
+            if skip > 0
+                && io::copy(&mut Read::by_ref(&mut decoder).take(skip), &mut io::sink())? != skip
+            {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let event = read_event_slice(&mut decoder, location, &mut buf)?;
+            cursor = location.end();
+            result[slot] = Some(event);
+            previous = Some((location, slot));
+        }
+        return Ok(());
+    }
+    let mut file = File::open(path)?;
+    FileExt::lock_shared(&file)?;
+    let read_result = (|| -> io::Result<()> {
+        let mut buf = Vec::new();
+        let mut previous: Option<(EventLocation, usize)> = None;
+        if ordered.len() <= 2 {
+            for &(slot, location) in ordered {
+                if let Some((last, prev_slot)) = previous
+                    && last == location
+                {
+                    result[slot] = result[prev_slot].clone();
+                    continue;
+                }
+                file.seek(SeekFrom::Start(location.offset))?;
+                let event = read_event_slice(&mut file, location, &mut buf)?;
+                result[slot] = Some(event);
+                previous = Some((location, slot));
+            }
+        } else {
+            let mut reader = BufReader::with_capacity(LEDGER_READ_BUF_BYTES, &file);
+            let mut cursor = 0_u64;
+            for &(slot, location) in ordered {
+                if let Some((last, prev_slot)) = previous
+                    && last == location
+                {
+                    result[slot] = result[prev_slot].clone();
+                    continue;
+                }
+                if location.offset != cursor {
+                    reader.seek(SeekFrom::Start(location.offset))?;
+                }
+                let event = read_event_slice(&mut reader, location, &mut buf)?;
+                cursor = location.end();
+                result[slot] = Some(event);
+                previous = Some((location, slot));
+            }
+        }
+        Ok(())
+    })();
+    let unlock = FileExt::unlock(&file);
+    read_result.and(unlock)
+}
+
+fn read_event_slice(
+    reader: &mut impl Read,
+    location: EventLocation,
+    buf: &mut Vec<u8>,
+) -> io::Result<Event> {
+    let length = usize::try_from(location.len).map_err(io::Error::other)?;
+    buf.resize(length, 0);
+    reader.read_exact(buf)?;
+    let raw: RawStoredEvent = serde_json::from_slice(trim_ascii(buf)).map_err(io::Error::other)?;
+    Ok(raw.into_event(location))
 }
 
 /// Visit canonical records for maintenance without retaining a query index.
@@ -639,17 +1228,7 @@ pub fn events_after(path: &Path, event_id: &str, limit: usize) -> io::Result<Vec
         return Ok(Vec::new());
     }
     note_index_query("events_after");
-    crate::ledger_index::inspect(path, |events, positions| {
-        let Some(index) = positions.get(event_id).copied() else {
-            return Vec::new();
-        };
-        events
-            .iter()
-            .skip(index.saturating_add(1))
-            .take(limit)
-            .cloned()
-            .collect()
-    })
+    crate::ledger_index::events_after(path, event_id, limit)
 }
 
 /// Compute a projection without cloning the full history. The callback holds
@@ -675,6 +1254,82 @@ pub fn inspect_status<T>(
 ) -> io::Result<T> {
     note_index_query("inspect_status");
     crate::ledger_index::inspect_status(path, inspect)
+}
+
+#[track_caller]
+pub fn inspect_positions<T>(
+    path: &Path,
+    inspect: impl FnOnce(&std::collections::HashMap<String, usize>) -> T,
+) -> io::Result<T> {
+    note_index_query("inspect_positions");
+    crate::ledger_index::inspect_positions(path, inspect)
+}
+
+#[track_caller]
+pub fn inspect_status_metadata<T>(
+    path: &Path,
+    inspect: impl FnOnce(
+        &std::collections::HashMap<String, usize>,
+        &std::collections::HashMap<String, usize>,
+    ) -> T,
+) -> io::Result<T> {
+    note_index_query("inspect_status_metadata");
+    crate::ledger_index::inspect_status_metadata(path, inspect)
+}
+
+#[track_caller]
+pub fn inspect_event_status<T>(
+    path: &Path,
+    event_id: &str,
+    inspect: impl FnOnce(
+        Option<&Event>,
+        &std::collections::HashMap<String, usize>,
+        &std::collections::HashMap<String, usize>,
+    ) -> T,
+) -> io::Result<T> {
+    note_index_query("inspect_event_status");
+    crate::ledger_index::inspect_event_status(path, event_id, inspect)
+}
+
+#[track_caller]
+pub fn visit_events<T>(
+    path: &Path,
+    visit: impl FnMut(usize, &Event, &std::collections::HashMap<String, usize>) -> ControlFlow<T>,
+) -> io::Result<Option<T>> {
+    note_index_query("visit_events");
+    crate::ledger_index::visit_events(path, visit)
+}
+
+#[track_caller]
+pub fn visit_status<T>(
+    path: &Path,
+    visit: impl FnMut(
+        usize,
+        &Event,
+        &std::collections::HashMap<String, usize>,
+        &std::collections::HashMap<String, usize>,
+    ) -> ControlFlow<T>,
+) -> io::Result<Option<T>> {
+    note_index_query("visit_status");
+    crate::ledger_index::visit_status(path, visit)
+}
+
+#[track_caller]
+pub fn fold_status<T>(
+    path: &Path,
+    visit: impl FnMut(
+        usize,
+        &Event,
+        &std::collections::HashMap<String, usize>,
+        &std::collections::HashMap<String, usize>,
+    ),
+    finish: impl FnOnce(
+        &std::collections::HashMap<String, usize>,
+        &std::collections::HashMap<String, usize>,
+    ) -> T,
+) -> io::Result<T> {
+    note_index_query("fold_status");
+    crate::ledger_index::fold_status(path, visit, finish)
 }
 
 #[track_caller]
