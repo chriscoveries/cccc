@@ -66,21 +66,44 @@ pub(crate) fn loopback_script_write(state: &AppState, request: &Request) -> bool
 }
 
 fn forwarded_client_is_remote(headers: &axum::http::HeaderMap) -> bool {
-    let mut values = ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"]
-        .into_iter()
-        .filter_map(|name| headers.get(name))
-        .filter_map(|value| value.to_str().ok())
-        .filter_map(|value| value.split(',').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    if let Some(value) = crate::request_origin::forwarded_parameter(headers, "for") {
-        values.push(value);
+    for name in ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"] {
+        for header_value in headers.get_all(name) {
+            let Ok(raw) = header_value.to_str() else {
+                return true;
+            };
+            for entry in raw.split(',') {
+                let value = entry.trim();
+                if !value.is_empty() && !forwarded_address_is_loopback(value) {
+                    return true;
+                }
+            }
+        }
     }
-    values
-        .iter()
-        .any(|value| !forwarded_address_is_loopback(value))
+    for header_value in headers.get_all("forwarded") {
+        let Ok(raw) = header_value.to_str() else {
+            return true;
+        };
+        for element in raw.split(',') {
+            for part in element.split(';') {
+                let Some((key, raw_value)) = part.split_once('=') else {
+                    continue;
+                };
+                if !key.trim().eq_ignore_ascii_case("for") {
+                    continue;
+                }
+                let value = raw_value.trim();
+                let value = value
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'))
+                    .unwrap_or(value)
+                    .trim();
+                if !value.is_empty() && !forwarded_address_is_loopback(value) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn forwarded_address_is_loopback(value: &str) -> bool {
@@ -175,6 +198,49 @@ mod tests {
             &state,
             &request(Method::POST, Some("https://evil.example"))
         ));
+    }
+
+    #[test]
+    fn spoofed_leading_loopback_proxy_headers_do_not_bypass_remote_check() {
+        for (name, value) in [
+            ("x-forwarded-for", "127.0.0.1, 203.0.113.10"),
+            (
+                "forwarded",
+                "for=127.0.0.1, for=203.0.113.10;proto=http;host=127.0.0.1:8848",
+            ),
+        ] {
+            let request = Request::builder()
+                .uri("/api/v1/groups")
+                .header(header::HOST, "127.0.0.1:8848")
+                .header(name, value)
+                .body(Body::empty())
+                .expect("request");
+            assert!(!allowed_with_proxy(&request, true, true), "{name}");
+            assert!(!allowed_with_proxy(&request, false, true), "{name}");
+        }
+
+        for (name, first, second) in [
+            ("x-forwarded-for", "127.0.0.1", "203.0.113.10"),
+            ("forwarded", "for=127.0.0.1", "for=203.0.113.10"),
+        ] {
+            let request = Request::builder()
+                .uri("/api/v1/groups")
+                .header(header::HOST, "127.0.0.1:8848")
+                .header(name, first)
+                .header(name, second)
+                .body(Body::empty())
+                .expect("request");
+            assert!(!allowed_with_proxy(&request, true, true), "{name}");
+            assert!(!allowed_with_proxy(&request, false, true), "{name}");
+        }
+
+        let loopback_chain = Request::builder()
+            .uri("/api/v1/groups")
+            .header(header::HOST, "127.0.0.1:8848")
+            .header("x-forwarded-for", "127.0.0.1, ::1")
+            .body(Body::empty())
+            .expect("request");
+        assert!(allowed_with_proxy(&loopback_chain, true, true));
     }
 
     #[test]
