@@ -29,7 +29,7 @@ fn merge_set_cookie_values<'a>(
             .map_err(|error| Error::InvalidCredential(error.to_string()))?;
         let parsed = Cookie::parse(raw.to_owned())
             .map_err(|error| Error::InvalidCredential(error.to_string()))?;
-        let domain = parsed.domain().unwrap_or(host).to_owned();
+        let domain = normalized_cookie_domain(&parsed, host);
         let path = parsed.path().unwrap_or("/").to_owned();
         if parsed.max_age().is_some_and(|age| age.whole_seconds() <= 0) {
             cookies.retain(|value| !matches_cookie(value, &parsed, &domain, &path));
@@ -55,11 +55,28 @@ fn merge_set_cookie_values<'a>(
     Ok(())
 }
 
+fn normalized_cookie_domain(parsed: &Cookie<'_>, host: &str) -> String {
+    if let Some(raw_domain) = parsed.domain() {
+        let trimmed = raw_domain
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            return format!(".{trimmed}");
+        }
+    }
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
 fn matches_cookie(value: &Value, parsed: &Cookie<'_>, domain: &str, path: &str) -> bool {
     value["name"] == parsed.name()
-        && value["domain"]
-            .as_str()
-            .is_some_and(|value| value.trim_start_matches('.') == domain.trim_start_matches('.'))
+        && value["domain"].as_str().is_some_and(|existing| {
+            existing
+                .trim()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(domain)
+        })
         && value["path"].as_str().unwrap_or("/") == path
 }
 
@@ -117,5 +134,47 @@ mod tests {
         let cookies = state["cookies"].as_array().expect("cookie array");
         assert_eq!(cookies.len(), 3);
         assert_eq!(cookies[2]["domain"], "notebooklm.google.com");
+    }
+
+    #[test]
+    fn normalizes_explicit_domain_attribute_for_subdomains() {
+        let mut state = json!({"cookies": []});
+        let first = HeaderValue::from_static(
+            "__Secure-1PSIDTS=v1; Domain=Google.com; Path=/; Secure; HttpOnly",
+        );
+        merge_set_cookie_values(&mut state, "notebook.google.com", [&first])
+            .expect("merge rotated cookie");
+        assert_eq!(state["cookies"][0]["domain"], ".google.com");
+        assert_eq!(
+            crate::auth::optional_cookie_header(&state.to_string(), "notebook.google.com", "/")
+                .expect("cookie header"),
+            Some("__Secure-1PSIDTS=v1".into())
+        );
+
+        let second = HeaderValue::from_static(
+            "__Secure-1PSIDTS=v2; Domain=google.com.; Path=/; Secure; HttpOnly",
+        );
+        merge_set_cookie_values(&mut state, "notebook.google.com", [&second])
+            .expect("update rotated cookie");
+        let cookies = state["cookies"].as_array().expect("cookie array");
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(cookies[0]["value"], "v2");
+        assert_eq!(cookies[0]["domain"], ".google.com");
+    }
+
+    #[test]
+    fn keeps_host_only_and_domain_cookies_for_same_host_separate() {
+        let mut state = json!({"cookies":[
+            {"name":"SID","value":"domain","domain":".notebook.google.com","path":"/"}
+        ]});
+        let header = HeaderValue::from_static("SID=host; Path=/");
+        merge_set_cookie_values(&mut state, "notebook.google.com", [&header])
+            .expect("merge host-only cookie");
+        let cookies = state["cookies"].as_array().expect("cookie array");
+        assert_eq!(cookies.len(), 2);
+        assert_eq!(cookies[0]["value"], "domain");
+        assert_eq!(cookies[0]["domain"], ".notebook.google.com");
+        assert_eq!(cookies[1]["value"], "host");
+        assert_eq!(cookies[1]["domain"], "notebook.google.com");
     }
 }
