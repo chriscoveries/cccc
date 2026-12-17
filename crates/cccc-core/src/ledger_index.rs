@@ -1,109 +1,493 @@
 use cccc_contracts::Event;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::ops::ControlFlow;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
-use crate::ledger::{SourceRevision, read_all_uncached, revisions};
+use crate::ledger::{
+    EventLocation, IndexedEventRef, SourceRevision, read_events_at_locations, revisions,
+    stream_source_locations, visit_sources_metadata, visit_sources_with_locations,
+};
 
 mod cache;
 mod queries;
-pub(crate) use queries::{find_event, find_idempotent, find_relay, inspect, inspect_status};
+pub(crate) use queries::{
+    events_after, find_event, find_idempotent, find_relay, inspect, inspect_event_status,
+    inspect_positions, inspect_status, inspect_status_metadata, read_all, visit_events,
+    visit_status,
+};
 
-type ClientKey = (String, String, String);
+type ClientKey = (Box<str>, Box<str>, Box<str>);
+type RelayEntry = (u32, u8);
+
+/// Maximum parsed events retained in memory per ledger index.
+pub const DEFAULT_MAX_RETAINED_EVENTS: usize = 4_096;
+const DEFAULT_MAX_RETAINED_EVENT_BYTES: u64 = 16 * 1024 * 1024;
+
+struct CachedEvent {
+    event: Event,
+    bytes: u64,
+    stamp: u64,
+}
+
+struct EventCache {
+    entries: HashMap<usize, CachedEvent>,
+    order: BTreeMap<u64, usize>,
+    bytes: u64,
+    clock: u64,
+    max_events: usize,
+    max_bytes: u64,
+}
+
+impl Default for EventCache {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_MAX_RETAINED_EVENTS,
+            DEFAULT_MAX_RETAINED_EVENT_BYTES,
+        )
+    }
+}
+
+impl EventCache {
+    fn new(max_events: usize, max_bytes: u64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+            bytes: 0,
+            clock: 0,
+            max_events,
+            max_bytes,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn contains(&self, position: usize) -> bool {
+        self.entries.contains_key(&position)
+    }
+
+    fn peek(&self, position: usize) -> Option<&Event> {
+        self.entries.get(&position).map(|cached| &cached.event)
+    }
+
+    fn get(&mut self, position: usize) -> Option<Event> {
+        let cached = self.entries.get_mut(&position)?;
+        self.order.remove(&cached.stamp);
+        self.clock = self.clock.wrapping_add(1);
+        cached.stamp = self.clock;
+        self.order.insert(cached.stamp, position);
+        Some(cached.event.clone())
+    }
+
+    fn remove(&mut self, position: usize) {
+        if let Some(removed) = self.entries.remove(&position) {
+            self.order.remove(&removed.stamp);
+            self.bytes = self.bytes.saturating_sub(removed.bytes);
+        }
+    }
+
+    fn insert(&mut self, position: usize, event: Event, bytes: u64) {
+        self.remove(position);
+        if self.max_events == 0 || bytes > self.max_bytes {
+            return;
+        }
+        while self.entries.len() >= self.max_events
+            || self.bytes.saturating_add(bytes) > self.max_bytes
+        {
+            let Some((_, oldest_position)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest_position) {
+                self.bytes = self.bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        self.order.insert(stamp, position);
+        self.entries.insert(
+            position,
+            CachedEvent {
+                event,
+                bytes,
+                stamp,
+            },
+        );
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+}
 
 #[derive(Default)]
 struct LedgerIndex {
     revisions: Vec<SourceRevision>,
-    events: Vec<Event>,
+    locations: Vec<EventLocation>,
+    events: Mutex<EventCache>,
     positions: HashMap<String, usize>,
-    client_ids: HashMap<ClientKey, usize>,
-    relays: HashMap<String, usize>,
+    client_ids: HashMap<ClientKey, u32>,
+    relays: HashMap<Box<str>, RelayEntry>,
     actor_generations: HashMap<String, usize>,
-    estimated_bytes: u64,
+    index_bytes: u64,
 }
 
 impl LedgerIndex {
     fn rebuild(path: &Path, revisions: Vec<SourceRevision>) -> io::Result<Self> {
-        let events = read_all_uncached(path)?;
+        Self::rebuild_with_limits(
+            path,
+            revisions,
+            DEFAULT_MAX_RETAINED_EVENTS,
+            DEFAULT_MAX_RETAINED_EVENT_BYTES,
+        )
+    }
+
+    fn rebuild_with_limits(
+        path: &Path,
+        revisions: Vec<SourceRevision>,
+        max_events: usize,
+        max_bytes: u64,
+    ) -> io::Result<Self> {
         let mut index = Self {
             revisions,
-            events,
+            events: Mutex::new(EventCache::new(max_events, max_bytes)),
             ..Self::default()
         };
-        index.reindex();
-        index.estimated_bytes = estimate_events_bytes(&index.events);
+        let sources = index.revisions.clone();
+        visit_sources_metadata(path, &sources, |meta, location| {
+            index.index_event_ref(meta, location);
+        })?;
         Ok(index)
     }
 
-    fn reindex(&mut self) {
-        self.positions.clear();
-        self.client_ids.clear();
-        self.relays.clear();
-        self.actor_generations.clear();
-        for (position, event) in self.events.iter().enumerate() {
-            self.positions.insert(event.id.clone(), position);
-            if let Some(client_id) = event
-                .data
-                .get("client_id")
-                .and_then(serde_json::Value::as_str)
-            {
-                self.client_ids.insert(
-                    (event.kind.clone(), event.by.clone(), client_id.to_owned()),
-                    position,
-                );
-            }
-            index_relay(&mut self.relays, &self.events, event, position);
-            index_actor_generation(event, position, &mut self.actor_generations);
-        }
+    fn rebuild_returning_events(
+        path: &Path,
+        revisions: Vec<SourceRevision>,
+    ) -> io::Result<(Self, Vec<Event>)> {
+        let mut index = Self {
+            revisions,
+            events: Mutex::new(EventCache::default()),
+            ..Self::default()
+        };
+        let sources = index.revisions.clone();
+        let mut all_events = Vec::new();
+        visit_sources_with_locations(path, &sources, |event, location| {
+            index.index_event_metadata(&event, location);
+            all_events.push(event);
+        })?;
+        Ok((index, all_events))
     }
 
-    fn push(&mut self, event: Event, next_revisions: Vec<SourceRevision>) {
-        let position = self.events.len();
-        self.positions.insert(event.id.clone(), position);
-        if let Some(client_id) = event
+    fn len(&self) -> usize {
+        self.locations.len()
+    }
+
+    fn index_event_ref(&mut self, meta: &IndexedEventRef<'_>, location: EventLocation) -> usize {
+        let position = self.locations.len();
+        self.locations.push(location);
+        let mut overhead = std::mem::size_of::<EventLocation>() as u64;
+        let id = meta.id.to_owned();
+        let id_cap = id.capacity() as u64;
+        if self.positions.insert(id, position).is_none() {
+            overhead = overhead
+                .saturating_add(id_cap)
+                .saturating_add(std::mem::size_of::<(String, usize)>() as u64);
+        }
+        let compact_pos = u32::try_from(position).unwrap_or(u32::MAX);
+        if let Some(client_id) = meta.client_id {
+            let key: ClientKey = (
+                meta.kind.to_owned().into_boxed_str(),
+                meta.by.to_owned().into_boxed_str(),
+                client_id.to_owned().into_boxed_str(),
+            );
+            let key_bytes = (key.0.len() + key.1.len() + key.2.len()) as u64;
+            if self.client_ids.insert(key, compact_pos).is_none() {
+                overhead = overhead
+                    .saturating_add(key_bytes)
+                    .saturating_add(std::mem::size_of::<(ClientKey, u32)>() as u64);
+            }
+        }
+        if let Some(relay_bytes) = index_relay(&mut self.relays, meta, compact_pos) {
+            overhead = overhead.saturating_add(relay_bytes);
+        }
+        if let Some(actor_bytes) =
+            index_actor_generation(meta, position, &mut self.actor_generations)
+        {
+            overhead = overhead.saturating_add(actor_bytes);
+        }
+        self.index_bytes = self.index_bytes.saturating_add(overhead);
+        position
+    }
+
+    fn index_event_metadata(&mut self, event: &Event, location: EventLocation) -> usize {
+        let meta = event_metadata_ref(event);
+        self.index_event_ref(&meta, location)
+    }
+
+    fn push(&mut self, event: Event, location: EventLocation, next_revisions: Vec<SourceRevision>) {
+        let position = self.index_event_metadata(&event, location);
+        let event_bytes = estimate_event_bytes(&event);
+        self.events
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(position, event, event_bytes);
+        self.revisions = next_revisions;
+    }
+
+    fn estimated_bytes(&self) -> u64 {
+        let retained = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bytes();
+        self.index_bytes.saturating_add(retained)
+    }
+
+    fn cache_weight(&self) -> u64 {
+        self.revisions
+            .iter()
+            .map(|revision| revision.len)
+            .sum::<u64>()
+            .max(self.estimated_bytes())
+    }
+
+    fn peek_cached(&self, position: usize) -> Option<Event> {
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peek(position)
+            .cloned()
+    }
+
+    fn get_cached_positions(&self, positions: &[usize], touch: bool) -> Option<Vec<Event>> {
+        let mut cache = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut result = Vec::with_capacity(positions.len());
+        for &position in positions {
+            let event = if touch {
+                cache.get(position)?
+            } else {
+                cache.peek(position)?.clone()
+            };
+            result.push(event);
+        }
+        Some(result)
+    }
+
+    fn load_positions_locked(
+        &self,
+        positions: &[usize],
+        cache_misses: bool,
+    ) -> io::Result<Vec<Event>> {
+        let mut resolved: Vec<Option<Event>> = vec![None; positions.len()];
+        let mut missing: Vec<(usize, usize, EventLocation)> = Vec::new();
+        {
+            let mut cache = self
+                .events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (slot, &position) in positions.iter().enumerate() {
+                let cached = if cache_misses {
+                    cache.get(position)
+                } else {
+                    cache.peek(position).cloned()
+                };
+                if let Some(event) = cached {
+                    resolved[slot] = Some(event);
+                } else if let Some(&location) = self.locations.get(position) {
+                    missing.push((slot, position, location));
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let locations: Vec<EventLocation> = missing.iter().map(|&(_, _, loc)| loc).collect();
+            let loaded = read_events_at_locations(&self.revisions, &locations)?;
+            if cache_misses {
+                let mut cache = self
+                    .events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for ((slot, position, _), event) in missing.into_iter().zip(loaded) {
+                    let bytes = estimate_event_bytes(&event);
+                    cache.insert(position, event.clone(), bytes);
+                    resolved[slot] = Some(event);
+                }
+            } else {
+                for ((slot, _, _), event) in missing.into_iter().zip(loaded) {
+                    resolved[slot] = Some(event);
+                }
+            }
+        }
+        Ok(resolved.into_iter().flatten().collect())
+    }
+
+    fn load_all_events_locked(&self) -> io::Result<Vec<Event>> {
+        let mut events = Vec::with_capacity(self.locations.len());
+        let cache_empty = self.retained_event_count() == 0;
+        let mut pos = 0;
+        while pos < self.locations.len() {
+            if !cache_empty && let Some(event) = self.peek_cached(pos) {
+                events.push(event);
+                pos += 1;
+                continue;
+            }
+            let run_start = pos;
+            let source = self.locations[pos].source;
+            if cache_empty {
+                while pos < self.locations.len() && self.locations[pos].source == source {
+                    pos += 1;
+                }
+            } else {
+                let cache = self
+                    .events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while pos < self.locations.len()
+                    && self.locations[pos].source == source
+                    && !cache.contains(pos)
+                {
+                    pos += 1;
+                }
+            }
+            let source_path = &self
+                .revisions
+                .get(source as usize)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing ledger source"))?
+                .path;
+            stream_source_locations(
+                source_path,
+                run_start,
+                &self.locations[run_start..pos],
+                |_, event| {
+                    events.push(event);
+                    ControlFlow::<()>::Continue(())
+                },
+            )?;
+        }
+        Ok(events)
+    }
+
+    fn visit_events_locked<T>(
+        &self,
+        mut visit: impl FnMut(usize, &Event) -> ControlFlow<T>,
+    ) -> io::Result<Option<T>> {
+        let cache_empty = self.retained_event_count() == 0;
+        let mut pos = 0;
+        while pos < self.locations.len() {
+            if !cache_empty && let Some(event) = self.peek_cached(pos) {
+                if let ControlFlow::Break(done) = visit(pos, &event) {
+                    return Ok(Some(done));
+                }
+                pos += 1;
+                continue;
+            }
+            let run_start = pos;
+            let source = self.locations[pos].source;
+            if cache_empty {
+                while pos < self.locations.len() && self.locations[pos].source == source {
+                    pos += 1;
+                }
+            } else {
+                let cache = self
+                    .events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while pos < self.locations.len()
+                    && self.locations[pos].source == source
+                    && !cache.contains(pos)
+                {
+                    pos += 1;
+                }
+            }
+            let source_path = &self
+                .revisions
+                .get(source as usize)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing ledger source"))?
+                .path;
+            if let Some(done) = stream_source_locations(
+                source_path,
+                run_start,
+                &self.locations[run_start..pos],
+                |position, event| visit(position, &event),
+            )? {
+                return Ok(Some(done));
+            }
+        }
+        Ok(None)
+    }
+
+    fn retained_event_count(&self) -> usize {
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    #[cfg(test)]
+    fn retained_event_bytes(&self) -> u64 {
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bytes()
+    }
+}
+
+fn event_metadata_ref(event: &Event) -> IndexedEventRef<'_> {
+    IndexedEventRef {
+        id: &event.id,
+        kind: &event.kind,
+        group_id: &event.group_id,
+        by: &event.by,
+        client_id: event
             .data
             .get("client_id")
-            .and_then(serde_json::Value::as_str)
-        {
-            self.client_ids.insert(
-                (event.kind.clone(), event.by.clone(), client_id.to_owned()),
-                position,
-            );
-        }
-        index_relay(&mut self.relays, &self.events, &event, position);
-        index_actor_generation(&event, position, &mut self.actor_generations);
-        self.estimated_bytes = self
-            .estimated_bytes
-            .saturating_add(estimate_event_bytes(&event));
-        self.events.push(event);
-        self.revisions = next_revisions;
+            .and_then(serde_json::Value::as_str),
+        src_group_id: event
+            .data
+            .get("src_group_id")
+            .and_then(serde_json::Value::as_str),
+        src_event_id: event
+            .data
+            .get("src_event_id")
+            .and_then(serde_json::Value::as_str),
+        actor_id: if event.kind == "actor.add" {
+            event
+                .data
+                .get("actor")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|actor| actor.get("id"))
+                .and_then(serde_json::Value::as_str)
+        } else {
+            None
+        },
     }
 }
 
 fn index_actor_generation(
-    event: &Event,
+    meta: &IndexedEventRef<'_>,
     position: usize,
     actor_generations: &mut HashMap<String, usize>,
-) {
-    if event.kind != "actor.add" {
-        return;
+) -> Option<u64> {
+    if meta.kind != "actor.add" {
+        return None;
     }
-    if let Some(actor_id) = event
-        .data
-        .get("actor")
-        .and_then(serde_json::Value::as_object)
-        .and_then(|actor| actor.get("id"))
-        .and_then(serde_json::Value::as_str)
+    if let Some(actor_id) = meta
+        .actor_id
         .map(str::trim)
         .filter(|actor_id| !actor_id.is_empty())
     {
-        actor_generations.insert(actor_id.to_owned(), position);
+        let actor_id = actor_id.to_owned();
+        let bytes = (actor_id.capacity() + std::mem::size_of::<(String, usize)>()) as u64;
+        if actor_generations.insert(actor_id, position).is_none() {
+            return Some(bytes);
+        }
     }
-}
-
-fn estimate_events_bytes(events: &[Event]) -> u64 {
-    events.iter().map(estimate_event_bytes).sum()
+    None
 }
 
 fn estimate_event_bytes(event: &Event) -> u64 {
@@ -118,12 +502,9 @@ fn estimate_event_bytes(event: &Event) -> u64 {
     .into_iter()
     .map(|value| value.capacity() as u64)
     .sum::<u64>();
-    // IDs and relation keys are duplicated by the lookup maps. A factor of
-    // two keeps the cache budget conservative without a second allocation.
     (std::mem::size_of::<Event>() as u64)
         .saturating_add(strings)
         .saturating_add(estimate_map_bytes(&event.data))
-        .saturating_mul(2)
 }
 
 fn estimate_map_bytes(map: &serde_json::Map<String, serde_json::Value>) -> u64 {
@@ -179,12 +560,7 @@ fn current(path: &Path) -> io::Result<Arc<RwLock<LedgerIndex>>> {
         *index = LedgerIndex::rebuild(path, next_revisions)?;
         cache::note_rebuild();
     }
-    let weight = index
-        .revisions
-        .iter()
-        .map(|revision| revision.len)
-        .sum::<u64>()
-        .max(index.estimated_bytes);
+    let weight = index.cache_weight();
     drop(source_lock);
     drop(index);
     cache::update_weight(path, weight, &entry);
@@ -197,7 +573,6 @@ pub(crate) fn note_append(path: &Path, event: &Event, encoded_len: usize) {
     let Ok(next_revisions) = revisions(path) else {
         return;
     };
-    let source_bytes: u64 = next_revisions.iter().map(|revision| revision.len).sum();
     let mut index = cached
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -210,10 +585,11 @@ pub(crate) fn note_append(path: &Path, event: &Event, encoded_len: usize) {
         .iter()
         .find(|revision| revision.path == path)
         .map(|revision| revision.len);
-    let next_len = next_revisions
+    let next_source = next_revisions
         .iter()
-        .find(|revision| revision.path == path)
-        .map(|revision| revision.len);
+        .enumerate()
+        .find(|(_, revision)| revision.path == path)
+        .map(|(source, revision)| (source, revision.len));
     let other_sources_unchanged = index
         .revisions
         .iter()
@@ -221,14 +597,21 @@ pub(crate) fn note_append(path: &Path, event: &Event, encoded_len: usize) {
         .eq(next_revisions
             .iter()
             .filter(|revision| revision.path != path));
-    let exact_append = previous_len
-        .zip(next_len)
-        .is_some_and(|(before, after)| after == before.saturating_add(encoded_len as u64));
+    let exact_location = previous_len
+        .zip(next_source)
+        .and_then(|(before, (source, after))| {
+            (after == before.saturating_add(encoded_len as u64))
+                .then(|| EventLocation::new(source, before, after).ok())
+                .flatten()
+        });
     // A delayed callback may describe an event already loaded by a rebuild,
     // while the file has grown by a different event of the same encoded size.
-    if exact_append && other_sources_unchanged && !index.positions.contains_key(&event.id) {
-        index.push(event.clone(), next_revisions);
-        let weight = source_bytes.max(index.estimated_bytes);
+    if let Some(location) = exact_location
+        && other_sources_unchanged
+        && !index.positions.contains_key(&event.id)
+    {
+        index.push(event.clone(), location, next_revisions);
+        let weight = index.cache_weight();
         drop(index);
         cache::update_weight(path, weight, &cached);
     } else {
@@ -243,6 +626,16 @@ pub fn stats() -> Stats {
     cache::stats()
 }
 
+/// Number of parsed events currently retained in memory for `path`, if cached.
+pub fn retained_events_for_path(path: &Path) -> Option<usize> {
+    cache::get(path).map(|entry| {
+        entry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retained_event_count()
+    })
+}
+
 pub(crate) fn invalidate_path(path: &Path) {
     cache::invalidate(path);
 }
@@ -252,31 +645,53 @@ pub(crate) fn invalidate_path(path: &Path) {
 /// authored `<source group>::<author>`; 1 for a copy from an earlier release,
 /// which carries the transport's `cross_group:<source event>:<this group>`
 /// client ID; 0 otherwise.
-fn relay_rank(event: &Event) -> u8 {
-    let field = |key: &str| {
-        event
-            .data
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default()
-    };
-    let (source_group, source_event) = (field("src_group_id"), field("src_event_id"));
-    if event.kind != "chat.message" || source_group.is_empty() || source_event.is_empty() {
+fn relay_rank_parts(
+    kind: &str,
+    group_id: &str,
+    by: &str,
+    src_group_id: Option<&str>,
+    src_event_id: Option<&str>,
+    client_id: Option<&str>,
+) -> u8 {
+    if kind != "chat.message" {
         return 0;
     }
-    if event
-        .by
+    let source_group = src_group_id.map(str::trim).unwrap_or_default();
+    let source_event = src_event_id.map(str::trim).unwrap_or_default();
+    if source_group.is_empty() || source_event.is_empty() {
+        return 0;
+    }
+    if by
         .strip_prefix(source_group)
         .and_then(|rest| rest.strip_prefix("::"))
         .is_some_and(|author| !author.is_empty())
     {
         2
-    } else if field("client_id") == format!("cross_group:{source_event}:{}", event.group_id) {
+    } else if client_id
+        .map(str::trim)
+        .unwrap_or_default()
+        .strip_prefix("cross_group:")
+        .and_then(|rest| rest.strip_prefix(source_event))
+        .and_then(|rest| rest.strip_prefix(':'))
+        == Some(group_id)
+    {
         1
     } else {
         0
     }
+}
+
+#[cfg(test)]
+fn relay_rank(event: &Event) -> u8 {
+    let meta = event_metadata_ref(event);
+    relay_rank_parts(
+        meta.kind,
+        meta.group_id,
+        meta.by,
+        meta.src_group_id,
+        meta.src_event_id,
+        meta.client_id,
+    )
 }
 
 // Every reader wants the delivery, so a manual forward naming the same source
@@ -284,28 +699,31 @@ fn relay_rank(event: &Event) -> u8 {
 // replace it only by being a current copy where an earlier-release form held,
 // so a forward that copies the old client ID cannot hide the delivery.
 fn index_relay(
-    relays: &mut HashMap<String, usize>,
-    events: &[Event],
-    event: &Event,
-    position: usize,
-) {
-    let rank = relay_rank(event);
-    let Some(source_id) = event
-        .data
-        .get("src_event_id")
-        .and_then(serde_json::Value::as_str)
-        .filter(|_| rank > 0)
-    else {
-        return;
-    };
+    relays: &mut HashMap<Box<str>, RelayEntry>,
+    meta: &IndexedEventRef<'_>,
+    position: u32,
+) -> Option<u64> {
+    let rank = relay_rank_parts(
+        meta.kind,
+        meta.group_id,
+        meta.by,
+        meta.src_group_id,
+        meta.src_event_id,
+        meta.client_id,
+    );
+    let source_id = meta.src_event_id.filter(|_| rank > 0)?;
     if relays
         .get(source_id)
-        .and_then(|&held| events.get(held))
-        .is_some_and(|held| relay_rank(held) >= rank)
+        .is_some_and(|&(_, held_rank)| held_rank >= rank)
     {
-        return;
+        return None;
     }
-    relays.insert(source_id.to_owned(), position);
+    let key = source_id.to_owned().into_boxed_str();
+    let bytes = (key.len() + std::mem::size_of::<(Box<str>, RelayEntry)>()) as u64;
+    relays
+        .insert(key, (position, rank))
+        .is_none()
+        .then_some(bytes)
 }
 
 #[cfg(test)]
@@ -410,12 +828,17 @@ mod tests {
         std::io::Write::write_all(&mut file, &encoded).expect("second event");
         file.sync_data().expect("commit");
         drop(writer);
-        assert_eq!(entry.read().expect("index").events.len(), 1);
+        assert_eq!(entry.read().expect("index").len(), 1);
 
         let index = current(&path).expect("caught up");
         let index = index.read().expect("index");
-        assert_eq!(index.events, vec![first, second]);
+        assert_eq!(index.len(), 2);
         assert_eq!(index.revisions, revisions(&path).expect("revisions"));
+        drop(index);
+        assert_eq!(
+            crate::ledger::read_all(&path).expect("caught up events"),
+            vec![first, second]
+        );
     }
 
     #[cfg(unix)]
@@ -516,5 +939,263 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn retained_parsed_events_stay_bounded_for_a_long_ledger() {
+        use std::io::{BufWriter, Write};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("ledger.jsonl");
+        let total = DEFAULT_MAX_RETAINED_EVENTS + 128;
+        {
+            let file = std::fs::File::create(&path).expect("ledger file");
+            let mut writer = BufWriter::new(file);
+            for seq in 0..total {
+                let mut event = Event::new("chat.message", "g_long");
+                event
+                    .data
+                    .insert("text".into(), format!("message-{seq}").into());
+                serde_json::to_writer(&mut writer, &event).expect("encode");
+                writer.write_all(b"\n").expect("newline");
+            }
+            writer.flush().expect("flush");
+        }
+
+        let loaded = crate::ledger::read_all(&path).expect("read all");
+        assert_eq!(loaded.len(), total);
+        let entry = cache::get(&path).expect("cached index");
+        {
+            let index = entry.read().expect("index");
+            assert_eq!(index.len(), total);
+            assert!(index.retained_event_count() <= DEFAULT_MAX_RETAINED_EVENTS);
+            assert!(index.retained_event_bytes() <= DEFAULT_MAX_RETAINED_EVENT_BYTES);
+        }
+
+        for seq in 0..32 {
+            let mut event = Event::new("chat.message", "g_long");
+            event
+                .data
+                .insert("text".into(), format!("appended-{seq}").into());
+            crate::ledger::append(&path, &event).expect("append");
+        }
+        let index = entry.read().expect("index after append");
+        assert_eq!(index.len(), total + 32);
+        assert!(index.retained_event_count() <= DEFAULT_MAX_RETAINED_EVENTS);
+        assert!(index.retained_event_bytes() <= DEFAULT_MAX_RETAINED_EVENT_BYTES);
+    }
+
+    #[test]
+    fn reads_beyond_the_retained_bound_return_the_exact_events() {
+        use std::io::{BufWriter, Write};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("ledger.jsonl");
+        let total = DEFAULT_MAX_RETAINED_EVENTS + 64;
+        let mut expected = Vec::with_capacity(total);
+        {
+            let file = std::fs::File::create(&path).expect("ledger file");
+            let mut writer = BufWriter::new(file);
+            for seq in 0..total {
+                let mut event = Event::new("chat.message", "g_bound");
+                event.by = if seq == 2 {
+                    "g_src::user".into()
+                } else {
+                    "user".into()
+                };
+                event
+                    .data
+                    .insert("text".into(), format!("payload-{seq}").into());
+                if seq == 1 {
+                    event.data.insert("client_id".into(), "early-client".into());
+                }
+                if seq == 2 {
+                    event.data.insert("src_group_id".into(), "g_src".into());
+                    event.data.insert("src_event_id".into(), "early-src".into());
+                }
+                serde_json::to_writer(&mut writer, &event).expect("encode");
+                writer.write_all(b"\n").expect("newline");
+                expected.push(event);
+            }
+            writer.flush().expect("flush");
+        }
+
+        let entry = current(&path).expect("warm index");
+        assert!(
+            entry
+                .read()
+                .expect("index")
+                .get_cached_positions(&[0], false)
+                .is_none(),
+            "oldest event should be evicted once the ledger exceeds the retained bound"
+        );
+
+        assert_eq!(
+            crate::ledger::find_event(&path, &expected[0].id).expect("find_event"),
+            Some(expected[0].clone())
+        );
+        assert_eq!(
+            crate::ledger::find_idempotent(&path, "chat.message", "user", "early-client")
+                .expect("find_idempotent"),
+            Some(expected[1].clone())
+        );
+        assert_eq!(
+            crate::ledger::find_relay(&path, "early-src").expect("find_relay"),
+            Some(expected[2].clone())
+        );
+        assert_eq!(
+            crate::ledger::events_after(&path, &expected[0].id, 5).expect("events_after"),
+            expected[1..6].to_vec()
+        );
+        assert_eq!(crate::ledger::read_all(&path).expect("read_all"), expected);
+        let inspected = crate::ledger::inspect(&path, |events, positions| {
+            (
+                events.len(),
+                positions.get(&expected[0].id).copied(),
+                events[0].id.clone(),
+                events[total - 1].id.clone(),
+            )
+        })
+        .expect("inspect");
+        assert_eq!(
+            inspected,
+            (
+                total,
+                Some(0),
+                expected[0].id.clone(),
+                expected[total - 1].id.clone(),
+            )
+        );
+        let mut streamed_ids = Vec::with_capacity(total);
+        crate::ledger::visit_events(&path, |pos, event, positions| {
+            assert_eq!(positions.get(&event.id).copied(), Some(pos));
+            streamed_ids.push(event.id.clone());
+            ControlFlow::<()>::Continue(())
+        })
+        .expect("visit_events");
+        assert_eq!(
+            streamed_ids,
+            expected.iter().map(|e| e.id.clone()).collect::<Vec<_>>()
+        );
+        let index = entry.read().expect("index after misses");
+        assert!(index.retained_event_count() <= DEFAULT_MAX_RETAINED_EVENTS);
+        assert!(index.retained_event_bytes() <= DEFAULT_MAX_RETAINED_EVENT_BYTES);
+    }
+
+    #[test]
+    fn cold_inspect_uses_single_rebuild_without_retaining_cache_alongside_slice() {
+        use std::io::{BufWriter, Write};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("ledger.jsonl");
+        let total = DEFAULT_MAX_RETAINED_EVENTS + 128;
+        {
+            let file = std::fs::File::create(&path).expect("ledger file");
+            let mut writer = BufWriter::new(file);
+            for seq in 0..total {
+                let mut event = Event::new("chat.message", "g_inspect");
+                event
+                    .data
+                    .insert("text".into(), format!("msg-{seq}").into());
+                serde_json::to_writer(&mut writer, &event).expect("encode");
+                writer.write_all(b"\n").expect("newline");
+            }
+            writer.flush().expect("flush");
+        }
+
+        let (rebuilt, all_events) =
+            LedgerIndex::rebuild_returning_events(&path, revisions(&path).expect("revisions"))
+                .expect("single-pass rebuild");
+        assert_eq!(all_events.len(), total);
+        assert_eq!(rebuilt.retained_event_count(), 0);
+
+        let before_rebuilds = stats().index_rebuilds;
+        let seen = crate::ledger::inspect_status(&path, |events, positions, _gens| {
+            assert_eq!(events.len(), total);
+            assert_eq!(positions.len(), total);
+            events.len()
+        })
+        .expect("inspect_status");
+        assert_eq!(seen, total);
+        assert_eq!(stats().index_rebuilds, before_rebuilds + 1);
+        let entry = cache::get(&path).expect("cached index");
+        let index = entry.read().expect("index");
+        assert!(index.retained_event_count() <= DEFAULT_MAX_RETAINED_EVENTS);
+        assert!(index.retained_event_bytes() <= DEFAULT_MAX_RETAINED_EVENT_BYTES);
+    }
+
+    #[test]
+    fn byte_bound_caps_large_payloads_and_rereads_gzip_segments() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("ledger.jsonl");
+        let segments = temp.path().join("state/ledger/segments");
+        std::fs::create_dir_all(&segments).expect("segments dir");
+
+        let mut expected = Vec::new();
+        let gzip_path = segments.join("ledger.20260101T000000Z.000001.jsonl.gz");
+        {
+            let mut encoder = GzEncoder::new(
+                std::fs::File::create(&gzip_path).expect("gzip segment"),
+                Compression::default(),
+            );
+            for seq in 0..5 {
+                let mut event = Event::new("chat.message", "g_gzip");
+                event
+                    .data
+                    .insert("text".into(), format!("{seq}:{}", "a".repeat(4096)).into());
+                serde_json::to_writer(&mut encoder, &event).expect("encode gzip");
+                encoder.write_all(b"\n").expect("newline");
+                expected.push(event);
+            }
+            encoder.finish().expect("finish gzip");
+        }
+        {
+            let mut file = std::fs::File::create(&path).expect("active ledger");
+            for seq in 5..10 {
+                let mut event = Event::new("chat.message", "g_gzip");
+                event
+                    .data
+                    .insert("text".into(), format!("{seq}:{}", "b".repeat(4096)).into());
+                serde_json::to_writer(&mut file, &event).expect("encode active");
+                file.write_all(b"\n").expect("newline");
+                expected.push(event);
+            }
+        }
+
+        let max_bytes = 12 * 1024;
+        let index = LedgerIndex::rebuild_with_limits(
+            &path,
+            revisions(&path).expect("revisions"),
+            100,
+            max_bytes,
+        )
+        .expect("rebuild");
+        assert_eq!(index.len(), expected.len());
+        assert!(index.retained_event_bytes() <= max_bytes);
+        assert!(index.retained_event_count() < expected.len());
+        assert!(index.get_cached_positions(&[0], false).is_none());
+
+        let mut streamed = Vec::new();
+        index
+            .visit_events_locked(|pos, event| {
+                assert_eq!(pos, streamed.len());
+                streamed.push(event.clone());
+                ControlFlow::<()>::Continue(())
+            })
+            .expect("stream across gzip and active");
+        assert_eq!(streamed, expected);
+        assert!(index.retained_event_bytes() <= max_bytes);
+
+        let all_positions: Vec<usize> = (0..expected.len()).collect();
+        let reread = index
+            .load_positions_locked(&all_positions, true)
+            .expect("reread across gzip and active");
+        assert_eq!(reread, expected);
+        assert!(index.retained_event_count() > 0);
+        assert!(index.retained_event_bytes() <= max_bytes);
     }
 }
