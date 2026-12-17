@@ -113,8 +113,18 @@ impl TerminalSequenceTracker {
     }
 
     fn advance_string(&mut self, byte: u8, escaped: bool, unsupported: bool) {
+        if escaped {
+            if byte == b'\\' {
+                self.push_pending(byte);
+                self.complete();
+            } else {
+                self.restart_escape();
+                self.advance_escape(byte);
+            }
+            return;
+        }
         self.push_pending(byte);
-        if (byte == 0x07 && !unsupported) || (escaped && byte == b'\\') {
+        if matches!(byte, 0x18 | 0x1a | 0x9c) || (byte == 0x07 && !unsupported) {
             self.complete();
         } else {
             let next = byte == 0x1b;
