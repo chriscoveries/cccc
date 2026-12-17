@@ -6,6 +6,8 @@ use retach::screen::{AnsiRenderer, Row, Screen};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 const SNAPSHOT_SCROLLBACK_LINES: usize = 512;
+const MIN_SNAPSHOT_SCROLLBACK_LINES: usize = 2;
+const SCROLLBACK_LINES_ENV: &str = "CCCC_TERMINAL_SCROLLBACK_LINES";
 const MAX_SNAPSHOT_BYTES: usize = 192 * 1024;
 const MAX_MIRROR_COLS: u16 = 1_000;
 const MAX_MIRROR_ROWS: u16 = 500;
@@ -27,18 +29,20 @@ pub(crate) struct TerminalStateMirror {
     emulator_enabled: bool,
     cols: u16,
     rows: u16,
+    scrollback_lines: usize,
 }
 
 impl TerminalStateMirror {
     pub(crate) fn new(cols: u16, rows: u16) -> Self {
         let cols = cols.max(1);
         let rows = rows.max(1);
-        let emulator_enabled = supported_size(cols, rows);
+        let scrollback_lines = configured_scrollback_lines();
+        let emulator_enabled = supported_size(cols, rows, scrollback_lines);
         Self {
             screen: Screen::new(
                 if emulator_enabled { cols } else { 1 },
                 if emulator_enabled { rows } else { 1 },
-                SNAPSHOT_SCROLLBACK_LINES,
+                scrollback_lines,
             ),
             sequences: TerminalSequenceTracker::default(),
             queries: TerminalQueryResponder::default(),
@@ -46,6 +50,7 @@ impl TerminalStateMirror {
             emulator_enabled,
             cols,
             rows,
+            scrollback_lines,
         }
     }
 
@@ -63,10 +68,10 @@ impl TerminalStateMirror {
         let mut gap = false;
         // Drain newly scrolled rows before a burst can fill the emulator's
         // retained scrollback. Control sequences can scroll many rows at once.
-        for chunk in data.chunks(SNAPSHOT_SCROLLBACK_LINES / 2) {
+        for chunk in data.chunks(self.scrollback_lines / 2) {
             let previous_count = displayed.len();
             responses.extend(self.process_output(chunk, Some(&mut displayed)));
-            gap |= displayed.len() - previous_count >= SNAPSHOT_SCROLLBACK_LINES;
+            gap |= displayed.len() - previous_count >= self.scrollback_lines;
         }
         if let Some(current) = self.visible_text() {
             for (index, text) in current.iter().enumerate() {
@@ -167,7 +172,7 @@ impl TerminalStateMirror {
         if !self.emulator_enabled {
             return;
         }
-        if !supported_size(cols, rows) {
+        if !supported_size(cols, rows, self.scrollback_lines) {
             self.snapshot_enabled = false;
             self.emulator_enabled = false;
             return;
@@ -337,13 +342,41 @@ impl TerminalStateMirror {
     }
 }
 
-fn supported_size(cols: u16, rows: u16) -> bool {
+fn configured_scrollback_lines() -> usize {
+    let raw = std::env::var(SCROLLBACK_LINES_ENV).ok();
+    parse_scrollback_lines(raw.as_deref())
+}
+fn parse_scrollback_lines(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .map_or(SNAPSHOT_SCROLLBACK_LINES, |lines| {
+            lines.clamp(MIN_SNAPSHOT_SCROLLBACK_LINES, SNAPSHOT_SCROLLBACK_LINES)
+        })
+}
+fn supported_size(cols: u16, rows: u16, scrollback_lines: usize) -> bool {
     cols <= MAX_MIRROR_COLS
         && rows <= MAX_MIRROR_ROWS
-        && usize::from(cols).saturating_mul(usize::from(rows) + SNAPSHOT_SCROLLBACK_LINES)
+        && usize::from(cols).saturating_mul(usize::from(rows).saturating_add(scrollback_lines))
             <= MAX_MIRROR_CELLS
 }
 
 #[cfg(test)]
 #[path = "terminal_snapshot_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod scrollback_config_tests {
+    use super::{MIN_SNAPSHOT_SCROLLBACK_LINES, SNAPSHOT_SCROLLBACK_LINES, parse_scrollback_lines};
+    #[test]
+    fn parse_scrollback_lines_defaults_and_clamps() {
+        assert_eq!(parse_scrollback_lines(None), SNAPSHOT_SCROLLBACK_LINES);
+        assert_eq!(parse_scrollback_lines(Some("")), SNAPSHOT_SCROLLBACK_LINES);
+        assert_eq!(parse_scrollback_lines(Some("   ")), SNAPSHOT_SCROLLBACK_LINES);
+        assert_eq!(parse_scrollback_lines(Some("abc")), SNAPSHOT_SCROLLBACK_LINES);
+        assert_eq!(parse_scrollback_lines(Some("-10")), SNAPSHOT_SCROLLBACK_LINES);
+        assert_eq!(parse_scrollback_lines(Some("0")), MIN_SNAPSHOT_SCROLLBACK_LINES);
+        assert_eq!(parse_scrollback_lines(Some("1")), MIN_SNAPSHOT_SCROLLBACK_LINES);
+        assert_eq!(parse_scrollback_lines(Some("2")), 2);
+        assert_eq!(parse_scrollback_lines(Some(" 128 ")), 128);
+        assert_eq!(parse_scrollback_lines(Some("512")), SNAPSHOT_SCROLLBACK_LINES);
+        assert_eq!(parse_scrollback_lines(Some("10000")), SNAPSHOT_SCROLLBACK_LINES);
+    }
+}
