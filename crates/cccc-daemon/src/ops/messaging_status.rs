@@ -166,51 +166,48 @@ pub(super) fn open_local_requests_by_actor(
     let mut deliveries = DeliveryStatuses::new();
     let mut replies = ReplyPositions::new();
     let mut cancellations = CancellationPositions::new();
-    let mut snapshot_positions = None;
-    let mut snapshot_generations = None;
-    ledger::visit_status(&path, |position, event, positions, actor_generations| {
-        if snapshot_positions.is_none() {
-            snapshot_positions = Some(positions.clone());
-            snapshot_generations = Some(actor_generations.clone());
-        }
-        if event.kind == "chat.message"
-            && event.group_id == group_id
-            && event.by == actor_id
-            && event.data.get("message_mode").and_then(Value::as_str) == Some("request_reply")
-            && !super::message_metadata::is_inbound_copy(event)
-            && !is_cross_group_source(event)
-            && !event.data.contains_key("connect_message")
-        {
-            candidates.push(event.clone());
-        }
-        if event.kind != "runtime.delivery" {
-            record_message_outcome(
-                position,
-                event,
-                &mut deliveries,
-                &mut replies,
-                &mut cancellations,
-            );
-        }
-        std::ops::ControlFlow::<()>::Continue(())
-    })
-    .map_err(OpError::io)?;
-    let (Some(positions), Some(actor_generations)) = (snapshot_positions, snapshot_generations)
-    else {
-        return Ok(Vec::new());
-    };
-    Ok(candidates
-        .into_iter()
-        .filter(|event| !cancellations.contains_key(&event.id))
-        .filter(|event| {
-            let actors = actor_recipients(&group, &positions, &actor_generations, event, None);
-            let answers = replies.get(&event.id);
-            obligation_recipients(event, actors)
+    ledger::fold_status(
+        &path,
+        |position, event, _positions, _actor_generations| {
+            if event.kind == "chat.message"
+                && event.group_id == group_id
+                && event.by == actor_id
+                && event.data.get("message_mode").and_then(Value::as_str) == Some("request_reply")
+                && !super::message_metadata::is_inbound_copy(event)
+                && !is_cross_group_source(event)
+                && !event.data.contains_key("connect_message")
+            {
+                candidates.push(event.clone());
+            }
+            if event.kind != "runtime.delivery" {
+                record_message_outcome(
+                    position,
+                    event,
+                    &mut deliveries,
+                    &mut replies,
+                    &mut cancellations,
+                );
+            }
+        },
+        |positions, actor_generations| {
+            candidates
                 .into_iter()
-                .any(|recipient| !answers.is_some_and(|answers| answers.contains_key(&recipient)))
-        })
-        .map(|event| event.id)
-        .collect())
+                .filter(|event| !cancellations.contains_key(&event.id))
+                .filter(|event| {
+                    let actors =
+                        actor_recipients(&group, positions, actor_generations, event, None);
+                    let answers = replies.get(&event.id);
+                    obligation_recipients(event, actors)
+                        .into_iter()
+                        .any(|recipient| {
+                            !answers.is_some_and(|answers| answers.contains_key(&recipient))
+                        })
+                })
+                .map(|event| event.id)
+                .collect()
+        },
+    )
+    .map_err(OpError::io)
 }
 
 pub fn read_status(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
