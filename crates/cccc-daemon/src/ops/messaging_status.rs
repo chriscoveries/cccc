@@ -162,43 +162,55 @@ pub(super) fn open_local_requests_by_actor(
     let store = store(home)?;
     let group = store.load(group_id).map_err(OpError::not_found)?;
     let path = store.ledger_path(group_id).map_err(OpError::io)?;
-    ledger::inspect_status(&path, |events, positions, actor_generations| {
-        let mut candidates = Vec::new();
-        let (_, replies, cancellations) = collect_message_outcomes_from(
-            events
-                .iter()
-                .enumerate()
-                .inspect(|(_, event)| {
-                    if event.kind == "chat.message"
-                        && event.group_id == group_id
-                        && event.by == actor_id
-                        && event.data.get("message_mode").and_then(Value::as_str)
-                            == Some("request_reply")
-                        && !super::message_metadata::is_inbound_copy(event)
-                        && !is_cross_group_source(event)
-                        && !event.data.contains_key("connect_message")
-                    {
-                        candidates.push(*event);
-                    }
-                })
-                .filter(|(_, event)| event.kind != "runtime.delivery"),
-        );
-        candidates
-            .into_iter()
-            .filter(|event| !cancellations.contains_key(&event.id))
-            .filter(|event| {
-                let actors = actor_recipients(&group, positions, actor_generations, event, None);
-                let answers = replies.get(&event.id);
-                obligation_recipients(event, actors)
-                    .into_iter()
-                    .any(|recipient| {
-                        !answers.is_some_and(|answers| answers.contains_key(&recipient))
-                    })
-            })
-            .map(|event| event.id.clone())
-            .collect()
+    let mut candidates = Vec::new();
+    let mut deliveries = DeliveryStatuses::new();
+    let mut replies = ReplyPositions::new();
+    let mut cancellations = CancellationPositions::new();
+    let mut snapshot_positions = None;
+    let mut snapshot_generations = None;
+    ledger::visit_status(&path, |position, event, positions, actor_generations| {
+        if snapshot_positions.is_none() {
+            snapshot_positions = Some(positions.clone());
+            snapshot_generations = Some(actor_generations.clone());
+        }
+        if event.kind == "chat.message"
+            && event.group_id == group_id
+            && event.by == actor_id
+            && event.data.get("message_mode").and_then(Value::as_str) == Some("request_reply")
+            && !super::message_metadata::is_inbound_copy(event)
+            && !is_cross_group_source(event)
+            && !event.data.contains_key("connect_message")
+        {
+            candidates.push(event.clone());
+        }
+        if event.kind != "runtime.delivery" {
+            record_message_outcome(
+                position,
+                event,
+                &mut deliveries,
+                &mut replies,
+                &mut cancellations,
+            );
+        }
+        std::ops::ControlFlow::<()>::Continue(())
     })
-    .map_err(OpError::io)
+    .map_err(OpError::io)?;
+    let (Some(positions), Some(actor_generations)) = (snapshot_positions, snapshot_generations)
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(candidates
+        .into_iter()
+        .filter(|event| !cancellations.contains_key(&event.id))
+        .filter(|event| {
+            let actors = actor_recipients(&group, &positions, &actor_generations, event, None);
+            let answers = replies.get(&event.id);
+            obligation_recipients(event, actors)
+                .into_iter()
+                .any(|recipient| !answers.is_some_and(|answers| answers.contains_key(&recipient)))
+        })
+        .map(|event| event.id)
+        .collect())
 }
 
 pub fn read_status(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
@@ -815,84 +827,100 @@ fn collect_message_outcomes_from<'a>(
     let mut replies = HashMap::<String, HashMap<String, usize>>::new();
     let mut cancellations = HashMap::<String, usize>::new();
     for (position, event) in events {
-        if event.kind == "chat.message" {
-            if let Some(source_event_id) = event
-                .data
-                .get("reply_to")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-            {
-                let author = if user_requests::closes(event).is_some() {
-                    "user".into()
-                } else {
-                    super::connect_messages::stored_message(event)
-                        .ok()
-                        .filter(|message| {
-                            event.by == format!("connect:{}", message.source.instance_id)
-                                && message.reply_to.is_some()
-                        })
-                        .map(|message| {
-                            connect_reply_author(&message.source.instance_id, &message.sender)
-                        })
-                        .unwrap_or_else(|| event.by.clone())
-                };
-                replies
-                    .entry(source_event_id.to_owned())
-                    .or_default()
-                    .entry(author)
-                    .or_insert(position);
-            }
-            continue;
-        }
-        if event.kind == "chat.reply_request.cancelled" {
-            if let Some(source_event_id) = user_requests::closes(event) {
-                cancellations
-                    .entry(source_event_id.to_owned())
-                    .or_insert(position);
-            }
-            continue;
-        }
-        if event.kind != "runtime.delivery" {
-            continue;
-        }
-        if let (Some(source_event_id), Some(actor_id), Some(state)) = (
-            event.data.get("source_event_id").and_then(Value::as_str),
-            event.data.get("actor_id").and_then(Value::as_str),
-            event.data.get("state").and_then(Value::as_str),
-        ) {
-            let record = DeliveryStatus {
-                state: state.to_owned(),
-                reason: event
-                    .data
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                browser_transport: event.data.get("transport").and_then(Value::as_str)
-                    == Some(ledger::BROWSER_DELIVERY_TRANSPORT),
-                reason_code: event
-                    .data
-                    .get("reason_code")
-                    .and_then(Value::as_str)
-                    .filter(|code| !code.is_empty())
-                    .map(str::to_owned),
-                evidence: if state == "accepted" {
-                    event
-                        .data
-                        .get("delivery_evidence")
-                        .and_then(DeliveryEvidence::from_json)
-                } else {
-                    None
-                },
-                retryable: event.data.get("retryable").and_then(Value::as_bool),
-            };
-            deliveries
-                .entry(source_event_id.to_owned())
-                .or_default()
-                .insert(actor_id.to_owned(), record);
-        }
+        record_message_outcome(
+            position,
+            event,
+            &mut deliveries,
+            &mut replies,
+            &mut cancellations,
+        );
     }
     (deliveries, replies, cancellations)
+}
+
+fn record_message_outcome(
+    position: usize,
+    event: &Event,
+    deliveries: &mut DeliveryStatuses,
+    replies: &mut ReplyPositions,
+    cancellations: &mut CancellationPositions,
+) {
+    if event.kind == "chat.message" {
+        if let Some(source_event_id) = event
+            .data
+            .get("reply_to")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            let author = if user_requests::closes(event).is_some() {
+                "user".into()
+            } else {
+                super::connect_messages::stored_message(event)
+                    .ok()
+                    .filter(|message| {
+                        event.by == format!("connect:{}", message.source.instance_id)
+                            && message.reply_to.is_some()
+                    })
+                    .map(|message| {
+                        connect_reply_author(&message.source.instance_id, &message.sender)
+                    })
+                    .unwrap_or_else(|| event.by.clone())
+            };
+            replies
+                .entry(source_event_id.to_owned())
+                .or_default()
+                .entry(author)
+                .or_insert(position);
+        }
+        return;
+    }
+    if event.kind == "chat.reply_request.cancelled" {
+        if let Some(source_event_id) = user_requests::closes(event) {
+            cancellations
+                .entry(source_event_id.to_owned())
+                .or_insert(position);
+        }
+        return;
+    }
+    if event.kind != "runtime.delivery" {
+        return;
+    }
+    if let (Some(source_event_id), Some(actor_id), Some(state)) = (
+        event.data.get("source_event_id").and_then(Value::as_str),
+        event.data.get("actor_id").and_then(Value::as_str),
+        event.data.get("state").and_then(Value::as_str),
+    ) {
+        let record = DeliveryStatus {
+            state: state.to_owned(),
+            reason: event
+                .data
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            browser_transport: event.data.get("transport").and_then(Value::as_str)
+                == Some(ledger::BROWSER_DELIVERY_TRANSPORT),
+            reason_code: event
+                .data
+                .get("reason_code")
+                .and_then(Value::as_str)
+                .filter(|code| !code.is_empty())
+                .map(str::to_owned),
+            evidence: if state == "accepted" {
+                event
+                    .data
+                    .get("delivery_evidence")
+                    .and_then(DeliveryEvidence::from_json)
+            } else {
+                None
+            },
+            retryable: event.data.get("retryable").and_then(Value::as_bool),
+        };
+        deliveries
+            .entry(source_event_id.to_owned())
+            .or_default()
+            .insert(actor_id.to_owned(), record);
+    }
 }
 
 fn terminal_outcome(

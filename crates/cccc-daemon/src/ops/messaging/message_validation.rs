@@ -89,35 +89,34 @@ pub(super) fn check_reply_registrations(
     let path = store(home)?
         .ledger_path(&group.group_id)
         .map_err(OpError::io)?;
-    let replaced = ledger::inspect_status(&path, |events, positions, generations| {
-        let parent = positions
-            .get(reply_to)
-            .and_then(|position| events.get(*position))?;
-        let named = |id: &str| {
-            parent.by == id
-                || parent
-                    .data
-                    .get("to")
-                    .and_then(Value::as_array)
-                    .is_some_and(|audience| {
-                        audience.iter().any(|member| member.as_str() == Some(id))
-                    })
-        };
-        members
-            .iter()
-            .copied()
-            .find(|id| {
-                named(id)
-                    && cccc_core::inbox::actor_generation_contains(
-                        generations,
-                        positions,
-                        id,
-                        parent,
-                    ) == Some(false)
-            })
-            .map(str::to_owned)
-    })
-    .map_err(OpError::io)?;
+    let replaced =
+        ledger::inspect_event_status(&path, reply_to, |parent, positions, generations| {
+            let parent = parent?;
+            let named = |id: &str| {
+                parent.by == id
+                    || parent
+                        .data
+                        .get("to")
+                        .and_then(Value::as_array)
+                        .is_some_and(|audience| {
+                            audience.iter().any(|member| member.as_str() == Some(id))
+                        })
+            };
+            members
+                .iter()
+                .copied()
+                .find(|id| {
+                    named(id)
+                        && cccc_core::inbox::actor_generation_contains(
+                            generations,
+                            positions,
+                            id,
+                            parent,
+                        ) == Some(false)
+                })
+                .map(str::to_owned)
+        })
+        .map_err(OpError::io)?;
     match replaced {
         Some(id) => Err(OpError::new(
             "invalid_recipient",

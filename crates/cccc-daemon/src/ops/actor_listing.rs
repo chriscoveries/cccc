@@ -148,7 +148,7 @@ fn web_model_queue_fields(
     let pending = super::runtime_delivery::pending_sources(home, group, actor, 10_000)?;
     let store = GroupStore::new(home.clone()).map_err(OpError::io)?;
     let path = store.ledger_path(&group.group_id).map_err(OpError::io)?;
-    ledger::inspect(&path, |_events, positions| {
+    ledger::inspect_positions(&path, |positions| {
         let Some(active_position) = positions.get(active_event_id).copied() else {
             return fields;
         };
@@ -230,6 +230,72 @@ fn rows_select_the_receipt_of_the_listed_snapshot() {
     let rows = list(&home, &group, &request).expect("list again");
     assert_eq!(rows[0]["runtime_session_status"], Value::Null);
     assert_eq!(rows[0]["runtime_session_resume_eligible"], false);
+}
+
+#[cfg(test)]
+#[test]
+fn listing_a_working_web_model_actor_on_a_long_ledger_stays_within_the_retained_bound() {
+    use cccc_contracts::{ActorRuntime, Event};
+    use std::io::{BufWriter, Write};
+
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let home = HomeLayout::from_path(temp.path().join("cccc")).expect("fixture home");
+    home.initialize().expect("initialize fixture home");
+    let store = GroupStore::new(home.clone()).expect("fixture store");
+    let mut group = store
+        .create("Long ledger listing", "")
+        .expect("fixture group");
+    let mut actor = Actor::new("web-worker");
+    actor.runtime = ActorRuntime::WebModel;
+    actor.normalize_runtime_constraints();
+    group.actors.push(actor);
+
+    let ledger_path = store.ledger_path(&group.group_id).expect("ledger path");
+    let total = cccc_core::ledger_index::DEFAULT_MAX_RETAINED_EVENTS + 128;
+    let active_index = total - 6;
+    let mut active_event_id = String::new();
+    {
+        let file = std::fs::File::create(&ledger_path).expect("ledger file");
+        let mut writer = BufWriter::new(file);
+        for seq in 0..total {
+            let mut event = Event::new("chat.message", &group.group_id);
+            event.by = "user".into();
+            event.data.insert("message_mode".into(), json!("send"));
+            event.data.insert("to".into(), json!(["web-worker"]));
+            event
+                .data
+                .insert("text".into(), json!(format!("message-{seq}")));
+            if seq == active_index {
+                active_event_id = event.id.clone();
+            }
+            serde_json::to_writer(&mut writer, &event).expect("encode event");
+            writer.write_all(b"\n").expect("newline");
+        }
+        writer.flush().expect("flush ledger");
+    }
+    group.extra.insert(
+        "runtime_states".into(),
+        json!({
+            "web-worker": {
+                "status": "working",
+                "latest_event_id": active_event_id,
+                "active_turn_id": "turn-1",
+            }
+        }),
+    );
+    store.save(&group).expect("save group");
+
+    let request = DaemonRequest {
+        v: 1,
+        op: "actor_list".into(),
+        args: Map::new(),
+    };
+    let rows = list(&home, &group, &request).expect("list actors");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["web_model_queued_count"], json!(5));
+    let retained =
+        cccc_core::ledger_index::retained_events_for_path(&ledger_path).expect("cached index");
+    assert!(retained <= cccc_core::ledger_index::DEFAULT_MAX_RETAINED_EVENTS);
 }
 
 #[cfg(all(test, unix))]
