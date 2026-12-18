@@ -432,6 +432,35 @@ fn task_tool_profile(purpose: SessionPurpose, ordinary: Option<&str>) -> Option<
     }
 }
 
+/// Export the active CCCC identity into a managed runtime's process environment.
+///
+/// Called after session-identity fingerprinting so `CCCC_*` variables do not
+/// perturb legacy launch fingerprints while ensuring spawned child processes
+/// and tool shells see the same identity as the MCP server descriptor.
+fn apply_process_actor_identity(
+    environment: &mut BTreeMap<String, String>,
+    home: &HomeLayout,
+    purpose: SessionPurpose,
+    group_id: &str,
+    actor_id: &str,
+    tool_profile: Option<&str>,
+) {
+    environment.insert(
+        "CCCC_HOME".into(),
+        home.root().to_string_lossy().into_owned(),
+    );
+    let (group_id, actor_id) = if purpose == SessionPurpose::VoiceSecretary {
+        ("", "")
+    } else {
+        (group_id, actor_id)
+    };
+    environment.insert("CCCC_GROUP_ID".into(), group_id.into());
+    environment.insert("CCCC_ACTOR_ID".into(), actor_id.into());
+    if let Some(tool_profile) = tool_profile {
+        environment.insert("CCCC_MCP_TOOL_PROFILE".into(), tool_profile.into());
+    }
+}
+
 fn acp_mcp_server(
     home: &HomeLayout,
     executable: &std::path::Path,

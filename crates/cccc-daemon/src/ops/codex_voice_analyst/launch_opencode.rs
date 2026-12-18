@@ -37,20 +37,12 @@ impl AnalystSession {
         let preferred = preferred.or_else(|| {
             super::launch_command::fallback_dedicated_executable(runtime, &command, &env, &cccc)
         });
-        env.insert(
-            "CCCC_HOME".into(),
-            home.root().to_string_lossy().into_owned(),
-        );
         let (group_id, actor_id, tool_profile) = actor
             .map_or(("", "user", Some("full")), |(group_id, actor_id)| {
                 (group_id, actor_id, None)
             });
         let tool_profile = task_tool_profile(purpose, tool_profile);
-        env.insert("CCCC_GROUP_ID".into(), group_id.into());
-        env.insert("CCCC_ACTOR_ID".into(), actor_id.into());
-        if let Some(profile) = tool_profile {
-            env.insert("CCCC_MCP_TOOL_PROFILE".into(), profile.into());
-        }
+        apply_process_actor_identity(&mut env, home, purpose, group_id, actor_id, tool_profile);
         let mut mcp_server = acp_mcp_server(home, &cccc, group_id, actor_id, tool_profile);
         add_mcp_session_identity(&mut mcp_server, &env, purpose, &generation);
         let session_command = command.clone();

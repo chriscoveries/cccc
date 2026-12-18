@@ -388,3 +388,132 @@ fn app_server_endpoint_must_be_an_ip_loopback_websocket() {
     assert!(process::validate_loopback_endpoint("ws://localhost:43123").is_err());
     assert_eq!(ElicitationAction::Decline.as_str(), "decline");
 }
+
+#[test]
+fn apply_process_actor_identity_sets_actor_analyst_and_secretary_environments() {
+    let temp = tempfile::tempdir().expect("fixture");
+    let home = HomeLayout::from_path(temp.path().join("cccc")).expect("home");
+    let expected_home = home.root().to_string_lossy().into_owned();
+
+    let mut actor_env = BTreeMap::new();
+    apply_process_actor_identity(
+        &mut actor_env,
+        &home,
+        SessionPurpose::Actor,
+        "g_actor",
+        "worker-1",
+        None,
+    );
+    assert_eq!(
+        actor_env.get("CCCC_HOME").map(String::as_str),
+        Some(expected_home.as_str())
+    );
+    assert_eq!(
+        actor_env.get("CCCC_GROUP_ID").map(String::as_str),
+        Some("g_actor")
+    );
+    assert_eq!(
+        actor_env.get("CCCC_ACTOR_ID").map(String::as_str),
+        Some("worker-1")
+    );
+    assert!(!actor_env.contains_key("CCCC_MCP_TOOL_PROFILE"));
+
+    let mut analyst_env = BTreeMap::new();
+    apply_process_actor_identity(
+        &mut analyst_env,
+        &home,
+        SessionPurpose::VoiceAnalyst,
+        "",
+        "user",
+        Some("full"),
+    );
+    assert_eq!(
+        analyst_env.get("CCCC_HOME").map(String::as_str),
+        Some(expected_home.as_str())
+    );
+    assert_eq!(
+        analyst_env.get("CCCC_GROUP_ID").map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        analyst_env.get("CCCC_ACTOR_ID").map(String::as_str),
+        Some("user")
+    );
+    assert_eq!(
+        analyst_env.get("CCCC_MCP_TOOL_PROFILE").map(String::as_str),
+        Some("full")
+    );
+
+    let mut secretary_env = BTreeMap::new();
+    apply_process_actor_identity(
+        &mut secretary_env,
+        &home,
+        SessionPurpose::VoiceSecretary,
+        "",
+        "user",
+        Some("secretary-task"),
+    );
+    assert_eq!(
+        secretary_env.get("CCCC_HOME").map(String::as_str),
+        Some(expected_home.as_str())
+    );
+    assert_eq!(
+        secretary_env.get("CCCC_GROUP_ID").map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        secretary_env.get("CCCC_ACTOR_ID").map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        secretary_env
+            .get("CCCC_MCP_TOOL_PROFILE")
+            .map(String::as_str),
+        Some("secretary-task")
+    );
+}
+
+#[test]
+fn process_actor_identity_does_not_change_adapter_effective_environment() {
+    let temp = tempfile::tempdir().expect("fixture");
+    let home = HomeLayout::from_path(temp.path().join("cccc")).expect("home");
+    let base_env = BTreeMap::from([
+        ("HOME".into(), temp.path().to_string_lossy().into_owned()),
+        (
+            "OPENAI_BASE_URL".into(),
+            "https://example.invalid/v1".into(),
+        ),
+    ]);
+    let member_env = BTreeMap::from([("CUSTOM_SETTING".into(), "enabled".into())]);
+    let mut with_identity = base_env.clone();
+    apply_process_actor_identity(
+        &mut with_identity,
+        &home,
+        SessionPurpose::Actor,
+        "g_identity",
+        "alpha",
+        None,
+    );
+    for runtime in [
+        ActorRuntime::Hermes,
+        ActorRuntime::Opencode,
+        ActorRuntime::Kilo,
+        ActorRuntime::Pi,
+        ActorRuntime::Antigravity,
+        ActorRuntime::Grok,
+        ActorRuntime::Copilot,
+        ActorRuntime::Devin,
+        ActorRuntime::Auggie,
+        ActorRuntime::Kimi,
+        ActorRuntime::Kiro,
+        ActorRuntime::Droid,
+        ActorRuntime::Qoder,
+        ActorRuntime::Vibe,
+    ] {
+        let before =
+            crate::ops::runtime_session::adapter::effective(runtime, &base_env, &member_env);
+        let after =
+            crate::ops::runtime_session::adapter::effective(runtime, &with_identity, &member_env);
+        assert_eq!(before, after, "{runtime:?} effective settings changed");
+    }
+}

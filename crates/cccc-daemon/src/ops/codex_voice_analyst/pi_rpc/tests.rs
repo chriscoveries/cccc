@@ -484,6 +484,18 @@ async fn pi_actor_and_secretary_share_control_but_not_receipt_authority() {
     let actor = AnalystSession::launch_actor(&home, config("bin"))
         .await
         .expect("launch controlled Pi Actor fixture");
+    assert_eq!(
+        actor.environment.get("CCCC_ACTOR_ID").map(String::as_str),
+        Some("pi-actor")
+    );
+    assert_eq!(
+        actor.environment.get("CCCC_GROUP_ID").map(String::as_str),
+        Some(group.as_str())
+    );
+    assert_eq!(
+        actor.environment.get("CCCC_HOME").map(String::as_str),
+        Some(home.root().to_string_lossy().as_ref())
+    );
     assert!(actor.structured_only());
     assert!(!actor.tui_ready());
     assert!(!actor.resumable());
@@ -608,6 +620,27 @@ async fn pi_actor_and_secretary_share_control_but_not_receipt_authority() {
         .expect("start second Group Secretary fixture turn");
     event(&mut events, "turn/completed").await;
     assert!(secretary.process_running());
+    assert_eq!(
+        secretary
+            .environment
+            .get("CCCC_ACTOR_ID")
+            .map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        secretary
+            .environment
+            .get("CCCC_GROUP_ID")
+            .map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        secretary
+            .environment
+            .get("CCCC_MCP_TOOL_PROFILE")
+            .map(String::as_str),
+        Some("secretary-task")
+    );
     assert_eq!(
         cccc_core::fs::read_json::<Value>(&analyst_file)
             .expect("read unrelated Analyst receipt after Secretary turns"),

@@ -37,10 +37,6 @@ impl AnalystSession {
                 &cccc,
             )
         });
-        environment.insert(
-            "CCCC_HOME".into(),
-            home.root().to_string_lossy().into_owned(),
-        );
         let (group_id, actor_id, tool_profile, settings_key) = actor.map_or_else(
             || ("", "user", Some("full"), "voice-analyst".to_owned()),
             |(group_id, actor_id)| {
@@ -58,11 +54,14 @@ impl AnalystSession {
         } else {
             settings_key
         };
-        environment.insert("CCCC_GROUP_ID".into(), group_id.into());
-        environment.insert("CCCC_ACTOR_ID".into(), actor_id.into());
-        if let Some(tool_profile) = tool_profile {
-            environment.insert("CCCC_MCP_TOOL_PROFILE".into(), tool_profile.into());
-        }
+        apply_process_actor_identity(
+            &mut environment,
+            home,
+            purpose,
+            group_id,
+            actor_id,
+            tool_profile,
+        );
         let mut mcp_environment = serde_json::Map::from_iter([
             (
                 "CCCC_HOME".into(),

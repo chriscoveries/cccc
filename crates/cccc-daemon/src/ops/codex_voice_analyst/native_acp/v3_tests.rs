@@ -759,6 +759,89 @@ async fn v3_hermes_old_host_environment_is_not_a_change_of_conversation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v3_native_acp_actors_export_actor_and_group_environment_without_changing_fingerprint() {
+    use super::super::super::runtime_session::native_acp as receipts;
+    for runtime in [
+        ActorRuntime::Hermes,
+        ActorRuntime::Kiro,
+        ActorRuntime::Droid,
+        ActorRuntime::Qoder,
+        ActorRuntime::Vibe,
+    ] {
+        let (temp, home, config) = fixture(runtime);
+        if matches!(runtime, ActorRuntime::Qoder | ActorRuntime::Vibe) {
+            std::fs::write(temp.path().join("v3_offer_approval_mode"), "").expect("offer mode");
+        }
+        let session = AnalystSession::launch_actor(&home, config.clone())
+            .await
+            .expect("initial session");
+        assert_eq!(
+            session.environment.get("CCCC_ACTOR_ID").map(String::as_str),
+            Some(config.actor_id.as_str())
+        );
+        assert_eq!(
+            session.environment.get("CCCC_GROUP_ID").map(String::as_str),
+            Some(config.group_id.as_str())
+        );
+        assert_eq!(
+            session.environment.get("CCCC_HOME").map(String::as_str),
+            Some(home.root().to_string_lossy().as_ref())
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let pid = session.process_id().expect("native ACP fixture PID");
+            let environ =
+                std::fs::read(format!("/proc/{pid}/environ")).expect("read fixture environ");
+            let entries: Vec<&[u8]> = environ.split(|byte| *byte == 0).collect();
+            let expected_actor = format!("CCCC_ACTOR_ID={}", config.actor_id);
+            let expected_group = format!("CCCC_GROUP_ID={}", config.group_id);
+            assert!(
+                entries.contains(&expected_actor.as_bytes()),
+                "{runtime:?} child process missing CCCC_ACTOR_ID"
+            );
+            assert!(
+                entries.contains(&expected_group.as_bytes()),
+                "{runtime:?} child process missing CCCC_GROUP_ID"
+            );
+        }
+        let saved = session.thread_id().to_owned();
+        materialize(&session).await;
+        session.stop(session.generation()).await.expect("stop");
+
+        if runtime == ActorRuntime::Hermes {
+            let receipt = receipts::receipt_path(
+                &home,
+                &config.group_id,
+                &config.actor_id,
+                ActorRuntime::Hermes,
+            )
+            .expect("receipt path");
+            let mut earlier = config.environment.clone();
+            earlier.insert("HERMES_ACP_SKIP_CONFIGURED_MCP".into(), "1".into());
+            let (identity, parts) = receipts::launch(&config.workdir, &config.command, &earlier);
+            receipts::record(&receipt, &identity, &parts, &saved, true, None)
+                .expect("pre-fix receipt");
+            let resumed = AnalystSession::launch_actor(&home, config.clone())
+                .await
+                .expect("resumed Hermes session");
+            assert_eq!(resumed.thread_id(), saved);
+            assert_eq!(
+                resumed.environment.get("CCCC_ACTOR_ID").map(String::as_str),
+                Some(config.actor_id.as_str())
+            );
+            assert_eq!(
+                resumed.environment.get("CCCC_GROUP_ID").map(String::as_str),
+                Some(config.group_id.as_str())
+            );
+            resumed.stop(resumed.generation()).await.expect("stop");
+            let current: Value = cccc_core::fs::read_json(&receipt).expect("receipt");
+            assert_eq!(current["provider_session_id"], saved);
+            assert!(current["replaced"].is_null());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v3_unsupported_protocol_fails_before_creating_a_session() {
     for runtime in RUNTIMES {
         let (temp, home, config) = fixture(runtime);

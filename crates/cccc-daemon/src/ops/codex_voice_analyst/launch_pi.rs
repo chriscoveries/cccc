@@ -96,13 +96,16 @@ impl AnalystSession {
         });
         let (group, actor_id, profile) =
             actor.map_or(("", "user", Some("full")), |(g, a)| (g, a, None));
-        let mut mcp = acp_mcp_server(
+        let tool_profile = task_tool_profile(purpose, profile);
+        apply_process_actor_identity(
+            &mut environment,
             home,
-            &cccc,
+            purpose,
             group,
             actor_id,
-            task_tool_profile(purpose, profile),
+            tool_profile,
         );
+        let mut mcp = acp_mcp_server(home, &cccc, group, actor_id, tool_profile);
         let generation = uuid::Uuid::new_v4().simple().to_string();
         add_mcp_session_identity(&mut mcp, &environment, purpose, &generation);
         let env = mcp["env"]

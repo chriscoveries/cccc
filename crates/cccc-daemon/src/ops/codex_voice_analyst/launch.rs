@@ -358,6 +358,14 @@ impl AnalystSession {
                 "CCCC executable is unavailable for Codex Actor MCP binding",
             ));
         }
+        apply_process_actor_identity(
+            &mut env,
+            home,
+            SessionPurpose::Actor,
+            &config.group_id,
+            &config.actor_id,
+            None,
+        );
         let session = Self::launch_prepared(
             binding,
             prepared.remote_tui_prefix,

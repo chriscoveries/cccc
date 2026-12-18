@@ -78,13 +78,9 @@ impl AnalystSession {
             .map_or(("", "user", Some("full")), |(group, actor)| {
                 (group, actor, None)
             });
-        let mut mcp = acp_mcp_server(
-            home,
-            &cccc,
-            group_id,
-            actor_id,
-            task_tool_profile(purpose, profile),
-        );
+        let tool_profile = task_tool_profile(purpose, profile);
+        apply_process_actor_identity(&mut env, home, purpose, group_id, actor_id, tool_profile);
+        let mut mcp = acp_mcp_server(home, &cccc, group_id, actor_id, tool_profile);
         let generation = uuid::Uuid::new_v4().simple().to_string();
         add_mcp_session_identity(&mut mcp, &env, purpose, &generation);
         let resume = if let Some((group, actor)) = actor {

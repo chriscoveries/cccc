@@ -54,20 +54,12 @@ impl AnalystSession {
                 &cccc,
             )
         });
-        env.insert(
-            "CCCC_HOME".into(),
-            home.root().to_string_lossy().into_owned(),
-        );
         let (group_id, actor_id, tool_profile) = actor
             .map_or(("", "user", Some("full")), |(group_id, actor_id)| {
                 (group_id, actor_id, None)
             });
         let tool_profile = task_tool_profile(purpose, tool_profile);
-        env.insert("CCCC_GROUP_ID".into(), group_id.into());
-        env.insert("CCCC_ACTOR_ID".into(), actor_id.into());
-        if let Some(profile) = tool_profile {
-            env.insert("CCCC_MCP_TOOL_PROFILE".into(), profile.into());
-        }
+        apply_process_actor_identity(&mut env, home, purpose, group_id, actor_id, tool_profile);
         let session_command = command.clone();
         let mut prepared = grok::prepare(home, &command, &env, &generation, preferred.as_deref())?;
         cccc_core::runtime_mcp::ensure_grok(&binding.root, &env, &cccc, &prepared.executable)?;

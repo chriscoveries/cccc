@@ -171,10 +171,26 @@ async fn native_acp_actors_isolate_empty_and_attempted_sessions_and_inject_mcp()
             .await
             .expect("replace never-attempted empty");
         assert_ne!(first.thread_id(), empty_id);
+        assert_eq!(
+            first.environment.get("CCCC_ACTOR_ID").map(String::as_str),
+            Some("alpha")
+        );
+        assert_eq!(
+            first.environment.get("CCCC_GROUP_ID").map(String::as_str),
+            Some(group.group_id.as_str())
+        );
         let second = AnalystSession::launch_actor(&home, launch("beta"))
             .await
             .expect("second actor");
         assert_ne!(first.thread_id(), second.thread_id());
+        assert_eq!(
+            second.environment.get("CCCC_ACTOR_ID").map(String::as_str),
+            Some("beta")
+        );
+        assert_eq!(
+            second.environment.get("CCCC_GROUP_ID").map(String::as_str),
+            Some(group.group_id.as_str())
+        );
         let mut events = first.subscribe();
         first
             .start_turn(first.generation(), "delivery-1", "fixture task")
