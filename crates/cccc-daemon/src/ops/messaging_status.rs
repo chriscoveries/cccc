@@ -1551,7 +1551,7 @@ mod tests {
             args: json!({"group_id": group.group_id, "limit": 10})
                 .as_object()
                 .expect("args")
-                .clone();
+                .clone(),
         };
         let _ = crate::ops::reply_requests::page(&home, &page_req).expect("warm open_requests");
         let activity_req = DaemonRequest {
@@ -1560,7 +1560,7 @@ mod tests {
             args: json!({"group_id": group.group_id, "by": "user"})
                 .as_object()
                 .expect("args")
-                .clone();
+                .clone(),
         };
         let _ =
             crate::ops::group_activity::activity(&home, &activity_req).expect("warm group_activity");
