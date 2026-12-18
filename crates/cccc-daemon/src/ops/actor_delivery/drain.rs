@@ -46,11 +46,11 @@ pub(crate) fn drain_local_completions(home: &HomeLayout, group_id: &str) {
     let mut deferred = VecDeque::new();
     for completion in pending {
         match completion.persist(home) {
-            Ok(_) => clear_in_flight(|item| {
-                item.0 == completion.group_id
-                    && item.1 == completion.actor_id
-                    && item.2 == completion.event_id
-            }),
+            Ok(_) => remove_in_flight_key(&(
+                completion.group_id,
+                completion.actor_id,
+                completion.event_id,
+            )),
             Err(error) => {
                 tracing::warn!(
                     message = %error.message,

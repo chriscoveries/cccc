@@ -77,6 +77,8 @@ pub(super) fn extend(group: &GroupDoc, actor: &Actor, event: &Event) -> bool {
     }
     gap.paused = false;
     gap.revision = gap.revision.wrapping_add(1);
+    drop(pending);
+    super::wake_group(&group.group_id);
     true
 }
 
@@ -89,11 +91,12 @@ pub(super) fn record(group: &GroupDoc, actor: &Actor, event: Option<&Event>) {
     {
         return;
     }
+    let mut should_wake = false;
     if let Ok(mut pending) = gaps().lock() {
         use std::sync::atomic::AtomicU64;
         static NEXT_ORIGIN: AtomicU64 = AtomicU64::new(0);
         let key = (group.group_id.clone(), actor.id.clone());
-        pending.insert(
+        let previous = pending.insert(
             key,
             Gap {
                 created_at: actor.created_at.clone(),
@@ -103,6 +106,10 @@ pub(super) fn record(group: &GroupDoc, actor: &Actor, event: Option<&Event>) {
                 revision: 0,
             },
         );
+        should_wake = event.is_some() || !matches!(previous, Some(prev) if !prev.paused);
+    }
+    if should_wake {
+        super::wake_group(&group.group_id);
     }
 }
 

@@ -2,7 +2,7 @@ use cccc_contracts::event::DeliveryEvidence;
 use cccc_contracts::{Actor, ActorRuntime, ActorSubmit, Event, GroupState};
 use cccc_core::{GroupDoc, HomeLayout, inbox};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -212,6 +212,78 @@ fn in_flight() -> &'static Mutex<HashSet<DeliveryKey>> {
     IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+fn wake_groups() -> &'static Mutex<BTreeSet<String>> {
+    static WAKE_GROUPS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    WAKE_GROUPS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+pub(crate) fn wake_notifier() -> &'static tokio::sync::Notify {
+    static WAKE_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    WAKE_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+pub(super) fn wake_group(group_id: &str) {
+    if let Ok(mut pending) = wake_groups().lock() {
+        pending.insert(group_id.to_owned());
+    }
+    wake_notifier().notify_one();
+}
+
+pub(crate) fn has_wake_groups() -> bool {
+    wake_groups()
+        .lock()
+        .is_ok_and(|pending| !pending.is_empty())
+}
+
+pub(crate) fn take_wake_groups(limit: usize) -> (Vec<String>, bool) {
+    let Ok(mut pending) = wake_groups().lock() else {
+        return (Vec::new(), false);
+    };
+    let mut selected = Vec::with_capacity(limit.min(pending.len()));
+    while selected.len() < limit {
+        let Some(group_id) = pending.pop_first() else {
+            break;
+        };
+        selected.push(group_id);
+    }
+    let has_more = !pending.is_empty();
+    (selected, has_more)
+}
+
+pub(super) fn clear_wake_group(group_id: &str) {
+    if let Ok(mut pending) = wake_groups().lock() {
+        pending.remove(group_id);
+    }
+}
+
+pub(super) fn clear_all_wake_groups() {
+    if let Ok(mut pending) = wake_groups().lock() {
+        pending.clear();
+    }
+}
+
+pub(super) fn remove_in_flight_key(key: &DeliveryKey) {
+    let freed_from_full = if let Ok(mut pending) = in_flight().lock() {
+        let was_full = pending
+            .iter()
+            .filter(|(group, actor, _)| group == &key.0 && actor == &key.1)
+            .count()
+            >= QUEUE_CAPACITY;
+        let removed = pending.remove(key);
+        let now_has_capacity = pending
+            .iter()
+            .filter(|(group, actor, _)| group == &key.0 && actor == &key.1)
+            .count()
+            < QUEUE_CAPACITY;
+        removed && was_full && now_has_capacity
+    } else {
+        false
+    };
+    if freed_from_full {
+        wake_group(&key.0);
+    }
+}
+
 /// A queue slot owned by the caller until it reaches a worker.
 struct DeliverySlot(Option<DeliveryKey>);
 
@@ -237,10 +309,8 @@ impl DeliverySlot {
 
 impl Drop for DeliverySlot {
     fn drop(&mut self) {
-        if let Some(key) = &self.0
-            && let Ok(mut pending) = in_flight().lock()
-        {
-            pending.remove(key);
+        if let Some(key) = &self.0 {
+            remove_in_flight_key(key);
         }
     }
 }
@@ -307,6 +377,7 @@ pub(in crate::ops) fn record_group_catchup(group_id: &str) {
             .map_or(0, |(_, rev)| rev.wrapping_add(1));
         pending.insert(group_id.to_owned(), (false, revision));
     }
+    wake_group(group_id);
 }
 
 fn active_group_catchup_revision(group_id: &str) -> Option<u64> {
@@ -421,19 +492,21 @@ fn held_for_switch(group: &GroupDoc, actor: &Actor) -> bool {
 }
 
 pub(super) fn record_completion(completion: DeliveryCompletion) {
+    let group_id = completion.group_id.clone();
+    let mut dropped_key = None;
     if let Ok(mut queue) = completions().lock() {
         if queue.len() >= COMPLETION_CAPACITY {
             if let Some(dropped) = queue.pop_front() {
-                clear_in_flight(|item| {
-                    item.0 == dropped.group_id
-                        && item.1 == dropped.actor_id
-                        && item.2 == dropped.event_id
-                });
+                dropped_key = Some((dropped.group_id, dropped.actor_id, dropped.event_id));
             }
             tracing::warn!("PTY delivery completion queue reached capacity");
         }
         queue.push_back(completion);
     }
+    if let Some(key) = dropped_key {
+        remove_in_flight_key(&key);
+    }
+    wake_group(&group_id);
 }
 
 pub(super) fn complete_job(job: &DeliveryJob, evidence: Option<DeliveryEvidence>) {
@@ -572,13 +645,11 @@ fn clear_in_flight(mut remove: impl FnMut(&DeliveryKey) -> bool) {
 }
 
 pub(super) fn release_in_flight(job: &DeliveryJob) {
-    if let Ok(mut pending) = in_flight().lock() {
-        pending.remove(&(
-            job.group.group_id.clone(),
-            job.actor.id.clone(),
-            job.event.id.clone(),
-        ));
-    }
+    remove_in_flight_key(&(
+        job.group.group_id.clone(),
+        job.actor.id.clone(),
+        job.event.id.clone(),
+    ));
 }
 
 fn fail_job(job: &DeliveryJob, reason: &DeliveryReason) {
@@ -716,6 +787,7 @@ pub(super) fn tell_sender(job: &DeliveryJob, uncertain: bool) {
         }
         queue.push_back(notice);
     }
+    wake_group(&job.group.group_id);
 }
 
 /// Tells the member who asked Chet in a Group, once, that the host never sent
@@ -1551,13 +1623,18 @@ fn report(targeted: usize, online: usize, queued: usize) -> DispatchReport {
 }
 
 fn set_refill(group_id: &str, actor_id: &str, needed: bool) {
+    let mut should_wake = false;
     if let Ok(mut pending) = refills().lock() {
         let key = (group_id.to_owned(), actor_id.to_owned());
         if needed {
-            pending.insert(key, false);
+            let previous = pending.insert(key, false);
+            should_wake = !matches!(previous, Some(false));
         } else {
             pending.remove(&key);
         }
+    }
+    if should_wake {
+        wake_group(group_id);
     }
 }
 
@@ -1831,6 +1908,49 @@ pub(super) fn deferred_retry_delay(failures: u32) -> std::time::Duration {
     let exponent = failures.saturating_sub(1).min(4);
     let delay = std::time::Duration::from_millis(250 * (1_u64 << exponent));
     delay.min(DEFERRED_RETRY_MAX)
+}
+
+#[cfg(test)]
+pub(crate) fn wake_group_for_test(group_id: &str) {
+    wake_group(group_id);
+}
+
+#[cfg(test)]
+pub(crate) fn seed_full_in_flight_with_refill_for_test(group_id: &str, actor_id: &str) {
+    if let Ok(mut pending) = in_flight().lock() {
+        for index in 0..QUEUE_CAPACITY {
+            pending.insert((
+                group_id.to_owned(),
+                actor_id.to_owned(),
+                format!("fill-{index}"),
+            ));
+        }
+    }
+    set_refill(group_id, actor_id, true);
+    clear_wake_group(group_id);
+}
+
+#[cfg(test)]
+pub(crate) fn release_in_flight_slot_for_test(group_id: &str, actor_id: &str, event_id: &str) {
+    remove_in_flight_key(&(
+        group_id.to_owned(),
+        actor_id.to_owned(),
+        event_id.to_owned(),
+    ));
+}
+
+#[cfg(test)]
+pub(crate) fn has_pending_refill_for_test(group_id: &str, actor_id: &str) -> bool {
+    refills()
+        .lock()
+        .is_ok_and(|pending| pending.contains_key(&(group_id.to_owned(), actor_id.to_owned())))
+}
+
+#[cfg(test)]
+pub(crate) fn has_wake_group_for_test(group_id: &str) -> bool {
+    wake_groups()
+        .lock()
+        .is_ok_and(|pending| pending.contains(group_id))
 }
 
 #[cfg(test)]

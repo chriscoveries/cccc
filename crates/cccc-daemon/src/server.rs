@@ -166,6 +166,9 @@ async fn serve_tcp(
             _ = automation_interval.tick() => {
                 automation.trigger(paths.home.clone(), dispatch_locks.clone());
             },
+            _ = crate::ops::actor_delivery::wake_notifier().notified() => {
+                automation.trigger_wake(paths.home.clone(), dispatch_locks.clone());
+            },
         }
     }
     begin_runtime_shutdown(&paths.home);
@@ -247,6 +250,9 @@ async fn serve_platform_default(
             }
             _ = automation_interval.tick() => {
                 automation.trigger(paths.home.clone(), dispatch_locks.clone());
+            },
+            _ = crate::ops::actor_delivery::wake_notifier().notified() => {
+                automation.trigger_wake(paths.home.clone(), dispatch_locks.clone());
             },
         }
     }
