@@ -219,6 +219,13 @@ async fn run() -> Result<()> {
                 commands::update::run(args).await
             }
         }
+        Some(CommandKind::Upgrade(args)) => {
+            let exit_code = commands::upgrade::run(&home, args).await?;
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            Ok(())
+        }
     }
 }
 
