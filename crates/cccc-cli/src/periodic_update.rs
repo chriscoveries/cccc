@@ -392,7 +392,6 @@ fn save_preference(home: &HomeLayout, enabled: bool) -> io::Result<()> {
     })
 }
 
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AutoUpgradeTickResult {
     Disabled,
@@ -502,11 +501,7 @@ pub(crate) fn run_auto_upgrade_tick(
         }
         AutoUpgradeMode::Apply => {
             if let Some(reason) = check_apply_blocked(&paths) {
-                let _ = daemon.broadcast_notice(
-                    "warning",
-                    "CCCC automatic upgrade held",
-                    &reason,
-                );
+                let _ = daemon.broadcast_notice("warning", "CCCC automatic upgrade held", &reason);
                 return AutoUpgradeTickResult::Held { reason };
             }
             let req = UpgradeRequest {

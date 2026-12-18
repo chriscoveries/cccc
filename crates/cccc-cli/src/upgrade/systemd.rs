@@ -116,10 +116,7 @@ impl SystemdControl for SystemctlClient {
 
 /// Cancels any queued `stop` or `restart` jobs targeting `unit`.
 /// Returns the IDs of jobs successfully cancelled.
-pub fn cancel_queued_stop_or_restart_jobs(
-    systemd: &dyn SystemdControl,
-    unit: &str,
-) -> Vec<String> {
+pub fn cancel_queued_stop_or_restart_jobs(systemd: &dyn SystemdControl, unit: &str) -> Vec<String> {
     let Ok(jobs) = systemd.list_jobs() else {
         return Vec::new();
     };
@@ -234,7 +231,8 @@ mod tests {
         assert!(cgroup_contains_unit(cgroup, "cccc-daemon.service"));
         assert!(!cgroup_contains_unit(cgroup, "other.service"));
 
-        let nested = "0::/user.slice/user-1000.slice/user\u{40}1000.service/app.slice/cccc.service/agent\n";
+        let nested =
+            "0::/user.slice/user-1000.slice/user\u{40}1000.service/app.slice/cccc.service/agent\n";
         assert_eq!(
             parse_service_unit_from_cgroup(nested).as_deref(),
             Some("cccc.service")

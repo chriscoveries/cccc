@@ -21,7 +21,9 @@ use serde_json::{Value, json};
 use crate::commands::common::call;
 use crate::daemon_lifecycle::{self, Receipt, StopIntent};
 use crate::upgrade::release::{ReleaseFetcher, check_release, fetch_and_verify_release};
-use crate::upgrade::systemd::{SystemdControl, SystemdUnitInfo, cancel_queued_stop_or_restart_jobs};
+use crate::upgrade::systemd::{
+    SystemdControl, SystemdUnitInfo, cancel_queued_stop_or_restart_jobs,
+};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAIL: i32 = 1;
@@ -649,7 +651,10 @@ impl<'a> UpgradeEngine<'a> {
         }
 
         // 6. Backup prior binary with fsync + SHA-256 readback.
-        let backup_path = self.paths.backup_dir.join(format!("cccc.prev.{attempt_id}"));
+        let backup_path = self
+            .paths
+            .backup_dir
+            .join(format!("cccc.prev.{attempt_id}"));
         if let Err(err) = backup_binary(&pre.exe_path, &backup_path, &pre.binary_sha256) {
             let outcome = UpgradeOutcome {
                 exit_code: EXIT_FAIL,
@@ -699,7 +704,11 @@ impl<'a> UpgradeEngine<'a> {
 
         if let Err(err) = validate_keep_agents_report(&stop_report, &pre.running_agents) {
             let cancelled = self.cancel_systemd_jobs(systemd_unit.as_deref());
-            let _ = self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref(), unit_info.as_ref());
+            let _ = self.restart_daemon_only(
+                &pre.exe_path,
+                systemd_unit.as_deref(),
+                unit_info.as_ref(),
+            );
             let outcome = UpgradeOutcome {
                 exit_code: EXIT_FAIL,
                 attempt_id: attempt_id.to_owned(),
@@ -722,10 +731,16 @@ impl<'a> UpgradeEngine<'a> {
 
         // 8. Atomic in-place binary swap with fsync + SHA-256 readback.
         let expected_bin_sha = sha256_hex(&verified.binary_bytes);
-        if let Err(err) = swap_binary_atomic(&pre.exe_path, &verified.binary_bytes, &expected_bin_sha) {
+        if let Err(err) =
+            swap_binary_atomic(&pre.exe_path, &verified.binary_bytes, &expected_bin_sha)
+        {
             let cancelled = self.cancel_systemd_jobs(systemd_unit.as_deref());
             let _ = restore_binary_atomic(&backup_path, &pre.exe_path, &pre.binary_sha256);
-            let _ = self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref(), unit_info.as_ref());
+            let _ = self.restart_daemon_only(
+                &pre.exe_path,
+                systemd_unit.as_deref(),
+                unit_info.as_ref(),
+            );
             let outcome = UpgradeOutcome {
                 exit_code: EXIT_FAIL,
                 attempt_id: attempt_id.to_owned(),
@@ -747,7 +762,9 @@ impl<'a> UpgradeEngine<'a> {
         }
 
         // 9. Restart daemon ONLY (never calling systemctl stop).
-        if let Err(err) = self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref(), unit_info.as_ref()) {
+        if let Err(err) =
+            self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref(), unit_info.as_ref())
+        {
             return self.rollback_after_failure(
                 attempt_id,
                 req,
@@ -818,9 +835,16 @@ impl<'a> UpgradeEngine<'a> {
             // Under systemd (especially Restart=always + KillMode=control-group),
             // never call `systemctl stop`. Check whether systemd already restarted
             // or is activating the service; only call `systemctl start` if inactive/failed.
-            let current = self.systemd.inspect_unit(unit).ok().or_else(|| unit_info.cloned());
+            let current = self
+                .systemd
+                .inspect_unit(unit)
+                .ok()
+                .or_else(|| unit_info.cloned());
             let needs_start = current.as_ref().is_none_or(|info| {
-                matches!(info.active_state.as_str(), "inactive" | "failed" | "deactivating" | "")
+                matches!(
+                    info.active_state.as_str(),
+                    "inactive" | "failed" | "deactivating" | ""
+                )
             });
             if needs_start {
                 self.systemd.start_unit(unit)?;
@@ -1090,15 +1114,23 @@ fn backup_binary(source: &Path, backup_path: &Path, expected_sha256: &str) -> Re
 fn swap_binary_atomic(target_path: &Path, new_bytes: &[u8], expected_sha256: &str) -> Result<()> {
     write_atomic_fsync_preserving_mode(target_path, new_bytes)
         .with_context(|| format!("failed to atomically swap {}", target_path.display()))?;
-    let actual_sha = sha256_file(target_path)
-        .with_context(|| format!("failed to read back swapped binary {}", target_path.display()))?;
+    let actual_sha = sha256_file(target_path).with_context(|| {
+        format!(
+            "failed to read back swapped binary {}",
+            target_path.display()
+        )
+    })?;
     if actual_sha != expected_sha256 {
         bail!("swapped binary SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}");
     }
     Ok(())
 }
 
-fn restore_binary_atomic(backup_path: &Path, target_path: &Path, expected_sha256: &str) -> Result<()> {
+fn restore_binary_atomic(
+    backup_path: &Path,
+    target_path: &Path,
+    expected_sha256: &str,
+) -> Result<()> {
     let bytes = fs::read(backup_path)
         .with_context(|| format!("failed to read backup {}", backup_path.display()))?;
     let backup_sha = sha256_hex(&bytes);
@@ -1537,12 +1569,7 @@ mod tests {
         let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
 
         let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
-        let daemon = MockDaemon::new(
-            exe_path.clone(),
-            2000,
-            "0.4.78",
-            vec!["agent-a", "agent-b"],
-        );
+        let daemon = MockDaemon::new(exe_path.clone(), 2000, "0.4.78", vec!["agent-a", "agent-b"]);
         let systemd = MockSystemd::none();
         let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
         let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &systemd)
@@ -1673,9 +1700,8 @@ mod tests {
             on_start_daemon: None,
         };
         let abort_paths = UpgradePaths::from_root(temp.path().join("upgrade-abort"));
-        let abort_engine =
-            UpgradeEngine::new(abort_paths, &fetcher, &daemon_abort, &systemd_abort)
-                .with_ready_timeout(Duration::from_secs(2));
+        let abort_engine = UpgradeEngine::new(abort_paths, &fetcher, &daemon_abort, &systemd_abort)
+            .with_ready_timeout(Duration::from_secs(2));
         let aborted = abort_engine.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(aborted.exit_code, EXIT_FAIL);
         assert_eq!(aborted.cancelled_jobs, vec!["501", "502"]);
@@ -1738,12 +1764,8 @@ mod tests {
             let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
             let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
 
-            let daemon = MockDaemon::new(
-                exe_path.clone(),
-                5000,
-                "0.4.78",
-                vec!["agent-a", "agent-b"],
-            );
+            let daemon =
+                MockDaemon::new(exe_path.clone(), 5000, "0.4.78", vec!["agent-a", "agent-b"]);
             {
                 let mut st = daemon.state.lock().expect("lock");
                 st.post_swap_pid = post_pid;
@@ -1765,7 +1787,11 @@ mod tests {
                 outcome.message
             );
             // Prior binary restored byte-for-byte on disk
-            assert_eq!(fs::read(&exe_path).expect("read restored"), old_bytes, "case {name}");
+            assert_eq!(
+                fs::read(&exe_path).expect("read restored"),
+                old_bytes,
+                "case {name}"
+            );
 
             // last.json and rollback-latch.json persisted
             let record = read_last_record(&paths)
