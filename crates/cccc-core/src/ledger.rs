@@ -29,6 +29,11 @@ pub fn snapshot_decoded_records() -> u64 {
     snapshot::decoded_records()
 }
 
+#[cfg(test)]
+pub(crate) fn without_counting_decoded<T>(f: impl FnOnce() -> T) -> T {
+    snapshot::without_counting_decoded(f)
+}
+
 /// Visit a committed oldest-first snapshot without retaining Event payloads.
 /// Source identities and byte bounds are captured under the reader lock. Only
 /// the rotating active file is pinned; sealed archives open on demand with

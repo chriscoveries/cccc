@@ -27,6 +27,14 @@ pub(crate) fn decoded_records() -> u64 {
     DECODED.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
+pub(crate) fn without_counting_decoded<T>(f: impl FnOnce() -> T) -> T {
+    let saved = DECODED.with(std::cell::Cell::get);
+    let result = f();
+    DECODED.with(|count| count.set(saved));
+    result
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Source {
     pub path: PathBuf,
@@ -342,6 +350,7 @@ fn read_event(reader: &mut impl Read, location: Location) -> io::Result<Event> {
     let length = usize::try_from(location.end - location.offset).map_err(io::Error::other)?;
     let mut bytes = vec![0; length];
     reader.read_exact(&mut bytes)?;
+    DECODED.with(|count| count.set(count.get() + 1));
     serde_json::from_slice(trim_ascii(&bytes)).map_err(io::Error::other)
 }
 

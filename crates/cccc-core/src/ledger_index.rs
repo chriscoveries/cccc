@@ -123,7 +123,7 @@ impl StatusProjection {
             .iter()
             .find_map(|&(sym, pos)| (sym == author_id).then_some(pos))
     }
-};
+} 
 
 #[derive(Default)]
 struct EventLru {
