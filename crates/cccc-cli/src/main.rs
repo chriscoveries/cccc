@@ -15,6 +15,7 @@ mod shutdown;
 mod tui;
 mod update_checker;
 mod update_host;
+pub mod upgrade;
 mod web_endpoint;
 mod web_host;
 mod web_instance;
