@@ -731,7 +731,10 @@ pub(crate) fn stream_source_locations<T>(
 const FALLBACK_EVENT_TS: &str = "1970-01-01T00:00:00Z";
 
 fn synthetic_event_id(location: EventLocation) -> String {
-    format!("line-{}-{}-{}", location.source, location.offset, location.len)
+    format!(
+        "line-{}-{}-{}",
+        location.source, location.offset, location.len
+    )
 }
 
 const fn default_event_version() -> u8 {
@@ -778,10 +781,8 @@ fn visit_source_lines(
     mut on_line: impl FnMut(&[u8], usize, EventLocation),
 ) -> io::Result<()> {
     if is_gzip(path) {
-        let reader = BufReader::with_capacity(
-            LEDGER_READ_BUF_BYTES,
-            GzDecoder::new(File::open(path)?),
-        );
+        let reader =
+            BufReader::with_capacity(LEDGER_READ_BUF_BYTES, GzDecoder::new(File::open(path)?));
         return scan_lines(reader, source_index, false, &mut on_line);
     }
     let mut file = File::open(path)?;
