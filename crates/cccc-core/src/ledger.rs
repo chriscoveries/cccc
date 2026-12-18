@@ -19,6 +19,14 @@ pub use browser_delivery::{
     restrict_browser_delivery_status,
 };
 pub use reverse::visit_newest_first;
+pub use crate::ledger_index::{
+    ActivityEntry, ActivityKind, LocalRequestRecord, RequestStatusProjection,
+};
+
+/// Number of ledger records decoded by `Snapshot` on the current thread.
+pub fn snapshot_decoded_records() -> u64 {
+    snapshot::decoded_records()
+}
 
 /// Visit a committed oldest-first snapshot without retaining Event payloads.
 /// Source identities and byte bounds are captured under the reader lock. Only
@@ -337,7 +345,7 @@ fn append_locked(file: &mut File, encoded: &[u8]) -> io::Result<()> {
 #[track_caller]
 pub fn read_all(path: &Path) -> io::Result<Vec<Event>> {
     note_index_query("read_all");
-    crate::ledger_index::inspect(path, |events, _| events.to_vec())
+    crate::ledger_index::read_all(path)
 }
 
 #[cfg(test)]
@@ -636,17 +644,7 @@ pub fn events_after(path: &Path, event_id: &str, limit: usize) -> io::Result<Vec
         return Ok(Vec::new());
     }
     note_index_query("events_after");
-    crate::ledger_index::inspect(path, |events, positions| {
-        let Some(index) = positions.get(event_id).copied() else {
-            return Vec::new();
-        };
-        events
-            .iter()
-            .skip(index.saturating_add(1))
-            .take(limit)
-            .cloned()
-            .collect()
-    })
+    crate::ledger_index::events_after(path, event_id, limit)
 }
 
 /// Compute a projection without cloning the full history. The callback holds
@@ -672,6 +670,26 @@ pub fn inspect_status<T>(
 ) -> io::Result<T> {
     note_index_query("inspect_status");
     crate::ledger_index::inspect_status(path, inspect)
+}
+
+/// Read the incremental activity projection without decoding ledger records on a warm cache.
+pub fn inspect_activity<T>(
+    path: &Path,
+    inspect: impl FnOnce(&[ActivityEntry], &std::collections::HashMap<String, usize>) -> T,
+) -> io::Result<T> {
+    crate::ledger_index::inspect_activity(path, inspect)
+}
+
+/// Read the incremental request-status projection without decoding ledger records on a warm cache.
+pub fn inspect_request_status<T>(
+    path: &Path,
+    inspect: impl FnOnce(
+        &RequestStatusProjection,
+        &std::collections::HashMap<String, usize>,
+        &std::collections::HashMap<String, usize>,
+    ) -> T,
+) -> io::Result<T> {
+    crate::ledger_index::inspect_request_status(path, inspect)
 }
 
 #[track_caller]
