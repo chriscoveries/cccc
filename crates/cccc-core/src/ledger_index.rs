@@ -355,25 +355,24 @@ fn index_request_status(
                 .replies
                 .entry(source_event_id.to_owned())
                 .or_default();
-            if !entry.contains_key(&author) {
+            let author_len = author.len() as u64;
+            if let std::collections::hash_map::Entry::Vacant(slot) = entry.entry(author) {
                 added_bytes = added_bytes
                     .saturating_add(source_event_id.len() as u64)
-                    .saturating_add(author.len() as u64)
+                    .saturating_add(author_len)
                     .saturating_add(48);
-                entry.insert(author, position);
+                slot.insert(position);
             }
         }
     } else if event.kind == "chat.reply_request.cancelled"
         && let Some(source_event_id) = crate::user_requests::closes(event)
+        && let std::collections::hash_map::Entry::Vacant(slot) =
+            projection.cancellations.entry(source_event_id.to_owned())
     {
-        if !projection.cancellations.contains_key(source_event_id) {
-            added_bytes = added_bytes
-                .saturating_add(source_event_id.len() as u64)
-                .saturating_add(32);
-            projection
-                .cancellations
-                .insert(source_event_id.to_owned(), position);
-        }
+        added_bytes = added_bytes
+            .saturating_add(source_event_id.len() as u64)
+            .saturating_add(32);
+        slot.insert(position);
     }
     added_bytes
 }
