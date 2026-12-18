@@ -39,10 +39,24 @@ fn main() -> Result<()> {
     if let Some(result) = cccc_runtime::run_process_watchdog_from_args() {
         return Ok(result?);
     }
-    run()
+    build_runtime()?.block_on(run())
 }
 
-#[tokio::main]
+fn build_runtime() -> Result<tokio::runtime::Runtime> {
+    let mut builder = match std::env::var("CCCC_TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+    {
+        Some(1) => tokio::runtime::Builder::new_current_thread(),
+        Some(workers) if workers > 1 => {
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.worker_threads(workers);
+            builder
+        }
+        _ => tokio::runtime::Builder::new_multi_thread(),
+    };
+    Ok(builder.enable_all().build()?)
+}
 async fn run() -> Result<()> {
     cccc_core::build_info::initialize(env!("CCCC_SOURCE_ID"));
     // A daemon started by this process owns the device-session gateway.
