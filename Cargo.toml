@@ -113,6 +113,7 @@ same-file = "1.0.6"
 win32job = "2.0.3"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
 hound = "3.5"
+memchr = "2.7"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

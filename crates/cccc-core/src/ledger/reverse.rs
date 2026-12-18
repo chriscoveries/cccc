@@ -60,7 +60,7 @@ pub(super) fn visit_source_newest_first(
             buffer.extend_from_slice(&pending);
 
             let mut line_end = buffer.len();
-            while let Some(newline) = buffer[..line_end].iter().rposition(|byte| *byte == b'\n') {
+            while let Some(newline) = memchr::memrchr(b'\n', &buffer[..line_end]) {
                 if visit_line(&buffer[newline + 1..line_end], path, group_id, visit).is_break() {
                     return Ok(ControlFlow::Break(()));
                 }
