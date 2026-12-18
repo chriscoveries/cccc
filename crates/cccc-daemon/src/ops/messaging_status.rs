@@ -162,40 +162,44 @@ pub(super) fn open_local_requests_by_actor(
     let store = store(home)?;
     let group = store.load(group_id).map_err(OpError::not_found)?;
     let path = store.ledger_path(group_id).map_err(OpError::io)?;
-    ledger::inspect_status(&path, |events, positions, actor_generations| {
-        let mut candidates = Vec::new();
-        let (_, replies, cancellations) = collect_message_outcomes_from(
-            events
-                .iter()
-                .enumerate()
-                .inspect(|(_, event)| {
-                    if event.kind == "chat.message"
-                        && event.group_id == group_id
-                        && event.by == actor_id
-                        && event.data.get("message_mode").and_then(Value::as_str)
-                            == Some("request_reply")
-                        && !super::message_metadata::is_inbound_copy(event)
-                        && !is_cross_group_source(event)
-                        && !event.data.contains_key("connect_message")
-                    {
-                        candidates.push(*event);
-                    }
-                })
-                .filter(|(_, event)| event.kind != "runtime.delivery"),
-        );
-        candidates
-            .into_iter()
-            .filter(|event| !cancellations.contains_key(&event.id))
-            .filter(|event| {
-                let actors = actor_recipients(&group, positions, actor_generations, event, None);
-                let answers = replies.get(&event.id);
-                obligation_recipients(event, actors)
-                    .into_iter()
-                    .any(|recipient| {
-                        !answers.is_some_and(|answers| answers.contains_key(&recipient))
+    ledger::inspect_request_status(&path, |projection, positions, actor_generations| {
+        projection
+            .local_requests
+            .iter()
+            .filter(|request| request.group_id == group_id && request.by == actor_id)
+            .filter(|request| !projection.cancellations.contains_key(&request.id))
+            .filter(|request| {
+                let event_position = positions
+                    .get(&request.id)
+                    .copied()
+                    .unwrap_or(request.position);
+                let mut recipients: Vec<String> = actors::visible(&group)
+                    .filter(|actor| actor.id != request.by)
+                    .filter(|actor| {
+                        actor_generations
+                            .get(&actor.id)
+                            .map(|generation| event_position >= *generation)
+                            .unwrap_or_else(|| {
+                                actor.created_at.is_empty() || actor.created_at <= request.ts
+                            })
                     })
+                    .filter(|actor| {
+                        inbox::chat_is_for_actor(&group, &request.by, &request.to, &actor.id)
+                    })
+                    .map(|actor| actor.id.clone())
+                    .collect();
+                if request.targets_user {
+                    recipients.push("user".into());
+                }
+                if request.addresses_chet {
+                    recipients.push(actors::CHET_SERVICE_PRINCIPAL.into());
+                }
+                let answers = projection.replies.get(&request.id);
+                recipients.into_iter().any(|recipient| {
+                    !answers.is_some_and(|answers| answers.contains_key(&recipient))
+                })
             })
-            .map(|event| event.id.clone())
+            .map(|request| request.id.clone())
             .collect()
     })
     .map_err(OpError::io)
@@ -1424,5 +1428,52 @@ mod tests {
         assert_eq!(terminal_outcome(Some(2), Some(1)), (false, true));
         assert_eq!(terminal_outcome(Some(1), None), (true, false));
         assert_eq!(terminal_outcome(None, Some(1)), (false, true));
+    }
+
+    #[test]
+    fn open_local_requests_by_actor_reads_warm_projection_without_decoding_ledger() {
+        let temp = tempfile::tempdir().expect("home");
+        let home = HomeLayout::from_path(temp.path()).expect("layout");
+        let group_store = store(&home).expect("store");
+        let mut group = group_store.create("open_requests", "").expect("group");
+        actors::add(&mut group, cccc_contracts::Actor::new("peer1")).expect("peer1");
+        actors::add(&mut group, cccc_contracts::Actor::new("peer2")).expect("peer2");
+        group_store.save(&group).expect("save");
+        let path = group_store.ledger_path(&group.group_id).expect("ledger");
+
+        let mut req = Event::new("chat.message", &group.group_id);
+        req.by = "peer1".into();
+        req.data = json!({
+            "to": ["peer2"],
+            "message_mode": "request_reply",
+            "text": "need answer"
+        })
+        .as_object()
+        .cloned()
+        .expect("req data");
+        ledger::append(&path, &req).expect("append req");
+
+        let open = open_local_requests_by_actor(&home, &group.group_id, "peer1")
+            .expect("warm open_requests");
+        assert_eq!(open, vec![req.id.clone()]);
+
+        let decoded_before = ledger::snapshot_decoded_records();
+        let open_cached = open_local_requests_by_actor(&home, &group.group_id, "peer1")
+            .expect("cached open_requests");
+        assert_eq!(open_cached, vec![req.id.clone()]);
+        assert_eq!(ledger::snapshot_decoded_records(), decoded_before);
+
+        let mut reply = Event::new("chat.message", &group.group_id);
+        reply.by = "peer2".into();
+        reply.data = json!({"to": ["peer1"], "reply_to": req.id, "text": "done"})
+            .as_object()
+            .cloned()
+            .expect("reply data");
+        ledger::append(&path, &reply).expect("append reply");
+
+        let closed = open_local_requests_by_actor(&home, &group.group_id, "peer1")
+            .expect("closed open_requests");
+        assert!(closed.is_empty());
+        assert_eq!(ledger::snapshot_decoded_records(), decoded_before);
     }
 }

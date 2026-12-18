@@ -5,8 +5,9 @@
 
 use std::collections::HashMap;
 
-use cccc_contracts::{DaemonRequest, Event};
+use cccc_contracts::DaemonRequest;
 use cccc_core::context::ContextStore;
+use cccc_core::ledger::{ActivityEntry, ActivityKind};
 use cccc_core::{GroupDoc, HomeLayout, actors, inbox, ledger, permissions};
 use chrono::{Duration, SecondsFormat, Utc};
 use serde_json::{Value, json};
@@ -25,14 +26,11 @@ struct Counts {
 }
 
 impl Counts {
-    fn record_message(&mut self, event: &Event) {
+    fn record_message(&mut self, ts: &str, to: &[String]) {
         self.messages_sent += 1;
-        self.last_message_at.clone_from(&event.ts);
-        let to_user = event
-            .data
-            .get("to")
-            .and_then(Value::as_array)
-            .is_some_and(|to| to.iter().any(|item| item.as_str() == Some("user")));
+        self.last_message_at.clear();
+        self.last_message_at.push_str(ts);
+        let to_user = to.iter().any(|item| item == "user");
         self.messages_to_user += u64::from(to_user);
     }
 }
@@ -48,8 +46,8 @@ pub(super) fn activity(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     let path = store(home)?
         .ledger_path(&group.group_id)
         .map_err(OpError::io)?;
-    let counts = ledger::inspect_status(&path, |events, _, generations| {
-        count_events(&group, events, generations, &by, &since)
+    let counts = ledger::inspect_activity(&path, |entries, generations| {
+        count_entries(&group, entries, generations, &by, &since)
     })
     .map_err(OpError::io)?;
     let context = ContextStore::new(home.clone())
@@ -94,9 +92,9 @@ fn window_days(request: &DaemonRequest) -> Result<i64, OpError> {
         })
 }
 
-fn count_events(
+fn count_entries(
     group: &GroupDoc,
-    events: &[Event],
+    entries: &[ActivityEntry],
     generations: &HashMap<String, usize>,
     reader: &str,
     since: &str,
@@ -107,40 +105,29 @@ fn count_events(
             .get(actor_id)
             .is_none_or(|generation| index >= *generation)
     };
-    let readable = |event: &Event| {
-        reader == "user" || event.by == reader || inbox::is_for_actor(group, event, reader)
+    let readable = |by: &str, to: &[String]| {
+        reader == "user" || by == reader || inbox::chat_is_for_actor(group, by, to, reader)
     };
     let mut counts = HashMap::<String, Counts>::new();
-    for (index, event) in events.iter().enumerate() {
-        if event.ts.as_str() < since || !current(reader, index) {
+    for entry in entries {
+        let index = entry.position;
+        if entry.ts.as_str() < since || !current(reader, index) {
             continue;
         }
-        match event.kind.as_str() {
-            "chat.message" if current(&event.by, index) && readable(event) => counts
-                .entry(event.by.clone())
-                .or_default()
-                .record_message(event),
-            // Automation notices written before manual runs have no run_kind.
-            "system.notify"
-                if event.data.get("kind").and_then(Value::as_str) == Some("automation")
-                    && event
-                        .data
-                        .get("context")
-                        .and_then(|context| context.get("run_kind"))
-                        .and_then(Value::as_str)
-                        != Some("manual") =>
+        match &entry.kind {
+            ActivityKind::ChatMessage { by, to } if current(by, index) && readable(by, to) => {
+                counts
+                    .entry(by.clone())
+                    .or_default()
+                    .record_message(&entry.ts, to);
+            }
+            ActivityKind::ScheduledNotice { target_actor_id }
+                if current(target_actor_id, index) =>
             {
-                if let Some(target) = event
-                    .data
-                    .get("target_actor_id")
-                    .and_then(Value::as_str)
-                    .filter(|target| current(target, index))
-                {
-                    counts
-                        .entry(target.to_owned())
-                        .or_default()
-                        .scheduled_notices += 1;
-                }
+                counts
+                    .entry(target_actor_id.clone())
+                    .or_default()
+                    .scheduled_notices += 1;
             }
             _ => {}
         }
@@ -157,4 +144,69 @@ fn counts_json(counts: Option<&Counts>) -> Value {
         "scheduled_notices": counts.scheduled_notices,
         "last_message_at": counts.last_message_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cccc_contracts::{Actor, Event};
+
+    #[test]
+    fn activity_reads_warm_projection_without_decoding_ledger() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = HomeLayout::from_path(temp.path()).expect("layout");
+        let group_store = store(&home).expect("store");
+        let mut group = group_store.create("activity", "").expect("group");
+        actors::add(&mut group, Actor::new("peer1")).expect("add peer1");
+        group_store.save(&group).expect("save group");
+        let path = group_store.ledger_path(&group.group_id).expect("ledger");
+
+        let mut msg = Event::new("chat.message", &group.group_id);
+        msg.by = "peer1".into();
+        msg.data = json!({"to": ["user"], "text": "hello"})
+            .as_object()
+            .cloned()
+            .expect("msg data");
+        ledger::append(&path, &msg).expect("append msg");
+
+        let mut notice = Event::new("system.notify", &group.group_id);
+        notice.by = "system".into();
+        notice.data = json!({
+            "kind": "automation",
+            "target_actor_id": "peer1",
+            "context": {"run_kind": "scheduled"}
+        })
+        .as_object()
+        .cloned()
+        .expect("notice data");
+        ledger::append(&path, &notice).expect("append notice");
+
+        let request: DaemonRequest = serde_json::from_value(json!({
+            "op": "group_activity",
+            "args": {"group_id": group.group_id}
+        }))
+        .expect("request");
+
+        let first = activity(&home, &request).expect("warm activity");
+        assert_eq!(first["members"][0]["messages_sent"], 1);
+        assert_eq!(first["members"][0]["messages_to_user"], 1);
+        assert_eq!(first["members"][0]["scheduled_notices"], 1);
+
+        let decoded_before = ledger::snapshot_decoded_records();
+        let second = activity(&home, &request).expect("cached activity");
+        assert_eq!(second["members"][0]["messages_sent"], 1);
+        assert_eq!(ledger::snapshot_decoded_records(), decoded_before);
+
+        let mut msg2 = Event::new("chat.message", &group.group_id);
+        msg2.by = "peer1".into();
+        msg2.data = json!({"to": ["user"], "text": "second"})
+            .as_object()
+            .cloned()
+            .expect("msg2 data");
+        ledger::append(&path, &msg2).expect("append msg2");
+
+        let third = activity(&home, &request).expect("updated activity");
+        assert_eq!(third["members"][0]["messages_sent"], 2);
+        assert_eq!(ledger::snapshot_decoded_records(), decoded_before);
+    }
 }
