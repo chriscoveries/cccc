@@ -1,5 +1,5 @@
 use cccc_contracts::Event;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -8,7 +8,9 @@ use crate::ledger::{SourceRevision, read_all_uncached, revisions};
 
 mod cache;
 mod queries;
-pub(crate) use queries::{find_event, find_idempotent, find_relay, inspect, inspect_status};
+pub(crate) use queries::{
+    find_event, find_idempotent, find_relay, has_retired_receipt, inspect, inspect_status,
+};
 
 type ClientKey = (String, String, String);
 
@@ -20,6 +22,7 @@ struct LedgerIndex {
     client_ids: HashMap<ClientKey, usize>,
     relays: HashMap<String, usize>,
     actor_generations: HashMap<String, usize>,
+    retired_receipt_sources: HashSet<String>,
     estimated_bytes: u64,
 }
 
@@ -41,6 +44,7 @@ impl LedgerIndex {
         self.client_ids.clear();
         self.relays.clear();
         self.actor_generations.clear();
+        self.retired_receipt_sources.clear();
         for (position, event) in self.events.iter().enumerate() {
             self.positions.insert(event.id.clone(), position);
             if let Some(client_id) = event
@@ -55,6 +59,7 @@ impl LedgerIndex {
             }
             index_relay(&mut self.relays, &self.events, event, position);
             index_actor_generation(event, position, &mut self.actor_generations);
+            index_retired_receipt(event, &mut self.retired_receipt_sources);
         }
     }
 
@@ -73,6 +78,7 @@ impl LedgerIndex {
         }
         index_relay(&mut self.relays, &self.events, &event, position);
         index_actor_generation(&event, position, &mut self.actor_generations);
+        index_retired_receipt(&event, &mut self.retired_receipt_sources);
         self.estimated_bytes = self
             .estimated_bytes
             .saturating_add(estimate_event_bytes(&event));
@@ -99,6 +105,19 @@ fn index_actor_generation(
         .filter(|actor_id| !actor_id.is_empty())
     {
         actor_generations.insert(actor_id.to_owned(), position);
+    }
+}
+
+fn index_retired_receipt(event: &Event, retired_receipt_sources: &mut HashSet<String>) {
+    if !crate::group_bridge_retirement::is_retired_receipt(event) {
+        return;
+    }
+    if let Some(source_id) = event
+        .data
+        .get("source_event_id")
+        .and_then(serde_json::Value::as_str)
+    {
+        retired_receipt_sources.insert(source_id.to_owned());
     }
 }
 
@@ -515,6 +534,68 @@ mod tests {
                     "{source}, cold={cold}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn retired_receipt_index_tracks_cold_rebuild_and_incremental_append() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("ledger.jsonl");
+
+        let mut retired_before = Event::new("chat.cross_group_receipt", "g_src");
+        retired_before
+            .data
+            .insert("source_event_id".into(), "ev_retired_1".into());
+        retired_before
+            .data
+            .insert("group_bridge_retired".into(), true.into());
+        crate::ledger::append(&path, &retired_before).expect("append retired 1");
+
+        let mut connect_receipt = Event::new("chat.cross_group_receipt", "g_src");
+        connect_receipt
+            .data
+            .insert("source_event_id".into(), "ev_connect".into());
+        connect_receipt
+            .data
+            .insert("transport".into(), "connect".into());
+        connect_receipt
+            .data
+            .insert("remote_event_id".into(), "rem_1".into());
+        crate::ledger::append(&path, &connect_receipt).expect("append connect");
+
+        assert!(crate::ledger::has_retired_receipt(&path, "ev_retired_1").expect("warm 1"));
+        assert!(!crate::ledger::has_retired_receipt(&path, "ev_connect").expect("warm connect"));
+        assert!(!crate::ledger::has_retired_receipt(&path, "ev_other").expect("warm other"));
+
+        let mut retired_after = Event::new("chat.cross_group_receipt", "g_src");
+        retired_after
+            .data
+            .insert("source_event_id".into(), "ev_retired_2".into());
+        retired_after
+            .data
+            .insert("remote_event_id".into(), "rem_2".into());
+        crate::ledger::append(&path, &retired_after).expect("append retired 2");
+
+        for cold in [false, true] {
+            if cold {
+                cache::invalidate(&path);
+            }
+            assert!(
+                crate::ledger::has_retired_receipt(&path, "ev_retired_1").expect("retired 1"),
+                "cold={cold}"
+            );
+            assert!(
+                crate::ledger::has_retired_receipt(&path, "ev_retired_2").expect("retired 2"),
+                "cold={cold}"
+            );
+            assert!(
+                !crate::ledger::has_retired_receipt(&path, "ev_connect").expect("connect"),
+                "cold={cold}"
+            );
+            assert!(
+                !crate::ledger::has_retired_receipt(&path, "ev_other").expect("other"),
+                "cold={cold}"
+            );
         }
     }
 }

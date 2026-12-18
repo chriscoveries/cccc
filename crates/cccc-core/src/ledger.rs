@@ -700,6 +700,12 @@ pub fn find_relay(path: &Path, source_event_id: &str) -> io::Result<Option<Event
     crate::ledger_index::find_relay(path, source_event_id)
 }
 
+#[track_caller]
+pub fn has_retired_receipt(path: &Path, source_event_id: &str) -> io::Result<bool> {
+    note_index_query("has_retired_receipt");
+    crate::ledger_index::has_retired_receipt(path, source_event_id)
+}
+
 // An operator can audit an isolated replay for any remaining generic Event
 // index query. This emits only public source locations, never ledger content.
 #[track_caller]

@@ -72,3 +72,11 @@ pub(crate) fn find_relay(path: &Path, source_event_id: &str) -> io::Result<Optio
         .and_then(|position| index.events.get(*position))
         .cloned())
 }
+
+pub(crate) fn has_retired_receipt(path: &Path, source_event_id: &str) -> io::Result<bool> {
+    let entry = current(path)?;
+    let index = entry
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(index.retired_receipt_sources.contains(source_event_id))
+}
