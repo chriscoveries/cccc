@@ -323,7 +323,9 @@ pub fn check_apply_blocked(paths: &UpgradePaths) -> Option<String> {
     None
 }
 
-fn read_optional_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, UpgradeError> {
+fn read_optional_json<T: for<'de> Deserialize<'de>>(
+    path: &Path,
+) -> Result<Option<T>, UpgradeError> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -859,11 +861,9 @@ mod tests {
     fn tar_gz_extraction_extracts_binary_and_rejects_symlinks_or_traversal() {
         let bin_bytes = b"#!/bin/sh\necho cccc 0.4.79\n";
         let archive = make_tar_gz(&[("cccc-v0.4.79/cccc", bin_bytes)]);
-        let extracted = extract_binary_from_archive(
-            "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz",
-            &archive,
-        )
-        .expect("extract binary");
+        let extracted =
+            extract_binary_from_archive("cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz", &archive)
+                .expect("extract binary");
         assert_eq!(extracted, bin_bytes);
 
         // Symlink entry must be rejected
@@ -896,11 +896,7 @@ mod tests {
             header.set_size(4);
             header.set_mode(0o755);
             // Write raw path bytes with traversal directly into header name field
-            header
-                .as_gnu_mut()
-                .expect("gnu header")
-                .name[..7]
-                .copy_from_slice(b"../cccc");
+            header.as_gnu_mut().expect("gnu header").name[..7].copy_from_slice(b"../cccc");
             header.set_cksum();
             builder
                 .append(&header, &b"evil"[..])

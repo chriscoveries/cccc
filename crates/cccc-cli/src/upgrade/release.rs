@@ -147,8 +147,7 @@ pub fn fetch_and_verify_release(
     })?;
 
     let sums_bytes = fetcher.download_bytes(&sums_asset.browser_download_url)?;
-    let sums_text = String::from_utf8(sums_bytes)
-        .context("SHA256SUMS asset is not valid UTF-8")?;
+    let sums_text = String::from_utf8(sums_bytes).context("SHA256SUMS asset is not valid UTF-8")?;
 
     let archive_bytes = fetcher.download_bytes(&archive_asset.browser_download_url)?;
 

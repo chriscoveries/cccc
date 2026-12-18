@@ -250,8 +250,7 @@ mod auto_upgrade_tick_tests {
 
     use anyhow::{Result, bail};
     use cccc_core::upgrade::{
-        GitHubAsset, GitHubRelease, SHA256SUMS_ASSET_NAME, sha256_file, sha256_hex,
-        write_hold_file,
+        GitHubAsset, GitHubRelease, SHA256SUMS_ASSET_NAME, sha256_file, sha256_hex, write_hold_file,
     };
     use cccc_daemon::session_owner::{AgentIdentity, ShutdownMode, ShutdownReport};
     use flate2::Compression;
@@ -462,7 +461,10 @@ mod auto_upgrade_tick_tests {
             check_interval_hours: 6,
             ..defaults.clone()
         };
-        assert_eq!(auto_upgrade_interval(&custom), Duration::from_secs(6 * 3600));
+        assert_eq!(
+            auto_upgrade_interval(&custom),
+            Duration::from_secs(6 * 3600)
+        );
         let zero = AutoUpgradeSettings {
             check_interval_hours: 0,
             ..defaults.clone()
