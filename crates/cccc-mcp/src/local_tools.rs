@@ -351,7 +351,16 @@ async fn file(
     } else {
         crate::repo::resolve(root, &scope_relative(root, raw), false)?
     };
+    let web_bound = args.contains_key("_cccc_web_binding");
     if action == "blob_path" || action == "info" {
+        if web_bound
+            && path
+                .symlink_metadata()
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            return Err("permission_denied: path must not be a symlink".into());
+        }
         return Ok(tool_result(
             json!({"path":path,"bytes":path.metadata().map(|meta|meta.len()).unwrap_or(0)}),
         ));
@@ -360,7 +369,11 @@ async fn file(
     let home = home.clone();
     tokio::task::spawn_blocking(move || {
         revalidate(&home, &args)?;
-        crate::file_read::read(&path, &args)
+        if web_bound {
+            crate::file_read::read_no_follow(&path, &args)
+        } else {
+            crate::file_read::read(&path, &args)
+        }
     })
     .await
     .map_err(|error| format!("file read task failed: {error}"))?
