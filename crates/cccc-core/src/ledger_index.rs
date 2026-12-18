@@ -262,7 +262,10 @@ fn index_activity(event: &Event, position: usize, entries: &mut Vec<ActivityEntr
 
 fn connect_reply_author_from_event(event: &Event) -> Option<String> {
     let connect = event.data.get("connect_message")?.as_object()?;
-    if connect.get("reply_to").is_none_or(serde_json::Value::is_null) {
+    if connect
+        .get("reply_to")
+        .is_none_or(serde_json::Value::is_null)
+    {
         return None;
     }
     let instance_id = connect
@@ -273,7 +276,9 @@ fn connect_reply_author_from_event(event: &Event) -> Option<String> {
     if event.by != format!("connect:{instance_id}") {
         return None;
     }
-    let sender = connect.get("sender").and_then(serde_json::Value::as_object)?;
+    let sender = connect
+        .get("sender")
+        .and_then(serde_json::Value::as_object)?;
     let sender_id = sender.get("id").and_then(serde_json::Value::as_str)?;
     let generation = match sender.get("generation")? {
         serde_json::Value::String(value) => value.clone(),
@@ -551,11 +556,7 @@ fn relay_rank(event: &Event) -> u8 {
 // is never indexed. The transport writes its copy first; a later message can
 // replace it only by being a current copy where an earlier-release form held,
 // so a forward that copies the old client ID cannot hide the delivery.
-fn index_relay(
-    relays: &mut HashMap<String, (u8, usize)>,
-    event: &Event,
-    position: usize,
-) {
+fn index_relay(relays: &mut HashMap<String, (u8, usize)>, event: &Event, position: usize) {
     let rank = relay_rank(event);
     let Some(source_id) = event
         .data
@@ -680,7 +681,10 @@ mod tests {
 
         let index = current(&path).expect("caught up");
         assert_eq!(index.read().expect("index").locations.len(), 2);
-        assert_eq!(crate::ledger::read_all(&path).expect("caught up"), vec![first, second]);
+        assert_eq!(
+            crate::ledger::read_all(&path).expect("caught up"),
+            vec![first, second]
+        );
         let index = index.read().expect("index");
         assert_eq!(
             index.sources,
@@ -880,7 +884,9 @@ mod tests {
             inspect_request_status(&path, |proj, _, _| proj.local_requests.len()).expect("req");
         assert_eq!(req_len, 1);
         assert_eq!(
-            find_event(&path, &req.id).expect("find_event").map(|e| e.id),
+            find_event(&path, &req.id)
+                .expect("find_event")
+                .map(|e| e.id),
             Some(req.id.clone())
         );
         assert_eq!(
@@ -890,7 +896,9 @@ mod tests {
             Some(req.id.clone())
         );
         assert_eq!(
-            find_relay(&path, "src-1").expect("find_relay").map(|e| e.id),
+            find_relay(&path, "src-1")
+                .expect("find_relay")
+                .map(|e| e.id),
             Some(relay.id.clone())
         );
         assert_eq!(
@@ -999,10 +1007,9 @@ mod tests {
         file.sync_data().expect("sync");
         drop(writer);
 
-        let warm_activity = inspect_activity(&path, |entries, gens| {
-            (entries.to_vec(), gens.clone())
-        })
-        .expect("warm activity");
+        let warm_activity =
+            inspect_activity(&path, |entries, gens| (entries.to_vec(), gens.clone()))
+                .expect("warm activity");
         let warm_requests = inspect_request_status(&path, |proj, pos, gens| {
             (proj.clone(), pos.clone(), gens.clone())
         })
@@ -1010,10 +1017,9 @@ mod tests {
 
         cache::invalidate(&path);
 
-        let cold_activity = inspect_activity(&path, |entries, gens| {
-            (entries.to_vec(), gens.clone())
-        })
-        .expect("cold activity");
+        let cold_activity =
+            inspect_activity(&path, |entries, gens| (entries.to_vec(), gens.clone()))
+                .expect("cold activity");
         let cold_requests = inspect_request_status(&path, |proj, pos, gens| {
             (proj.clone(), pos.clone(), gens.clone())
         })

@@ -7,9 +7,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::ledger::snapshot::Snapshot;
 
-use super::{
-    ActivityEntry, LedgerIndex, RequestStatusProjection, current, current_with_snapshot,
-};
+use super::{ActivityEntry, LedgerIndex, RequestStatusProjection, current, current_with_snapshot};
 
 pub(crate) fn read_all(path: &Path) -> io::Result<Vec<Event>> {
     let (_, snapshot) = current_with_snapshot(path)?;
