@@ -7,9 +7,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::ledger::snapshot::Snapshot;
 
-use super::{
-    ActivityProjection, LedgerIndex, StatusProjection, current, current_with_snapshot,
-};
+use super::{ActivityProjection, LedgerIndex, StatusProjection, current, current_with_snapshot};
 
 pub(crate) fn read_all(path: &Path) -> io::Result<Vec<Event>> {
     let (_, snapshot) = current_with_snapshot(path)?;
@@ -108,11 +106,7 @@ pub(crate) fn events_at_positions(
     Ok(resolved)
 }
 
-pub(crate) fn prefix_candidates(
-    path: &Path,
-    from: usize,
-    prefix: &str,
-) -> io::Result<Vec<Event>> {
+pub(crate) fn prefix_candidates(path: &Path, from: usize, prefix: &str) -> io::Result<Vec<Event>> {
     let entry = current(path)?;
     let mut matched: Vec<usize> = {
         let index = entry
@@ -181,11 +175,7 @@ pub(crate) fn inspect_activity<T>(
 
 pub(crate) fn inspect_status_projection<T>(
     path: &Path,
-    inspect: impl FnOnce(
-        &StatusProjection,
-        &HashMap<String, usize>,
-        &HashMap<String, usize>,
-    ) -> T,
+    inspect: impl FnOnce(&StatusProjection, &HashMap<String, usize>, &HashMap<String, usize>) -> T,
 ) -> io::Result<T> {
     let entry = current(path)?;
     let index = entry

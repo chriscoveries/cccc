@@ -91,7 +91,8 @@ pub(super) fn full_reply_target(
     let Some(generation) = generation else {
         return Ok(None);
     };
-    let candidates = ledger::prefix_candidates(&path, generation, &reply_to).map_err(OpError::io)?;
+    let candidates =
+        ledger::prefix_candidates(&path, generation, &reply_to).map_err(OpError::io)?;
     let event = resolve(&candidates, 0, &reply_to, |event| {
         readable_by(&group, event, &author)
     })?

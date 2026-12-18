@@ -98,9 +98,7 @@ pub(super) fn check_reply_registrations(
                 .data
                 .get("to")
                 .and_then(Value::as_array)
-                .is_some_and(|audience| {
-                    audience.iter().any(|member| member.as_str() == Some(id))
-                })
+                .is_some_and(|audience| audience.iter().any(|member| member.as_str() == Some(id)))
     };
     let replaced = ledger::inspect_positions_and_generations(&path, |positions, generations| {
         members

@@ -1383,15 +1383,17 @@ fn message_deliver(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     let ledger_path = store(home)?
         .ledger_path(&group.group_id)
         .map_err(OpError::io)?;
-    let (source_position, generations) =
-        cccc_core::ledger::inspect_positions_and_generations(&ledger_path, |positions, generations| {
+    let (source_position, generations) = cccc_core::ledger::inspect_positions_and_generations(
+        &ledger_path,
+        |positions, generations| {
             positions
                 .get(&source.id)
                 .copied()
                 .map(|pos| (pos, generations.clone()))
-        })
-        .map_err(OpError::io)?
-        .ok_or_else(|| OpError::new("event_not_found", "source event is not in the ledger"))?;
+        },
+    )
+    .map_err(OpError::io)?
+    .ok_or_else(|| OpError::new("event_not_found", "source event is not in the ledger"))?;
     let mut requested = Vec::new();
     for value in actor_ids {
         let actor_id = value

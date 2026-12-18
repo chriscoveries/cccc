@@ -159,7 +159,10 @@ pub(super) fn for_loaded_events(
     events: &[Event],
     restrict_browser_delivery: bool,
 ) -> Result<BTreeMap<String, Value>, OpError> {
-    let ids = events.iter().map(|event| event.id.clone()).collect::<Vec<_>>();
+    let ids = events
+        .iter()
+        .map(|event| event.id.clone())
+        .collect::<Vec<_>>();
     StatusSnapshot::with_preloaded(home, group_id, &ids, Some(events), |snapshot| {
         snapshot.for_events(&ids, restrict_browser_delivery)
     })
@@ -211,9 +214,11 @@ pub(super) fn open_local_requests_by_actor(
                 if req.addresses_chet {
                     recipients.push(actors::CHET_SERVICE_PRINCIPAL);
                 }
-                recipients
-                    .into_iter()
-                    .any(|recipient| projection.reply_position(req.id.as_ref(), recipient).is_none())
+                recipients.into_iter().any(|recipient| {
+                    projection
+                        .reply_position(req.id.as_ref(), recipient)
+                        .is_none()
+                })
             })
             .map(|req| req.id.to_string())
             .collect()
@@ -261,7 +266,7 @@ impl StatusSnapshot {
     ) -> Result<T, OpError> {
         Self::with_preloaded(home, group_id, event_ids, None, use_snapshot)
     }
-    
+
     fn with_preloaded<T>(
         home: &HomeLayout,
         group_id: &str,
@@ -332,7 +337,8 @@ impl StatusSnapshot {
                 if let Some((pos, cancel_id)) = projection.cancellations.get(id) {
                     cancellation_positions.insert(event_id.clone(), *pos);
                     positions_to_fetch.push(*pos);
-                    if let Some(&receipt_pos) = projection.connect_receipts.get(cancel_id.as_ref()) {
+                    if let Some(&receipt_pos) = projection.connect_receipts.get(cancel_id.as_ref())
+                    {
                         connect_receipt_positions.push(receipt_pos);
                         positions_to_fetch.push(receipt_pos);
                     }
@@ -651,7 +657,8 @@ impl StatusSnapshot {
             status.insert("reply_route".into(), json!("composer"));
         }
         let (replied, cancelled) = terminal_outcome(user_reply, cancellation);
-        if replied && let Some(reply) = user_reply.and_then(|position| self.fetched.get(&position)) {
+        if replied && let Some(reply) = user_reply.and_then(|position| self.fetched.get(&position))
+        {
             status.insert("reply_event_id".into(), json!(reply.id));
             status.insert("reply_by".into(), json!(reply.by));
         }
@@ -1562,8 +1569,8 @@ mod tests {
                 .expect("args")
                 .clone(),
         };
-        let _ =
-            crate::ops::group_activity::activity(&home, &activity_req).expect("warm group_activity");
+        let _ = crate::ops::group_activity::activity(&home, &activity_req)
+            .expect("warm group_activity");
 
         let before_open = ledger::snapshot_decoded_records();
         let page_res = crate::ops::reply_requests::page(&home, &page_req).expect("open_requests");
@@ -1575,8 +1582,7 @@ mod tests {
         );
 
         let before_activity = ledger::snapshot_decoded_records();
-        let _ =
-            crate::ops::group_activity::activity(&home, &activity_req).expect("group_activity");
+        let _ = crate::ops::group_activity::activity(&home, &activity_req).expect("group_activity");
         assert_eq!(
             ledger::snapshot_decoded_records() - before_activity,
             0,

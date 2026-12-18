@@ -12,6 +12,10 @@ use std::time::SystemTime;
 mod browser_delivery;
 mod reverse;
 pub(crate) mod snapshot;
+pub use crate::ledger_index::{
+    ActivityEntry, ActivityKind, ActivityProjection, LocalRequestRecord, StatusProjection,
+    StringPool,
+};
 pub use browser_delivery::{
     BROWSER_DELIVERY_DETAILS_RESTRICTED, BROWSER_DELIVERY_TRANSPORT,
     RESTRICT_BROWSER_DELIVERY_DETAILS, has_browser_delivery_diagnostics,
@@ -19,10 +23,6 @@ pub use browser_delivery::{
     restrict_browser_delivery_status,
 };
 pub use reverse::visit_newest_first;
-pub use crate::ledger_index::{
-    ActivityEntry, ActivityKind, ActivityProjection, LocalRequestRecord, StatusProjection,
-    StringPool,
-};
 
 /// Number of ledger records decoded by Snapshot on the current thread.
 pub fn snapshot_decoded_records() -> u64 {
@@ -723,11 +723,7 @@ pub fn events_at_positions(
 }
 
 /// Fetch events at or after `from` whose ID starts with `prefix` without scanning the ledger.
-pub fn prefix_candidates(
-    path: &Path,
-    from: usize,
-    prefix: &str,
-) -> io::Result<Vec<Event>> {
+pub fn prefix_candidates(path: &Path, from: usize, prefix: &str) -> io::Result<Vec<Event>> {
     crate::ledger_index::prefix_candidates(path, from, prefix)
 }
 

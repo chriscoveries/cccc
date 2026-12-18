@@ -44,14 +44,8 @@ impl StringPool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityKind {
-    ChatMessage {
-        by: u32,
-        to_start: u32,
-        to_len: u16,
-    },
-    ScheduledNotice {
-        target_actor_id: u32,
-    },
+    ChatMessage { by: u32, to_start: u32, to_len: u16 },
+    ScheduledNotice { target_actor_id: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,7 +117,7 @@ impl StatusProjection {
             .iter()
             .find_map(|&(sym, pos)| (sym == author_id).then_some(pos))
     }
-} 
+}
 
 #[derive(Default)]
 struct EventLru {
@@ -236,7 +230,8 @@ impl LedgerIndex {
         }
         index_relay(&mut self.relays, &event, position);
         index_actor_generation(&event, position, &mut self.actor_generations);
-        added_bytes = added_bytes.saturating_add(index_activity(&event, position, &mut self.activity));
+        added_bytes =
+            added_bytes.saturating_add(index_activity(&event, position, &mut self.activity));
         added_bytes = added_bytes.saturating_add(index_status(&event, position, &mut self.status));
         self.projection_bytes = self.projection_bytes.saturating_add(added_bytes);
         self.events_lru.insert(position, event);
@@ -337,7 +332,10 @@ fn index_activity(event: &Event, position: usize, projection: &mut ActivityProje
 
 fn connect_reply_author_from_event(event: &Event) -> Option<String> {
     let connect = event.data.get("connect_message")?.as_object()?;
-    if connect.get("reply_to").is_none_or(serde_json::Value::is_null) {
+    if connect
+        .get("reply_to")
+        .is_none_or(serde_json::Value::is_null)
+    {
         return None;
     }
     let instance_id = connect
@@ -348,7 +346,9 @@ fn connect_reply_author_from_event(event: &Event) -> Option<String> {
     if event.by != format!("connect:{instance_id}") {
         return None;
     }
-    let sender = connect.get("sender").and_then(serde_json::Value::as_object)?;
+    let sender = connect
+        .get("sender")
+        .and_then(serde_json::Value::as_object)?;
     let sender_id = sender.get("id").and_then(serde_json::Value::as_str)?;
     let generation = match sender.get("generation")? {
         serde_json::Value::String(value) => value.clone(),
@@ -461,7 +461,10 @@ fn index_status(event: &Event, position: usize, projection: &mut StatusProjectio
             } else {
                 projection.pool.intern(&event.by)
             };
-            let entry = projection.replies.entry(source_event_id.into()).or_default();
+            let entry = projection
+                .replies
+                .entry(source_event_id.into())
+                .or_default();
             if !entry.iter().any(|&(sym, _)| sym == author_sym) {
                 added_bytes = added_bytes.saturating_add(16);
                 entry.push((author_sym, position));
@@ -482,8 +485,14 @@ fn index_status(event: &Event, position: usize, projection: &mut StatusProjectio
         }
     } else if event.kind == "runtime.delivery"
         && let (Some(source_event_id), Some(actor_id), Some(_state)) = (
-            event.data.get("source_event_id").and_then(serde_json::Value::as_str),
-            event.data.get("actor_id").and_then(serde_json::Value::as_str),
+            event
+                .data
+                .get("source_event_id")
+                .and_then(serde_json::Value::as_str),
+            event
+                .data
+                .get("actor_id")
+                .and_then(serde_json::Value::as_str),
             event.data.get("state").and_then(serde_json::Value::as_str),
         )
     {
@@ -500,7 +509,11 @@ fn index_status(event: &Event, position: usize, projection: &mut StatusProjectio
         }
     } else if event.kind == "chat.cross_group_receipt"
         && event.by == "system"
-        && event.data.get("transport").and_then(serde_json::Value::as_str) == Some("connect")
+        && event
+            .data
+            .get("transport")
+            .and_then(serde_json::Value::as_str)
+            == Some("connect")
         && let Some(source_event_id) = event
             .data
             .get("source_event_id")
@@ -524,7 +537,11 @@ fn index_status(event: &Event, position: usize, projection: &mut StatusProjectio
         })
     {
         let mut any_listed = false;
-        if let Some(ids) = event.data.get("event_ids").and_then(serde_json::Value::as_array) {
+        if let Some(ids) = event
+            .data
+            .get("event_ids")
+            .and_then(serde_json::Value::as_array)
+        {
             for id in ids
                 .iter()
                 .filter_map(serde_json::Value::as_str)
@@ -737,11 +754,7 @@ fn relay_rank(event: &Event) -> u8 {
 // is never indexed. The transport writes its copy first; a later message can
 // replace it only by being a current copy where an earlier-release form held,
 // so a forward that copies the old client ID cannot hide the delivery.
-fn index_relay(
-    relays: &mut HashMap<String, (u8, usize)>,
-    event: &Event,
-    position: usize,
-) {
+fn index_relay(relays: &mut HashMap<String, (u8, usize)>, event: &Event, position: usize) {
     let rank = relay_rank(event);
     let Some(source_id) = event
         .data
@@ -866,7 +879,10 @@ mod tests {
 
         let index = current(&path).expect("caught up");
         assert_eq!(index.read().expect("index").locations.len(), 2);
-        assert_eq!(crate::ledger::read_all(&path).expect("caught up"), vec![first, second]);
+        assert_eq!(
+            crate::ledger::read_all(&path).expect("caught up"),
+            vec![first, second]
+        );
         let index = index.read().expect("index");
         assert_eq!(
             index.sources,
@@ -1047,21 +1063,19 @@ mod tests {
         let _ = current(&path).expect("warm index");
         let decoded_before = crate::ledger::snapshot::decoded_records();
 
-        let activity_len =
-            inspect_activity(&path, |proj, _| proj.entries.len()).expect("activity");
+        let activity_len = inspect_activity(&path, |proj, _| proj.entries.len()).expect("activity");
         assert_eq!(activity_len, 1);
         let req_len =
             inspect_status_projection(&path, |proj, _, _| proj.local_requests.len()).expect("req");
         assert_eq!(req_len, 1);
         assert!(!has_retired_receipt(&path, &req.id).expect("retired"));
         assert_eq!(
-            find_event(&path, &req.id).expect("find_event").map(|e| e.id),
+            find_event(&path, &req.id)
+                .expect("find_event")
+                .map(|e| e.id),
             Some(req.id.clone())
         );
-        assert_eq!(
-            events_at_positions(&path, &[0]).expect("at_pos").len(),
-            1
-        );
+        assert_eq!(events_at_positions(&path, &[0]).expect("at_pos").len(), 1);
         assert_eq!(
             crate::ledger::snapshot::decoded_records(),
             decoded_before,
