@@ -347,6 +347,9 @@ async fn file(
             .get("group_id")
             .and_then(Value::as_str)
             .ok_or("group_id is required")?;
+        if args.contains_key("_cccc_web_binding") {
+            web_blob_path(home, group_id, args, raw)?;
+        }
         cccc_core::blobs::resolve(home, group_id, raw).map_err(|error| error.to_string())?
     } else {
         crate::repo::resolve(root, &scope_relative(root, raw), false)?
@@ -365,6 +368,110 @@ async fn file(
     .await
     .map_err(|error| format!("file read task failed: {error}"))?
     .map_err(Into::into)
+}
+
+fn web_blob_path(
+    home: &HomeLayout,
+    group_id: &str,
+    args: &Map<String, Value>,
+    raw: &str,
+) -> Result<(), String> {
+    let actor_id = args.get("by").and_then(Value::as_str).unwrap_or_default();
+    let name = raw.strip_prefix("state/blobs/").unwrap_or(raw);
+    if web_blob_attached(home, group_id, actor_id, name)? {
+        Ok(())
+    } else {
+        Err("permission_denied: blob is not part of this conversation".into())
+    }
+}
+
+fn web_blob_attached(
+    home: &HomeLayout,
+    group_id: &str,
+    actor_id: &str,
+    name: &str,
+) -> Result<bool, String> {
+    let store = cccc_core::GroupStore::new(home.clone()).map_err(|error| error.to_string())?;
+    let group = store.load(group_id).map_err(|error| error.to_string())?;
+    let Some(actor) = group.actors.iter().find(|actor| actor.id == actor_id) else {
+        return Ok(false);
+    };
+    let ledger = store
+        .ledger_path(group_id)
+        .map_err(|error| error.to_string())?;
+    let mut attached = false;
+    let mut same_generation = false;
+    let mut role_addressed = Vec::new();
+    cccc_core::ledger::visit_newest_first(&ledger, |event| {
+        if event.kind == "actor.add"
+            && let Some(record) = event.data.get("actor")
+            && record["id"] == actor_id
+        {
+            same_generation = record["created_at"].as_str() == Some(actor.created_at.as_str());
+            return std::ops::ControlFlow::Break(());
+        }
+        let carried = event.kind == "chat.message"
+            && event
+                .data
+                .get("attachments")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("path"))
+                        .filter_map(Value::as_str)
+                        .any(|path| path.strip_prefix("state/blobs/").unwrap_or(path) == name)
+                });
+        if carried {
+            let recipients: Vec<&str> = event
+                .data
+                .get("to")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let direct = recipients.is_empty()
+                || recipients.contains(&actor_id)
+                || recipients.contains(&"@all");
+            if event.by == actor_id
+                || (direct && cccc_core::inbox::is_for_actor(&group, &event, actor_id))
+            {
+                attached = true;
+            } else if recipients
+                .iter()
+                .any(|to| matches!(*to, "@peers" | "@foreman"))
+            {
+                // A role can change after the message. Use the actual receipt
+                // rather than projecting the recipient's current role.
+                role_addressed.push(event.id);
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    })
+    .map_err(|error| error.to_string())?;
+    if !same_generation {
+        return Ok(false);
+    }
+    if attached {
+        return Ok(true);
+    }
+    for event_id in role_addressed {
+        let states = cccc_core::inbox::delivery_states(
+            home,
+            &group,
+            std::slice::from_ref(&actor.id),
+            &event_id,
+        )
+        .map_err(|error| error.to_string())?;
+        if states
+            .get(actor_id)
+            .is_some_and(|(state, _)| state == "accepted")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Files one message may carry; IM bridges split larger sets on their own.
@@ -571,7 +678,92 @@ fn timeout(args: &Map<String, Value>) -> u64 {
 mod tests {
     use super::{command, send_paths, timeout};
     use crate::local_patch::apply as apply_codex_patch;
+    use cccc_core::HomeLayout;
     use serde_json::json;
+
+    #[test]
+    fn web_model_blob_reads_require_a_message_in_the_actor_generation() {
+        let temp = tempfile::tempdir().expect("home");
+        let home = HomeLayout::from_path(temp.path().join("home")).expect("layout");
+        let store = cccc_core::GroupStore::new(home.clone()).expect("store");
+        let mut group = store.create("blob boundary", "").expect("group");
+        let group_id = group.group_id.clone();
+        let ledger = store.ledger_path(&group_id).expect("ledger");
+        let record_actor = |actor: &cccc_contracts::Actor| {
+            let mut add = cccc_contracts::Event::new("actor.add", &group_id);
+            add.data.insert("actor".into(), json!(actor));
+            cccc_core::ledger::append(&ledger, &add).expect("record actor generation");
+        };
+        for id in ["sender", "recipient", "other"] {
+            let actor =
+                cccc_core::actors::add(&mut group, cccc_contracts::Actor::new(id)).expect("actor");
+            record_actor(&actor);
+        }
+        store.save(&group).expect("save");
+        let blob = cccc_core::blobs::store(&home, &group.group_id, b"owned").expect("blob");
+        let mut event = cccc_contracts::Event::new("chat.message", &group.group_id);
+        event.by = "sender".into();
+        event.data.insert("to".into(), json!(["recipient"]));
+        event
+            .data
+            .insert("attachments".into(), json!([{"path":blob.path}]));
+        cccc_core::ledger::append(&ledger, &event).expect("append");
+        let name = blob
+            .path
+            .strip_prefix("state/blobs/")
+            .expect("relative blob");
+        assert!(super::web_blob_attached(&home, &group.group_id, "sender", name).expect("sent"));
+        assert!(
+            super::web_blob_attached(&home, &group.group_id, "recipient", name).expect("received")
+        );
+        assert!(!super::web_blob_attached(&home, &group.group_id, "other", name).expect("foreign"));
+
+        let role_blob =
+            cccc_core::blobs::store(&home, &group.group_id, b"role only").expect("role blob");
+        let mut role_message = cccc_contracts::Event::new("chat.message", &group.group_id);
+        role_message.by = "other".into();
+        role_message.data.insert("to".into(), json!(["@foreman"]));
+        role_message
+            .data
+            .insert("attachments".into(), json!([{"path":role_blob.path}]));
+        cccc_core::ledger::append(&ledger, &role_message).expect("record role message");
+        let role_name = role_blob
+            .path
+            .strip_prefix("state/blobs/")
+            .expect("relative blob");
+        assert!(
+            !super::web_blob_attached(&home, &group.group_id, "sender", role_name)
+                .expect("current role alone is not delivery evidence")
+        );
+        let mut delivery = cccc_contracts::Event::new("runtime.delivery", &group.group_id);
+        delivery.data = json!({
+            "actor_id": "sender",
+            "source_event_id": role_message.id,
+            "state": "accepted",
+            "transport": "fixture",
+        })
+        .as_object()
+        .expect("delivery payload")
+        .clone();
+        cccc_core::ledger::append(&ledger, &delivery).expect("record delivery");
+        assert!(
+            super::web_blob_attached(&home, &group.group_id, "sender", role_name)
+                .expect("delivery receipt authorizes access")
+        );
+
+        let replacement = group
+            .actors
+            .iter_mut()
+            .find(|actor| actor.id == "recipient")
+            .expect("recipient");
+        replacement.created_at = "2026-01-02T03:04:05Z".into();
+        record_actor(replacement);
+        store.save(&group).expect("save replacement");
+        assert!(
+            !super::web_blob_attached(&home, &group.group_id, "recipient", name)
+                .expect("earlier actor generation")
+        );
+    }
 
     #[cfg(windows)]
     #[test]
