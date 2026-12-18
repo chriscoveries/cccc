@@ -245,7 +245,14 @@ impl DeepSeekSupervisor {
                 Err(RecvTimeoutError::Disconnected) => return Err(SupervisorError::Eof),
             };
             let value = self.protocol.feed_line(frame.trim_ascii_end())?;
-            if value.get("id") == Some(&serde_json::json!(request_id)) {
+            if value.get("method") == Some(&serde_json::json!("session/request_permission"))
+                && let Some(id) = value.get("id")
+            {
+                self.pending_permissions.insert(id.to_string());
+            }
+            if value.get("method").is_none()
+                && value.get("id") == Some(&serde_json::json!(request_id))
+            {
                 if self.active_request_id == Some(request_id) {
                     self.active_request_id = None;
                 }

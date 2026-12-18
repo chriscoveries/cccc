@@ -145,6 +145,62 @@ fn permission_request_id_collision_does_not_complete_the_active_prompt() {
     assert_eq!(supervisor.active_request_id, Some(3));
 }
 
+#[test]
+fn recv_response_ignores_colliding_permission_request_and_tracks_it() {
+    let mut supervisor = DeepSeekSupervisor::default();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    supervisor
+        .protocol
+        .register(&serde_json::json!(2))
+        .expect("register request id");
+    supervisor.active_request_id = Some(2);
+    supervisor.stdout_rx = Some(receiver);
+    sender
+        .send(Some(
+            br#"{"jsonrpc":"2.0","id":2,"method":"session/request_permission","params":{"sessionId":"session","options":[]}}"#
+                .to_vec(),
+        ))
+        .expect("permission frame");
+    sender
+        .send(Some(
+            br#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1"}}"#.to_vec(),
+        ))
+        .expect("response frame");
+
+    let response = supervisor
+        .recv_response(2, Duration::from_millis(100))
+        .expect("matching response");
+    assert_eq!(response["result"]["sessionId"], "s-1");
+    assert_eq!(supervisor.active_request_id, None);
+    assert!(supervisor.pending_permissions.contains("2"));
+}
+
+#[test]
+fn recv_response_keeps_active_request_when_only_colliding_permission_arrives() {
+    let mut supervisor = DeepSeekSupervisor::default();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    supervisor
+        .protocol
+        .register(&serde_json::json!(2))
+        .expect("register request id");
+    supervisor.active_request_id = Some(2);
+    supervisor.stdout_rx = Some(receiver);
+    sender
+        .send(Some(
+            br#"{"jsonrpc":"2.0","id":2,"method":"session/request_permission","params":{"sessionId":"session","options":[]}}"#
+                .to_vec(),
+        ))
+        .expect("permission frame");
+    drop(sender);
+
+    assert!(matches!(
+        supervisor.recv_response(2, Duration::from_millis(100)),
+        Err(SupervisorError::Eof)
+    ));
+    assert_eq!(supervisor.active_request_id, Some(2));
+    assert!(supervisor.pending_permissions.contains("2"));
+}
+
 #[cfg(unix)]
 #[test]
 fn unread_stdout_frames_apply_bounded_backpressure() {
