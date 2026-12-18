@@ -15,10 +15,12 @@ use std::time::SystemTime;
 #[cfg(test)]
 thread_local! {
     static GZIP_READERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
     static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
 pub(crate) fn decoded_records() -> u64 {
     // Snapshot decoding is synchronous on the query thread. Parallel tests
     // must not count each other's unrelated history reads.
@@ -219,7 +221,6 @@ impl Snapshot {
                     break;
                 }
                 line_no += 1;
-                #[cfg(test)]
                 DECODED.with(|count| count.set(count.get() + 1));
                 let raw = trim_ascii(&line);
                 if validated {
