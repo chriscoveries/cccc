@@ -1315,7 +1315,7 @@ mod tests {
                 assert_eq!(snapshot.reply_positions.len(), 1);
                 assert_eq!(snapshot.cancellation_positions.len(), 1);
                 let position = snapshot.cancellation_positions[&wanted];
-                assert_eq!(snapshot.events[position].id, wanted_cancel);
+                assert_eq!(snapshot.fetched[&position].id, wanted_cancel);
                 assert!(snapshot.reply_positions[&wanted]["system"] < position);
                 assert_eq!(snapshot.retired_bridge.len(), 1);
                 assert!(snapshot.retired_bridge.contains(&wanted));
