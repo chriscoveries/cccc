@@ -162,10 +162,10 @@ pub(super) fn open_local_requests_by_actor(
     let store = store(home)?;
     let group = store.load(group_id).map_err(OpError::not_found)?;
     let path = store.ledger_path(group_id).map_err(OpError::io)?;
-    let mut candidates = Vec::new();
-    let mut deliveries = DeliveryStatuses::new();
-    let mut replies = ReplyPositions::new();
-    let mut cancellations = CancellationPositions::new();
+    let candidates = std::cell::RefCell::new(Vec::new());
+    let deliveries = std::cell::RefCell::new(DeliveryStatuses::new());
+    let replies = std::cell::RefCell::new(ReplyPositions::new());
+    let cancellations = std::cell::RefCell::new(CancellationPositions::new());
     ledger::fold_status(
         &path,
         |position, event, _positions, _actor_generations| {
@@ -177,20 +177,23 @@ pub(super) fn open_local_requests_by_actor(
                 && !is_cross_group_source(event)
                 && !event.data.contains_key("connect_message")
             {
-                candidates.push(event.clone());
+                candidates.borrow_mut().push(event.clone());
             }
             if event.kind != "runtime.delivery" {
                 record_message_outcome(
                     position,
                     event,
-                    &mut deliveries,
-                    &mut replies,
-                    &mut cancellations,
+                    &mut deliveries.borrow_mut(),
+                    &mut replies.borrow_mut(),
+                    &mut cancellations.borrow_mut(),
                 );
             }
         },
         |positions, actor_generations| {
+            let cancellations = cancellations.borrow();
+            let replies = replies.borrow();
             candidates
+                .take()
                 .into_iter()
                 .filter(|event| !cancellations.contains_key(&event.id))
                 .filter(|event| {
