@@ -80,18 +80,23 @@ pub(super) fn full_reply_target(
     let path = crate::dispatch::store(home)?
         .ledger_path(&group.group_id)
         .map_err(OpError::io)?;
-    ledger::inspect_status(&path, |events, positions, generations| {
+    let generation = ledger::inspect_positions_and_generations(&path, |positions, generations| {
         if positions.contains_key(&reply_to) {
-            return Ok(None);
+            None
+        } else {
+            Some(generations.get(&author).copied().unwrap_or(0))
         }
-        let generation = generations.get(&author).copied().unwrap_or(0);
-        let event = resolve(events, generation, &reply_to, |event| {
-            readable_by(&group, event, &author)
-        })?
-        .ok_or_else(|| OpError::new("event_not_found", format!("event not found: {reply_to}")))?;
-        Ok(Some(event.id.clone()))
     })
-    .map_err(OpError::io)?
+    .map_err(OpError::io)?;
+    let Some(generation) = generation else {
+        return Ok(None);
+    };
+    let candidates = ledger::prefix_candidates(&path, generation, &reply_to).map_err(OpError::io)?;
+    let event = resolve(&candidates, 0, &reply_to, |event| {
+        readable_by(&group, event, &author)
+    })?
+    .ok_or_else(|| OpError::new("event_not_found", format!("event not found: {reply_to}")))?;
+    Ok(Some(event.id.clone()))
 }
 
 /// `request` with its `reply_to` replaced by the resolved full ID, so every

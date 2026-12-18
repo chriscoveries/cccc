@@ -89,20 +89,20 @@ pub(super) fn check_reply_registrations(
     let path = store(home)?
         .ledger_path(&group.group_id)
         .map_err(OpError::io)?;
-    let replaced = ledger::inspect_status(&path, |events, positions, generations| {
-        let parent = positions
-            .get(reply_to)
-            .and_then(|position| events.get(*position))?;
-        let named = |id: &str| {
-            parent.by == id
-                || parent
-                    .data
-                    .get("to")
-                    .and_then(Value::as_array)
-                    .is_some_and(|audience| {
-                        audience.iter().any(|member| member.as_str() == Some(id))
-                    })
-        };
+    let Some(parent) = ledger::find_event(&path, reply_to).map_err(OpError::io)? else {
+        return Ok(());
+    };
+    let named = |id: &str| {
+        parent.by == id
+            || parent
+                .data
+                .get("to")
+                .and_then(Value::as_array)
+                .is_some_and(|audience| {
+                    audience.iter().any(|member| member.as_str() == Some(id))
+                })
+    };
+    let replaced = ledger::inspect_positions_and_generations(&path, |positions, generations| {
         members
             .iter()
             .copied()
@@ -112,7 +112,7 @@ pub(super) fn check_reply_registrations(
                         generations,
                         positions,
                         id,
-                        parent,
+                        &parent,
                     ) == Some(false)
             })
             .map(str::to_owned)

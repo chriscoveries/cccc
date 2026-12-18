@@ -5,9 +5,10 @@
 
 use std::collections::HashMap;
 
-use cccc_contracts::{DaemonRequest, Event};
+use cccc_contracts::DaemonRequest;
 use cccc_core::context::ContextStore;
 use cccc_core::{GroupDoc, HomeLayout, actors, inbox, ledger, permissions};
+use cccc_core::ledger::{ActivityKind, ActivityProjection};
 use chrono::{Duration, SecondsFormat, Utc};
 use serde_json::{Value, json};
 
@@ -25,14 +26,10 @@ struct Counts {
 }
 
 impl Counts {
-    fn record_message(&mut self, event: &Event) {
+    fn record_message(&mut self, ts: &str, to_user: bool) {
         self.messages_sent += 1;
-        self.last_message_at.clone_from(&event.ts);
-        let to_user = event
-            .data
-            .get("to")
-            .and_then(Value::as_array)
-            .is_some_and(|to| to.iter().any(|item| item.as_str() == Some("user")));
+        self.last_message_at.clear();
+        self.last_message_at.push_str(ts);
         self.messages_to_user += u64::from(to_user);
     }
 }
@@ -48,8 +45,8 @@ pub(super) fn activity(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     let path = store(home)?
         .ledger_path(&group.group_id)
         .map_err(OpError::io)?;
-    let counts = ledger::inspect_status(&path, |events, _, generations| {
-        count_events(&group, events, generations, &by, &since)
+    let counts = ledger::inspect_activity(&path, |projection, generations| {
+        count_activity(&group, projection, generations, &by, &since)
     })
     .map_err(OpError::io)?;
     let context = ContextStore::new(home.clone())
@@ -94,9 +91,9 @@ fn window_days(request: &DaemonRequest) -> Result<i64, OpError> {
         })
 }
 
-fn count_events(
+fn count_activity(
     group: &GroupDoc,
-    events: &[Event],
+    projection: &ActivityProjection,
     generations: &HashMap<String, usize>,
     reader: &str,
     since: &str,
@@ -107,42 +104,46 @@ fn count_events(
             .get(actor_id)
             .is_none_or(|generation| index >= *generation)
     };
-    let readable = |event: &Event| {
-        reader == "user" || event.by == reader || inbox::is_for_actor(group, event, reader)
-    };
     let mut counts = HashMap::<String, Counts>::new();
-    for (index, event) in events.iter().enumerate() {
-        if event.ts.as_str() < since || !current(reader, index) {
+    for entry in &projection.entries {
+        if entry.ts.as_ref() < since || !current(reader, entry.position) {
             continue;
         }
-        match event.kind.as_str() {
-            "chat.message" if current(&event.by, index) && readable(event) => counts
-                .entry(event.by.clone())
-                .or_default()
-                .record_message(event),
-            // Automation notices written before manual runs have no run_kind.
-            "system.notify"
-                if event.data.get("kind").and_then(Value::as_str) == Some("automation")
-                    && event
-                        .data
-                        .get("context")
-                        .and_then(|context| context.get("run_kind"))
-                        .and_then(Value::as_str)
-                        != Some("manual") =>
-            {
-                if let Some(target) = event
-                    .data
-                    .get("target_actor_id")
-                    .and_then(Value::as_str)
-                    .filter(|target| current(target, index))
+        match entry.kind {
+            ActivityKind::ChatMessage {
+                by,
+                to_start,
+                to_len,
+            } => {
+                let by_str = projection.pool.get(by);
+                if current(by_str, entry.position)
+                    && (reader == "user"
+                        || by_str == reader
+                        || inbox::chat_is_for_actor(
+                            group,
+                            by_str,
+                            projection.to_tokens(to_start, to_len),
+                            reader,
+                        ))
                 {
+                    let to_user = projection
+                        .to_tokens(to_start, to_len)
+                        .any(|item| item == "user");
+                    counts
+                        .entry(by_str.to_owned())
+                        .or_default()
+                        .record_message(&entry.ts, to_user);
+                }
+            }
+            ActivityKind::ScheduledNotice { target_actor_id } => {
+                let target = projection.pool.get(target_actor_id);
+                if current(target, entry.position) {
                     counts
                         .entry(target.to_owned())
                         .or_default()
                         .scheduled_notices += 1;
                 }
             }
-            _ => {}
         }
     }
     counts

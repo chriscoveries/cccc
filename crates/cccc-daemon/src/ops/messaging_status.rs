@@ -51,7 +51,7 @@ pub(super) fn user_request(
         let target = snapshot
             .positions
             .get(event_id)
-            .and_then(|&position| snapshot.events.get(position))
+            .and_then(|&position| snapshot.fetched.get(&position))
             .cloned()
             .ok_or_else(|| {
                 OpError::new("event_not_found", format!("event not found: {event_id}"))
@@ -95,12 +95,12 @@ pub(super) fn requester_for_event(
         let Some(&position) = snapshot.positions.get(&event.id) else {
             return Requester::Unknown;
         };
-        if snapshot.events.get(position) != Some(event) {
+        if snapshot.fetched.get(&position) != Some(event) {
             return Requester::Unknown;
         }
-        let imported_later = snapshot.events[position + 1..].iter().any(|later| {
-            later.kind == "group.create" && later.data.get("imported") == Some(&Value::Bool(true))
-        });
+        let imported_later = snapshot
+            .latest_imported_position
+            .is_some_and(|imported| imported > position);
         if imported_later {
             return Requester::Unknown;
         }
@@ -153,6 +153,18 @@ pub(super) fn for_events(
     })
 }
 
+pub(super) fn for_loaded_events(
+    home: &HomeLayout,
+    group_id: &str,
+    events: &[Event],
+    restrict_browser_delivery: bool,
+) -> Result<BTreeMap<String, Value>, OpError> {
+    let ids = events.iter().map(|event| event.id.clone()).collect::<Vec<_>>();
+    StatusSnapshot::with_preloaded(home, group_id, &ids, Some(events), |snapshot| {
+        snapshot.for_events(&ids, restrict_browser_delivery)
+    })
+}
+
 /// Select requests to close from one ledger read under the Group write permit.
 pub(super) fn open_local_requests_by_actor(
     home: &HomeLayout,
@@ -162,40 +174,48 @@ pub(super) fn open_local_requests_by_actor(
     let store = store(home)?;
     let group = store.load(group_id).map_err(OpError::not_found)?;
     let path = store.ledger_path(group_id).map_err(OpError::io)?;
-    ledger::inspect_status(&path, |events, positions, actor_generations| {
-        let mut candidates = Vec::new();
-        let (_, replies, cancellations) = collect_message_outcomes_from(
-            events
-                .iter()
-                .enumerate()
-                .inspect(|(_, event)| {
-                    if event.kind == "chat.message"
-                        && event.group_id == group_id
-                        && event.by == actor_id
-                        && event.data.get("message_mode").and_then(Value::as_str)
-                            == Some("request_reply")
-                        && !super::message_metadata::is_inbound_copy(event)
-                        && !is_cross_group_source(event)
-                        && !event.data.contains_key("connect_message")
-                    {
-                        candidates.push(*event);
-                    }
-                })
-                .filter(|(_, event)| event.kind != "runtime.delivery"),
-        );
-        candidates
-            .into_iter()
-            .filter(|event| !cancellations.contains_key(&event.id))
-            .filter(|event| {
-                let actors = actor_recipients(&group, positions, actor_generations, event, None);
-                let answers = replies.get(&event.id);
-                obligation_recipients(event, actors)
-                    .into_iter()
-                    .any(|recipient| {
-                        !answers.is_some_and(|answers| answers.contains_key(&recipient))
-                    })
+    ledger::inspect_status_projection(&path, |projection, _, actor_generations| {
+        projection
+            .local_requests
+            .iter()
+            .filter(|req| {
+                projection.pool.get(req.group_id) == group_id
+                    && projection.pool.get(req.by) == actor_id
+                    && !projection.cancellations.contains_key(req.id.as_ref())
             })
-            .map(|event| event.id.clone())
+            .filter(|req| {
+                let mut recipients = actors::visible(&group)
+                    .filter(|actor| actor.id != actor_id)
+                    .filter(|actor| {
+                        actor_generations
+                            .get(&actor.id)
+                            .map(|&gen_pos| req.position >= gen_pos)
+                            .unwrap_or_else(|| {
+                                actor.created_at.is_empty()
+                                    || actor.created_at.as_str() <= req.ts.as_ref()
+                            })
+                    })
+                    .filter(|actor| {
+                        inbox::chat_is_for_actor(
+                            &group,
+                            actor_id,
+                            projection.to_tokens(req.to_start, req.to_len),
+                            &actor.id,
+                        )
+                    })
+                    .map(|actor| actor.id.as_str())
+                    .collect::<Vec<_>>();
+                if req.targets_user {
+                    recipients.push("user");
+                }
+                if req.addresses_chet {
+                    recipients.push(actors::CHET_SERVICE_PRINCIPAL);
+                }
+                recipients
+                    .into_iter()
+                    .any(|recipient| projection.reply_position(req.id.as_ref(), recipient).is_none())
+            })
+            .map(|req| req.id.to_string())
             .collect()
     })
     .map_err(OpError::io)
@@ -215,34 +235,61 @@ pub fn read_status(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     object(json!({"event_id": event_id, "read_status": read_status}))
 }
 
-struct StatusSnapshot<'a> {
+struct StatusSnapshot {
     group: GroupDoc,
-    events: &'a [Event],
-    positions: &'a HashMap<String, usize>,
+    fetched: HashMap<usize, Event>,
+    positions: HashMap<String, usize>,
     cursor_positions: HashMap<String, usize>,
-    actor_generations: &'a HashMap<String, usize>,
+    actor_generations: HashMap<String, usize>,
+    actor_generation_identities: HashMap<String, String>,
+    latest_imported_position: Option<usize>,
     reply_positions: ReplyPositions,
     delivery_statuses: DeliveryStatuses,
     cancellation_positions: CancellationPositions,
     connect_receipts: HashMap<String, Value>,
     retired_bridge: HashSet<String>,
     web_model_deliveries: HashMap<String, Value>,
-    foreman_tenures: std::cell::OnceCell<inbox::ForemanTenures>,
+    foreman_tenures: inbox::ForemanTenures,
 }
 
-impl StatusSnapshot<'_> {
+impl StatusSnapshot {
     fn with<T>(
         home: &HomeLayout,
         group_id: &str,
         event_ids: &[String],
-        use_snapshot: impl FnOnce(&StatusSnapshot<'_>) -> T,
+        use_snapshot: impl FnOnce(&StatusSnapshot) -> T,
+    ) -> Result<T, OpError> {
+        Self::with_preloaded(home, group_id, event_ids, None, use_snapshot)
+    }
+    
+    fn with_preloaded<T>(
+        home: &HomeLayout,
+        group_id: &str,
+        event_ids: &[String],
+        preloaded: Option<&[Event]>,
+        use_snapshot: impl FnOnce(&StatusSnapshot) -> T,
     ) -> Result<T, OpError> {
         let group = store(home)?
             .load(group_id)
             .map_err(|_| OpError::new("group_not_found", format!("group not found: {group_id}")))?;
         let path = store(home)?.ledger_path(group_id).map_err(OpError::io)?;
         let cursors = inbox::cursors(home, group_id).map_err(OpError::io)?;
-        ledger::inspect_status(&path, |events, positions, actor_generations| {
+        let (
+            event_positions,
+            cursor_positions,
+            actor_generations,
+            actor_generation_identities,
+            latest_imported_position,
+            foreman_tenures,
+            reply_positions,
+            cancellation_positions,
+            retired_bridge,
+            positions_to_fetch,
+            mut delivery_positions,
+            connect_receipt_positions,
+            mut web_delivery_positions,
+        ) = ledger::inspect_status_projection(&path, |projection, positions, actor_generations| {
+            let mut event_positions = HashMap::with_capacity(event_ids.len());
             let cursor_positions = cursors
                 .into_iter()
                 .filter_map(|(actor_id, event_id)| {
@@ -252,85 +299,131 @@ impl StatusSnapshot<'_> {
                         .map(|index| (actor_id, index))
                 })
                 .collect();
-            let scan_start = event_ids
-                .iter()
-                .filter_map(|event_id| positions.get(event_id.as_str()).copied())
-                .filter(|&pos| events.get(pos).is_some_and(|e| e.kind == "chat.message"))
-                .min()
-                .unwrap_or(events.len());
-            let tail_events = events.get(scan_start..).unwrap_or_default();
-            // A single old message can have the entire ledger after it. Filter
-            // before allocating outcomes, preserving absolute ledger positions.
-            let mut requested = event_ids.iter().map(String::as_str).collect::<HashSet<_>>();
-            let (delivery_statuses, reply_positions, cancellation_positions) =
-                collect_message_outcomes_from(events.iter().enumerate().skip(scan_start).filter(
-                    |(_, event)| {
-                        let key = match event.kind.as_str() {
-                            "chat.message" => "reply_to",
-                            "runtime.delivery" | "chat.reply_request.cancelled" => {
-                                "source_event_id"
-                            }
-                            _ => return false,
-                        };
-                        event
-                            .data
-                            .get(key)
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| requested.contains(id))
-                    },
-                ));
-            let retired_bridge = tail_events
-                .iter()
-                .filter(|event| cccc_core::group_bridge_retirement::is_retired_receipt(event))
-                .filter_map(|event| event.data.get("source_event_id")?.as_str())
-                .filter(|id| requested.contains(id))
-                .map(str::to_owned)
-                .collect();
-            // The receipt for a propagated cancellation names the cancellation itself.
-            requested.extend(
-                cancellation_positions
-                    .values()
-                    .map(|&position| events[position].id.as_str()),
-            );
-            let connect_receipts = tail_events
-                .iter()
-                .filter(|event| {
-                    event.kind == "chat.cross_group_receipt"
-                        && event.by == "system"
-                        && event.data.get("transport").and_then(Value::as_str) == Some("connect")
-                })
-                .filter_map(|event| {
-                    let source = event.data.get("source_event_id")?.as_str()?;
-                    if !requested.contains(source) {
-                        return None;
+            let mut reply_positions: ReplyPositions = HashMap::new();
+            let mut cancellation_positions: CancellationPositions = HashMap::new();
+            let mut retired_bridge: HashSet<String> = HashSet::new();
+            let mut positions_to_fetch: Vec<usize> = Vec::new();
+            let mut delivery_positions: Vec<usize> = Vec::new();
+            let mut connect_receipt_positions: Vec<usize> = Vec::new();
+            let mut web_delivery_positions: Vec<usize> = Vec::new();
+
+            for event_id in event_ids {
+                let id = event_id.as_str();
+                if let Some(&pos) = positions.get(id) {
+                    event_positions.insert(event_id.clone(), pos);
+                    if preloaded.is_none() {
+                        positions_to_fetch.push(pos);
                     }
-                    Some((
-                        source.to_owned(),
-                        json!({
-                            "state": event.data.get("status"),
-                            "error": event.data.get("error"),
-                            "remote_event_id": event.data.get("remote_event_id"),
-                        }),
-                    ))
-                })
-                .collect();
-            let web_model_deliveries = web_model_delivery_statuses(&group, tail_events, event_ids);
-            use_snapshot(&StatusSnapshot {
-                group,
-                events,
-                positions,
+                }
+                if projection.retired_receipts.contains(id) {
+                    retired_bridge.insert(event_id.clone());
+                }
+                if let Some(replies) = projection.replies.get(id) {
+                    let mut per_author = HashMap::with_capacity(replies.len());
+                    for &(author_sym, pos) in replies {
+                        let author = projection.pool.get(author_sym);
+                        if author == "user" {
+                            positions_to_fetch.push(pos);
+                        }
+                        per_author.insert(author.to_owned(), pos);
+                    }
+                    reply_positions.insert(event_id.clone(), per_author);
+                }
+                if let Some((pos, cancel_id)) = projection.cancellations.get(id) {
+                    cancellation_positions.insert(event_id.clone(), *pos);
+                    positions_to_fetch.push(*pos);
+                    if let Some(&receipt_pos) = projection.connect_receipts.get(cancel_id.as_ref()) {
+                        connect_receipt_positions.push(receipt_pos);
+                        positions_to_fetch.push(receipt_pos);
+                    }
+                }
+                if let Some(deliveries) = projection.deliveries.get(id) {
+                    for &(_, pos) in deliveries {
+                        delivery_positions.push(pos);
+                        positions_to_fetch.push(pos);
+                    }
+                }
+                if let Some(&receipt_pos) = projection.connect_receipts.get(id) {
+                    connect_receipt_positions.push(receipt_pos);
+                    positions_to_fetch.push(receipt_pos);
+                }
+                if let Some(&web_pos) = projection.web_model_deliveries.get(id) {
+                    web_delivery_positions.push(web_pos);
+                    positions_to_fetch.push(web_pos);
+                }
+            }
+            (
+                event_positions,
                 cursor_positions,
-                actor_generations,
+                actor_generations.clone(),
+                projection.actor_generation_identities.clone(),
+                projection.latest_imported_position,
+                projection.foreman_tenures.clone(),
                 reply_positions,
-                delivery_statuses,
                 cancellation_positions,
-                connect_receipts,
                 retired_bridge,
-                web_model_deliveries,
-                foreman_tenures: std::cell::OnceCell::new(),
-            })
+                positions_to_fetch,
+                delivery_positions,
+                connect_receipt_positions,
+                web_delivery_positions,
+            )
         })
-        .map_err(OpError::io)
+        .map_err(OpError::io)?;
+
+        let mut fetched =
+            ledger::events_at_positions(&path, &positions_to_fetch).map_err(OpError::io)?;
+        if let Some(loaded) = preloaded {
+            for event in loaded {
+                if let Some(&pos) = event_positions.get(&event.id) {
+                    fetched.insert(pos, event.clone());
+                }
+            }
+        }
+        delivery_positions.sort_unstable();
+        delivery_positions.dedup();
+        let (delivery_statuses, _, _) = collect_message_outcomes_from(
+            delivery_positions
+                .iter()
+                .filter_map(|pos| fetched.get(pos).map(|event| (*pos, event))),
+        );
+        let connect_receipts = connect_receipt_positions
+            .into_iter()
+            .filter_map(|pos| {
+                let event = fetched.get(&pos)?;
+                let source = event.data.get("source_event_id")?.as_str()?;
+                Some((
+                    source.to_owned(),
+                    json!({
+                        "state": event.data.get("status"),
+                        "error": event.data.get("error"),
+                        "remote_event_id": event.data.get("remote_event_id"),
+                    }),
+                ))
+            })
+            .collect();
+        web_delivery_positions.sort_unstable();
+        web_delivery_positions.dedup();
+        let web_events = web_delivery_positions
+            .iter()
+            .filter_map(|pos| fetched.get(pos).cloned())
+            .collect::<Vec<_>>();
+        let web_model_deliveries = web_model_delivery_statuses(&group, &web_events, event_ids);
+        Ok(use_snapshot(&StatusSnapshot {
+            group,
+            fetched,
+            positions: event_positions,
+            cursor_positions,
+            actor_generations,
+            actor_generation_identities,
+            latest_imported_position,
+            reply_positions,
+            delivery_statuses,
+            cancellation_positions,
+            connect_receipts,
+            retired_bridge,
+            web_model_deliveries,
+            foreman_tenures,
+        }))
     }
 
     fn for_events(
@@ -342,7 +435,7 @@ impl StatusSnapshot<'_> {
             .iter()
             .filter_map(|event_id| {
                 let &position = self.positions.get(event_id.as_str())?;
-                let event = self.events.get(position)?;
+                let event = self.fetched.get(&position)?;
                 (event.kind == "chat.message").then(|| {
                     (
                         event.id.clone(),
@@ -369,8 +462,8 @@ impl StatusSnapshot<'_> {
         });
         let recipients = actor_recipients(
             &self.group,
-            self.positions,
-            self.actor_generations,
+            &self.positions,
+            &self.actor_generations,
             event,
             role_send_receipts,
         );
@@ -396,7 +489,7 @@ impl StatusSnapshot<'_> {
         }
         if event.data.contains_key("connect_message")
             && let Some(position) = self.cancellation_positions.get(&event.id)
-            && let Some(cancel) = self.events.get(*position)
+            && let Some(cancel) = self.fetched.get(position)
             && cancel.data.contains_key("connect_cancel")
         {
             let propagation = if cancel.data.contains_key("connect_cancel_sha256") {
@@ -445,10 +538,7 @@ impl StatusSnapshot<'_> {
             let Some(&position) = self.positions.get(&event.id) else {
                 return true;
             };
-            self.foreman_tenures
-                .get_or_init(|| inbox::ForemanTenures::from_events(self.events))
-                .former_foreman_at(position)
-                != Some(actor_id.as_str())
+            self.foreman_tenures.former_foreman_at(position) != Some(actor_id.as_str())
         });
         if inbox::is_foreman_only_delivery(event)
             && let Some(delivery) = delivery
@@ -561,13 +651,13 @@ impl StatusSnapshot<'_> {
             status.insert("reply_route".into(), json!("composer"));
         }
         let (replied, cancelled) = terminal_outcome(user_reply, cancellation);
-        if replied && let Some(reply) = user_reply.and_then(|position| self.events.get(position)) {
+        if replied && let Some(reply) = user_reply.and_then(|position| self.fetched.get(&position)) {
             status.insert("reply_event_id".into(), json!(reply.id));
             status.insert("reply_by".into(), json!(reply.by));
         }
         if cancelled
             && cancellation
-                .and_then(|position| self.events.get(position))
+                .and_then(|position| self.fetched.get(&position))
                 .is_some_and(|cancel| {
                     cancel.by == "system"
                         && cancel.data.get("reason").and_then(Value::as_str)
@@ -604,7 +694,7 @@ impl StatusSnapshot<'_> {
             let stored = self
                 .positions
                 .get(&event.id)
-                .and_then(|&position| self.events.get(position));
+                .and_then(|&position| self.fetched.get(&position));
             return if stored == Some(event)
                 && actors::has_current_chet_provenance(&self.group, event)
             {
@@ -629,20 +719,14 @@ impl StatusSnapshot<'_> {
         if registered > asked {
             return Requester::Unavailable;
         }
-        let recorded = self
-            .events
-            .get(registered)
-            .and_then(|add| add.data.get("actor"))
-            .and_then(|actor| serde_json::from_value::<cccc_contracts::Actor>(actor.clone()).ok());
-        match recorded {
-            Some(recorded)
-                if recorded.id == actor.id
-                    && actors::generation_identity(&recorded)
-                        == actors::generation_identity(actor) =>
-            {
-                Requester::Available
-            }
-            _ => Requester::Unknown,
+        if self
+            .actor_generation_identities
+            .get(&actor.id)
+            .is_some_and(|recorded| recorded == &actors::generation_identity(actor))
+        {
+            Requester::Available
+        } else {
+            Requester::Unknown
         }
     }
 
@@ -1424,5 +1508,110 @@ mod tests {
         assert_eq!(terminal_outcome(Some(2), Some(1)), (false, true));
         assert_eq!(terminal_outcome(Some(1), None), (true, false));
         assert_eq!(terminal_outcome(None, Some(1)), (false, true));
+    }
+
+    #[test]
+    fn hot_queries_do_not_scan_ledger_per_call() {
+        let temp = tempfile::tempdir().expect("home");
+        let home = HomeLayout::from_path(temp.path()).expect("layout");
+        let store = store(&home).expect("store");
+        let mut group = store.create("perf", "").expect("group");
+        actors::add(&mut group, cccc_contracts::Actor::new("peer")).expect("actor");
+        store.save(&group).expect("save");
+        let path = store.ledger_path(&group.group_id).expect("ledger");
+
+        let total_events = 1200usize;
+        let mut open_req_ids = Vec::new();
+        for i in 0..total_events {
+            let mut msg = Event::new("chat.message", &group.group_id);
+            msg.by = "peer".into();
+            if i % 60 == 0 {
+                msg.data = json!({
+                    "to": ["user"],
+                    "message_mode": "request_reply",
+                    "text": format!("request {i}")
+                })
+                .as_object()
+                .expect("data")
+                .clone();
+                open_req_ids.push(msg.id.clone());
+            } else {
+                msg.data = json!({"to": ["@all"], "text": format!("msg {i}")})
+                    .as_object()
+                    .expect("data")
+                    .clone();
+            }
+            ledger::append(&path, &msg).expect("append");
+        }
+        let target_id = open_req_ids.last().expect("open req").clone();
+
+        let page_req = DaemonRequest {
+            v: 1,
+            op: "user_reply_requests".into(),
+            args: json!({"group_id": group.group_id, "limit": 10})
+                .as_object()
+                .expect("args")
+                .clone();
+        };
+        let _ = crate::ops::reply_requests::page(&home, &page_req).expect("warm open_requests");
+        let activity_req = DaemonRequest {
+            v: 1,
+            op: "group_activity".into(),
+            args: json!({"group_id": group.group_id, "by": "user"})
+                .as_object()
+                .expect("args")
+                .clone();
+        };
+        let _ =
+            crate::ops::group_activity::activity(&home, &activity_req).expect("warm group_activity");
+
+        let before_open = ledger::snapshot_decoded_records();
+        let page_res = crate::ops::reply_requests::page(&home, &page_req).expect("open_requests");
+        let open_decoded = ledger::snapshot_decoded_records() - before_open;
+        assert_eq!(page_res["events"].as_array().map(Vec::len), Some(10));
+        assert!(
+            open_decoded <= 20,
+            "open_requests decoded {open_decoded} records for {total_events}-event ledger"
+        );
+
+        let before_activity = ledger::snapshot_decoded_records();
+        let _ =
+            crate::ops::group_activity::activity(&home, &activity_req).expect("group_activity");
+        assert_eq!(
+            ledger::snapshot_decoded_records() - before_activity,
+            0,
+            "warm group_activity must decode 0 ledger records"
+        );
+
+        let before_local = ledger::snapshot_decoded_records();
+        let open_local =
+            open_local_requests_by_actor(&home, &group.group_id, "peer").expect("open local");
+        assert_eq!(open_local.len(), open_req_ids.len());
+        assert_eq!(
+            ledger::snapshot_decoded_records() - before_local,
+            0,
+            "warm open_local_requests_by_actor must decode 0 ledger records"
+        );
+
+        let target = ledger::find_event(&path, &target_id)
+            .expect("find target")
+            .expect("target exists");
+        let before_reply = ledger::snapshot_decoded_records();
+        crate::ops::messaging::reject_retired_reply(&home, &target).expect("not retired");
+        let prefix_req = DaemonRequest {
+            v: 1,
+            op: "reply".into(),
+            args: json!({"group_id": group.group_id, "by": "peer", "reply_to": &target_id[..8]})
+                .as_object()
+                .expect("args")
+                .clone();
+        };
+        let resolved = crate::ops::event_prefix::full_reply_target(&home, &prefix_req)
+            .expect("prefix resolve");
+        assert_eq!(resolved.as_deref(), Some(target_id.as_str()));
+        assert!(
+            ledger::snapshot_decoded_records() - before_reply <= 2,
+            "reply checks must not scan the ledger"
+        );
     }
 }
