@@ -10,6 +10,7 @@ use crate::dispatch_concurrency::DispatchLocks;
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn spawn_connection<S>(
     stream: S,
@@ -195,10 +196,25 @@ async fn write_response<W>(write: &mut W, response: &DaemonResponse) -> Result<(
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
+    write_response_with_timeout(write, response, RESPONSE_WRITE_TIMEOUT).await
+}
+
+async fn write_response_with_timeout<W>(
+    write: &mut W,
+    response: &DaemonResponse,
+    timeout: Duration,
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
     let mut payload = serde_json::to_vec(response)?;
     payload.push(b'\n');
-    write.write_all(&payload).await?;
-    write.flush().await?;
+    tokio::time::timeout(timeout, async {
+        write.write_all(&payload).await?;
+        write.flush().await
+    })
+    .await
+    .context("daemon response write timed out")??;
     Ok(())
 }
 
@@ -744,5 +760,23 @@ mod tests {
         assert!(!*receiver.borrow());
         client.shutdown().await.expect("shutdown connection");
         assert!(task.await.expect("join").is_ok());
+    }
+
+    #[tokio::test]
+    async fn stalled_response_write_times_out() {
+        let (_client, mut server) = tokio::io::duplex(16);
+        let response = cccc_contracts::DaemonResponse::failure("stalled_test", "x".repeat(256));
+        let error = super::write_response_with_timeout(
+            &mut server,
+            &response,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("stalled response write must time out");
+        assert!(
+            error.to_string().contains("daemon response write timed out"),
+            "unexpected error: {error}"
+        );
+        drop(_client);
     }
 }

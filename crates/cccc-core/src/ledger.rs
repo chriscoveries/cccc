@@ -774,9 +774,11 @@ fn read_gzip_tail(
     group_id: &str,
     stop_at: Option<&str>,
 ) -> io::Result<Vec<Event>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let mut reader = BufReader::new(GzDecoder::new(File::open(path)?));
     let mut retained = VecDeque::with_capacity(limit.min(1024));
-    let mut reached_cursor = stop_at.is_none();
     let mut line = Vec::new();
     let mut line_no = 0usize;
     while reader.read_until(b'\n', &mut line)? > 0 {
@@ -787,12 +789,7 @@ fn read_gzip_tail(
             && event_matches_kind(&event, kind)
         {
             if stop_at == Some(event.id.as_str()) {
-                reached_cursor = true;
                 retained.clear();
-            }
-            if !reached_cursor {
-                line.clear();
-                continue;
             }
             if retained.len() == limit {
                 retained.pop_front();
@@ -800,11 +797,6 @@ fn read_gzip_tail(
             retained.push_back(event);
         }
         line.clear();
-    }
-    if !reached_cursor {
-        // This compressed segment is entirely after the cursor. Decode it once
-        // more for delivery; the first pass retained no historical prefix.
-        return read_gzip_tail(path, limit, kind, group_id, None);
     }
     Ok(retained.into_iter().rev().collect())
 }
@@ -1298,6 +1290,52 @@ mod tests {
         let events = read_all(&path).expect("read all");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].id, event.id);
+    }
+
+    #[test]
+    fn read_gzip_tail_handles_cursor_present_and_absent_in_single_pass() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let gzip = temp.path().join("ledger.0001.jsonl.gz");
+        let events: [Event; 4] = std::array::from_fn(|_| Event::new("chat.message", "g_test"));
+        let mut encoder =
+            GzEncoder::new(File::create(&gzip).expect("gzip"), Compression::default());
+        for event in &events {
+            let encoded = format!("{}\n", serde_json::to_string(event).expect("event JSON"));
+            encoder.write_all(encoded.as_bytes()).expect("gzip data");
+        }
+        encoder.finish().expect("finish gzip");
+        let ids = |items: Vec<Event>| items.into_iter().map(|event| event.id).collect::<Vec<_>>();
+
+        assert_eq!(
+            ids(read_gzip_tail(&gzip, usize::MAX, None, "g_test", Some(events[1].id.as_str()))
+                .expect("cursor present")),
+            vec![events[3].id.clone(), events[2].id.clone(), events[1].id.clone()]
+        );
+        assert_eq!(
+            ids(read_gzip_tail(&gzip, 2, None, "g_test", Some(events[0].id.as_str()))
+                .expect("cursor present with limit")),
+            vec![events[3].id.clone(), events[2].id.clone()]
+        );
+        assert_eq!(
+            ids(read_gzip_tail(&gzip, usize::MAX, None, "g_test", Some("missing-cursor"))
+                .expect("cursor absent")),
+            vec![
+                events[3].id.clone(),
+                events[2].id.clone(),
+                events[1].id.clone(),
+                events[0].id.clone()
+            ]
+        );
+        assert_eq!(
+            ids(read_gzip_tail(&gzip, 2, None, "g_test", Some("missing-cursor"))
+                .expect("cursor absent with limit")),
+            vec![events[3].id.clone(), events[2].id.clone()]
+        );
+        assert!(
+            read_gzip_tail(&gzip, 0, None, "g_test", Some(events[1].id.as_str()))
+                .expect("zero limit")
+                .is_empty()
+        );
     }
 
     fn write_segment_event(path: &Path, event: &Event) {
