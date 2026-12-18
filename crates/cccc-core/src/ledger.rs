@@ -266,13 +266,7 @@ fn append_with(
     let _ = FileExt::unlock(&lock);
     if let Some(source) = source {
         let end = original_len + encoded.len() as u64;
-        crate::inbox::projection::note_append(
-            path,
-            event,
-            source.clone(),
-            original_len,
-            end,
-        );
+        crate::inbox::projection::note_append(path, event, source.clone(), original_len, end);
         crate::ledger_index::note_append(path, event, source, original_len, end);
     }
     Ok(())

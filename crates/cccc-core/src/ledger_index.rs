@@ -310,7 +310,11 @@ mod tests {
         file.sync_data().expect("commit");
         drop(source_lock);
         let end = start + encoded.len() as u64;
-        let source = Snapshot::open(&path).expect("snapshot").sources.pop().expect("active");
+        let source = Snapshot::open(&path)
+            .expect("snapshot")
+            .sources
+            .pop()
+            .expect("active");
         note_append(&path, &first, source.clone(), start, end);
         assert_eq!(
             crate::ledger::read_all(&path).expect("current index"),
@@ -375,7 +379,10 @@ mod tests {
         let index = current(&path).expect("caught up");
         let index = index.read().expect("index");
         assert_eq!(index.events, vec![first, second]);
-        assert_eq!(index.sources, Snapshot::open(&path).expect("snapshot").sources);
+        assert_eq!(
+            index.sources,
+            Snapshot::open(&path).expect("snapshot").sources
+        );
         assert_eq!(stats().index_rebuilds, rebuilds_before);
     }
 
