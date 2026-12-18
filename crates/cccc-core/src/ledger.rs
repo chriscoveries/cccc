@@ -12,6 +12,9 @@ use std::time::SystemTime;
 mod browser_delivery;
 mod reverse;
 pub(crate) mod snapshot;
+pub use crate::ledger_index::{
+    ActivityEntry, ActivityKind, LocalRequestRecord, RequestStatusProjection,
+};
 pub use browser_delivery::{
     BROWSER_DELIVERY_DETAILS_RESTRICTED, BROWSER_DELIVERY_TRANSPORT,
     RESTRICT_BROWSER_DELIVERY_DETAILS, has_browser_delivery_diagnostics,
@@ -19,9 +22,6 @@ pub use browser_delivery::{
     restrict_browser_delivery_status,
 };
 pub use reverse::visit_newest_first;
-pub use crate::ledger_index::{
-    ActivityEntry, ActivityKind, LocalRequestRecord, RequestStatusProjection,
-};
 
 /// Number of ledger records decoded by `Snapshot` on the current thread.
 pub fn snapshot_decoded_records() -> u64 {
