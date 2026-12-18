@@ -1604,7 +1604,7 @@ mod tests {
             args: json!({"group_id": group.group_id, "by": "peer", "reply_to": &target_id[..8]})
                 .as_object()
                 .expect("args")
-                .clone();
+                .clone(),
         };
         let resolved = crate::ops::event_prefix::full_reply_target(&home, &prefix_req)
             .expect("prefix resolve");
