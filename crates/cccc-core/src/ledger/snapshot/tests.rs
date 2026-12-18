@@ -148,6 +148,66 @@ fn incremental_snapshot_skips_old_events_and_rebuilds_replaced_sources() {
 }
 
 #[test]
+fn incremental_snapshot_skips_reopening_consumed_plain_sources() {
+    let f = Fixture::new();
+    let mut archived_ids = Vec::new();
+    for number in 1..=2 {
+        let event = f.message("send", number);
+        let mut plain = File::create(f.segments.join(format!("ledger.{number:06}.jsonl")))
+            .expect("plain archive");
+        serde_json::to_writer(&mut plain, &event).expect("event");
+        plain.write_all(b"\n").expect("newline");
+        archived_ids.push(event.id);
+    }
+    let first = f.message("send", 3);
+    ledger::append(&f.ledger, &first).expect("first event");
+    let mut cursor = ledger::SnapshotCursor::default();
+    let mut events = Vec::new();
+    assert_eq!(
+        collect_incremental(&mut cursor, &f.ledger, &mut events).expect("warm visit"),
+        1
+    );
+    let mut expected = archived_ids;
+    expected.push(first.id);
+    assert_eq!(events, expected);
+
+    let plain = PLAIN_READERS.get();
+    let decoded = decoded_records();
+    assert_eq!(
+        collect_incremental(&mut cursor, &f.ledger, &mut events).expect("unchanged visit"),
+        0
+    );
+    assert_eq!(
+        PLAIN_READERS.get(),
+        plain,
+        "unchanged plain sources are not reopened"
+    );
+    assert_eq!(
+        decoded_records(),
+        decoded,
+        "unchanged history is not decoded"
+    );
+
+    let second = f.message("send", 4);
+    ledger::append(&f.ledger, &second).expect("second event");
+    assert_eq!(
+        collect_incremental(&mut cursor, &f.ledger, &mut events).expect("append visit"),
+        0
+    );
+    assert_eq!(
+        PLAIN_READERS.get() - plain,
+        1,
+        "append opens only the growing active source"
+    );
+    assert_eq!(
+        decoded_records() - decoded,
+        1,
+        "only the appended event is decoded"
+    );
+    assert_eq!(events.last(), Some(&second.id));
+}
+
+#[test]
 fn incremental_snapshot_retry_resets_partially_visited_state() {
     let f = Fixture::new();
     let active = f.message("send", 0);
