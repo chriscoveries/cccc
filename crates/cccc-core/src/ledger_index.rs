@@ -339,6 +339,112 @@ fn index_status(
                 addresses_chet,
             });
         }
+        if let Some(source_event_id) = event
+            .data
+            .get("reply_to")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            let author_sym = if crate::user_requests::closes(event).is_some() {
+                projection.pool.intern("user")
+            } else if let Some(connect_author) = connect_reply_author_from_event(event) {
+                projection.pool.intern(&connect_author)
+            } else {
+                projection.pool.intern(&event.by)
+            };
+            let key = projection.key_for_insert(positions, source_event_id);
+            match projection.replies.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(CompactPairs::One(author_sym, pos32));
+                    added_bytes = added_bytes.saturating_add(24);
+                }
+                Entry::Occupied(mut slot) => {
+                    added_bytes =
+                        added_bytes.saturating_add(slot.get_mut().insert_first(author_sym, pos32));
+                }
+            }
+        }
+    } else if event.kind == "chat.reply_request.cancelled"
+        && let Some(source_event_id) = crate::user_requests::closes(event)
+    {
+        let key = projection.key_for_insert(positions, source_event_id);
+        if !projection.cancellations.contains_key(&key) {
+            projection.cancellations.insert(key, pos32);
+            added_bytes = added_bytes.saturating_add(12);
+        }
+    } else if event.kind == "runtime.delivery"
+        && let (Some(source_event_id), Some(actor_id), Some(_state)) = (
+            event.data.get("source_event_id").and_then(serde_json::Value::as_str),
+            event.data.get("actor_id").and_then(serde_json::Value::as_str),
+            event.data.get("state").and_then(serde_json::Value::as_str),
+        )
+    {
+        let actor_sym = projection.pool.intern(actor_id);
+        let key = projection.key_for_insert(positions, source_event_id);
+        match projection.deliveries.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(CompactPairs::One(actor_sym, pos32));
+                added_bytes = added_bytes.saturating_add(24);
+            }
+            Entry::Occupied(mut slot) => {
+                added_bytes =
+                    added_bytes.saturating_add(slot.get_mut().upsert_latest(actor_sym, pos32));
+            }
+        }
+    } else if event.kind == "chat.cross_group_receipt"
+        && event.by == "system"
+        && event.data.get("transport").and_then(serde_json::Value::as_str) == Some("connect")
+        && let Some(source_event_id) = event
+            .data
+            .get("source_event_id")
+            .and_then(serde_json::Value::as_str)
+    {
+        let key = projection.key_for_insert(positions, source_event_id);
+        if projection.connect_receipts.insert(key, pos32).is_none() {
+            added_bytes = added_bytes.saturating_add(12);
+        }
+    } else if event
+        .kind
+        .strip_prefix("web_model.browser_delivery.")
+        .is_some_and(|state| {
+            matches!(
+                state,
+                "submitting" | "submitted" | "bound" | "pending" | "ambiguous" | "failed"
+            )
+        })
+    {
+        let mut any_listed = false;
+        if let Some(ids) = event.data.get("event_ids").and_then(serde_json::Value::as_array) {
+            for id in ids
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                any_listed = true;
+                let key = projection.key_for_insert(positions, id);
+                if projection.web_model_deliveries.insert(key, pos32).is_none() {
+                    added_bytes = added_bytes.saturating_add(12);
+                }
+            }
+        }
+        if !any_listed
+            && let Some(trigger) = event
+                .data
+                .get("trigger_event_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        {
+            let key = projection.key_for_insert(positions, trigger);
+            if projection.web_model_deliveries.insert(key, pos32).is_none() {
+                added_bytes = added_bytes.saturating_add(12);
+            }
+        }
+    }
+    added_bytes
+}
+
 fn estimate_event_bytes(event: &Event) -> u64 {
     let strings = [
         &event.id,
