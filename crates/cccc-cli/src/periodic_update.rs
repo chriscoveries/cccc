@@ -504,6 +504,16 @@ pub(crate) fn run_auto_upgrade_tick(
                 let _ = daemon.broadcast_notice("warning", "CCCC automatic upgrade held", &reason);
                 return AutoUpgradeTickResult::Held { reason };
             }
+            if let Ok(snap) = daemon.snapshot()
+                && let Some(unit) = systemd.detect_unit(snap.pid)
+                && systemd.caller_in_unit(&unit)
+            {
+                let reason = format!(
+                    "automatic apply deferred: worker is running inside systemd unit {unit}; run `cccc upgrade --apply` from outside the unit cgroup"
+                );
+                let _ = daemon.broadcast_notice("warning", "CCCC automatic upgrade held", &reason);
+                return AutoUpgradeTickResult::Held { reason };
+            }
             let req = UpgradeRequest {
                 mode: UpgradeMode::Apply,
                 repo,

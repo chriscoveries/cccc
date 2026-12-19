@@ -670,4 +670,58 @@ mod auto_upgrade_tick_tests {
             AutoUpgradeTickResult::Notified { ref target_version, .. } if target_version == "0.4.77"
         ));
     }
+
+    struct InUnitSystemd;
+
+    impl SystemdControl for InUnitSystemd {
+        fn detect_unit(&self, _pid: u32) -> Option<String> {
+            Some("cccc.service".to_owned())
+        }
+        fn inspect_unit(&self, _unit: &str) -> anyhow::Result<crate::upgrade::systemd::SystemdUnitInfo> {
+            anyhow::bail!("unused")
+        }
+        fn caller_in_unit(&self, _unit: &str) -> bool {
+            true
+        }
+        fn list_jobs(&self) -> anyhow::Result<Vec<crate::upgrade::systemd::SystemdJob>> {
+            Ok(Vec::new())
+        }
+        fn cancel_job(&self, _job_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn start_unit(&self, _unit: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn apply_mode_holds_without_fetching_when_worker_is_inside_systemd_unit() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = cccc_core::HomeLayout::from_path(temp.path().join("home")).expect("home");
+        let exe_path = temp.path().join("cccc");
+        std::fs::write(&exe_path, b"old-bin").expect("write");
+
+        let (release, archive, sums) = build_release_fixture("v0.4.79", b"new-bin");
+        let fetcher = FakeFetcher::new(vec![release], archive, sums);
+        let daemon = FakeDaemon::new(exe_path.clone(), 4200, "0.4.78");
+        let settings = AutoUpgradeSettings {
+            enabled: true,
+            mode: AutoUpgradeMode::Apply,
+            ..AutoUpgradeSettings::default()
+        };
+
+        let result = run_auto_upgrade_tick(
+            &home,
+            &settings,
+            "linux",
+            "x86_64",
+            &fetcher,
+            &daemon,
+            &InUnitSystemd,
+        );
+        assert!(matches!(result, AutoUpgradeTickResult::Held { .. }));
+        assert_eq!(fetcher.fetch_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(daemon.stop_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&exe_path).expect("read"), b"old-bin");
+    }
 }
