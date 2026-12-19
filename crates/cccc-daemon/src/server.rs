@@ -170,9 +170,7 @@ async fn serve_tcp(
                 automation.trigger(paths.home.clone(), dispatch_locks.clone(), true);
             },
             _ = automation.wait_current(), if automation.is_running() => {
-                if crate::ops::actor_delivery::has_drain_pending() {
-                    automation.trigger(paths.home.clone(), dispatch_locks.clone(), true);
-                }
+                automation.trigger_pending(paths.home.clone(), dispatch_locks.clone());
             },
         }
     }
@@ -260,9 +258,7 @@ async fn serve_platform_default(
                 automation.trigger(paths.home.clone(), dispatch_locks.clone(), true);
             },
             _ = automation.wait_current(), if automation.is_running() => {
-                if crate::ops::actor_delivery::has_drain_pending() {
-                    automation.trigger(paths.home.clone(), dispatch_locks.clone(), true);
-                }
+                automation.trigger_pending(paths.home.clone(), dispatch_locks.clone());
             },
         }
     }

@@ -291,13 +291,12 @@ fn group_catchups() -> &'static Mutex<HashMap<String, (bool, u64)>> {
 }
 
 pub(in crate::ops) fn set_group_paused(group_id: &str, paused: bool) {
-    gaps::set_group_paused(group_id, paused);
-    let mut resumed_refill = false;
+    let mut resumed = gaps::set_group_paused(group_id, paused);
     if let Ok(mut pending) = refills().lock() {
         for ((group, _), flag) in pending.iter_mut() {
             if group == group_id {
                 if !paused && *flag {
-                    resumed_refill = true;
+                    resumed = true;
                 }
                 *flag = paused;
             }
@@ -306,9 +305,12 @@ pub(in crate::ops) fn set_group_paused(group_id: &str, paused: bool) {
     if let Ok(mut pending) = group_catchups().lock()
         && let Some((flag, _)) = pending.get_mut(group_id)
     {
+        if !paused && *flag {
+            resumed = true;
+        }
         *flag = paused;
     }
-    if resumed_refill {
+    if resumed {
         notify_drain();
     }
 }
@@ -620,11 +622,12 @@ pub(super) fn release_in_flight(job: &DeliveryJob) {
     }
 }
 
-/// A freed in-flight slot can unblock a refill that was waiting for room.
-/// Wake the drain only when one is actually pending for this member, so a
-/// full table does not turn every completion into a maintenance pass.
+/// A freed in-flight slot can unblock a pending refill or gap catch-up that
+/// was waiting for room. Wake the drain only when an unpaused catch-up is
+/// pending for this member, so a full table does not turn every completion
+/// into a maintenance pass and a paused catch-up stays quiet.
 fn note_slot_freed(group_id: &str, actor_id: &str) {
-    let waiting = refills()
+    let refill_waiting = refills()
         .lock()
         .map(|pending| {
             pending
@@ -632,7 +635,7 @@ fn note_slot_freed(group_id: &str, actor_id: &str) {
                 .is_some_and(|paused| !*paused)
         })
         .unwrap_or(false);
-    if waiting {
+    if refill_waiting || gaps::has_active_member(group_id, actor_id) {
         notify_drain();
     }
 }

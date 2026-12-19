@@ -510,4 +510,127 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn a_freed_in_flight_slot_wakes_a_managed_member_gap_unless_paused() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let _ = take_drain_pending();
+            let temp = tempfile::tempdir().expect("tempdir");
+            let home = HomeLayout::from_path(temp.path()).expect("home");
+            let store = GroupStore::new(home.clone()).expect("store");
+            let mut group = store.create("managed full page", "").expect("group");
+            let actor = Actor::new("peer1");
+            assert!(actor.external_session_id.is_empty());
+            group.actors.push(actor.clone());
+            store.save(&group).expect("save actor");
+
+            let event_id = |index: usize| format!("managed-event-{index}");
+            if let Ok(mut pending) = in_flight().lock() {
+                for index in 0..QUEUE_CAPACITY {
+                    pending.insert((group.group_id.clone(), actor.id.clone(), event_id(index)));
+                }
+            }
+            let job = |index: usize| {
+                let mut event = Event::new("chat.message", &group.group_id);
+                event.id = event_id(index);
+                DeliveryJob {
+                    home: home.clone(),
+                    group: group.clone(),
+                    actor: actor.clone(),
+                    event,
+                    claimed: true,
+                    transport: "managed_session",
+                }
+            };
+
+            // Releasing a slot without a pending gap must not wake maintenance.
+            release_in_flight(&job(0));
+            assert!(
+                !has_drain_pending(),
+                "a freed slot without a pending managed catch-up must not wake maintenance"
+            );
+
+            // A managed member's full-page catch-up records a gap; consume the
+            // initial wake, then freeing one slot must wake the drain again.
+            record_member_catchup(&group, &actor);
+            let requested = drain_notified();
+            tokio::pin!(requested);
+            requested.as_mut().enable();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), requested.as_mut())
+                    .await
+                    .is_ok(),
+                "recording a managed catch-up wakes the drain"
+            );
+            let _ = take_drain_pending();
+
+            let waiting = drain_notified();
+            tokio::pin!(waiting);
+            waiting.as_mut().enable();
+            release_in_flight(&job(1));
+            let woke = tokio::time::timeout(std::time::Duration::from_millis(100), waiting).await;
+            assert!(
+                woke.is_ok(),
+                "a freed slot must wake a managed member with a pending full-page catch-up"
+            );
+            assert!(has_drain_pending());
+
+            // A catch-up paused after a refused resume must stay quiet when a slot frees.
+            let _ = take_drain_pending();
+            pause_after_resume_refusal(&group.group_id, &actor);
+            let paused = drain_notified();
+            tokio::pin!(paused);
+            paused.as_mut().enable();
+            release_in_flight(&job(2));
+            assert!(
+                !has_drain_pending(),
+                "a freed slot must not set drain pending while catch-up is paused after refusal"
+            );
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), paused)
+                    .await
+                    .is_err(),
+                "a paused catch-up must not wake the drain when a slot frees"
+            );
+
+            // A group-paused catch-up must stay quiet when a slot frees too.
+            record_member_catchup(&group, &actor);
+            let resumed = drain_notified();
+            tokio::pin!(resumed);
+            resumed.as_mut().enable();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), resumed.as_mut())
+                    .await
+                    .is_ok(),
+                "re-recording a managed catch-up wakes the drain"
+            );
+            let _ = take_drain_pending();
+            set_group_paused(&group.group_id, true);
+            let group_paused = drain_notified();
+            tokio::pin!(group_paused);
+            group_paused.as_mut().enable();
+            release_in_flight(&job(3));
+            assert!(
+                !has_drain_pending(),
+                "a freed slot must not wake a group-paused catch-up"
+            );
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), group_paused)
+                    .await
+                    .is_err(),
+                "a group-paused catch-up must not wake the drain when a slot frees"
+            );
+
+            // Restore the shared tables for other tests.
+            gaps::clear(|(id, _)| id == &group.group_id);
+            let _ = take_drain_pending();
+            if let Ok(mut pending) = in_flight().lock() {
+                pending.retain(|(id, _, _)| id != &group.group_id);
+            }
+        });
+    }
 }

@@ -22,6 +22,7 @@ pub struct AutomationScheduler {
     task: Option<JoinHandle<()>>,
     cancelled: Arc<AtomicBool>,
     last_unread_tick: Instant,
+    full_due: Arc<AtomicBool>,
 }
 
 impl AutomationScheduler {
@@ -32,24 +33,40 @@ impl AutomationScheduler {
             task: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             last_unread_tick: Instant::now(),
+            full_due: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn trigger(&mut self, home: HomeLayout, locks: DispatchLocks, drain_only: bool) {
+        if !drain_only {
+            self.full_due.store(true, Ordering::Release);
+        }
         if self.task.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
         self.task.take();
+        let run_full = self.full_due.swap(false, Ordering::AcqRel);
         // A drain wake must not consume the periodic unread check: only a
         // full pass may run it, and the 5 s tick stays its fallback.
-        let include_unread = !drain_only && self.take_unread_due();
+        let include_unread = run_full && self.take_unread_due();
         self.task = Some(tokio::spawn(run(
             home,
             locks,
             include_unread,
-            drain_only,
+            !run_full,
             Arc::clone(&self.cancelled),
+            Arc::clone(&self.full_due),
         )));
+    }
+
+    /// Start a due periodic full pass before any further drain-only run once
+    /// the current maintenance task finishes.
+    pub fn trigger_pending(&mut self, home: HomeLayout, locks: DispatchLocks) {
+        if self.full_due.load(Ordering::Acquire) {
+            self.trigger(home, locks, false);
+        } else if actor_delivery::has_drain_pending() {
+            self.trigger(home, locks, true);
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -91,6 +108,7 @@ async fn run(
     include_unread: bool,
     drain_only: bool,
     cancelled: Arc<AtomicBool>,
+    full_due: Arc<AtomicBool>,
 ) {
     // Consume the wake before deciding there is nothing to drain, so the
     // level flag cannot retrigger this run forever. Work arriving after the
@@ -100,9 +118,15 @@ async fn run(
         return;
     }
     // One owner observation per run; every pass below shares the snapshot.
+    // Reaping local exits stays with the periodic full pass so a drain-only
+    // run never discards exits it will not reconcile.
     let observed_home = home.clone();
     let observation = tokio::task::spawn_blocking(move || {
-        let local = automation_runtime::prepare_local_exited(&observed_home);
+        let local = if drain_only {
+            BTreeMap::new()
+        } else {
+            automation_runtime::prepare_local_exited(&observed_home)
+        };
         let owners = crate::session_owner::observe_owners_for_maintenance(&observed_home)
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "maintenance owner observation failed");
@@ -144,6 +168,7 @@ async fn run(
         }
         unread = false;
         if cancelled.load(Ordering::Acquire)
+            || full_due.load(Ordering::Acquire)
             || !actor_delivery::has_drain_pending()
             || drain_passes >= MAX_DRAIN_PASSES
         {
@@ -153,14 +178,40 @@ async fn run(
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassKind {
+    Full { include_unread: bool },
+    Drain,
+}
+
+#[cfg(test)]
 static MAINTENANCE_PASSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+static PASS_LOG: std::sync::Mutex<Vec<PassKind>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 static MAINTAINED_GROUPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-fn record_maintained(group_id: &str) {
+static MAINTAINED_UNREAD_GROUPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_pass(kind: PassKind) {
+    MAINTENANCE_PASSES.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut log) = PASS_LOG.lock() {
+        log.push(kind);
+    }
+}
+
+#[cfg(test)]
+fn record_maintained(group_id: &str, include_unread: bool) {
     if let Ok(mut groups) = MAINTAINED_GROUPS.lock() {
+        groups.push(group_id.to_owned());
+    }
+    if include_unread
+        && let Ok(mut groups) = MAINTAINED_UNREAD_GROUPS.lock()
+    {
         groups.push(group_id.to_owned());
     }
 }
@@ -175,7 +226,7 @@ async fn full_pass(
     cancelled: &Arc<AtomicBool>,
 ) {
     #[cfg(test)]
-    MAINTENANCE_PASSES.fetch_add(1, Ordering::AcqRel);
+    record_pass(PassKind::Full { include_unread });
     if cancelled.load(Ordering::Acquire) {
         return;
     }
@@ -212,7 +263,7 @@ async fn drain_pass(
     cancelled: &Arc<AtomicBool>,
 ) {
     #[cfg(test)]
-    MAINTENANCE_PASSES.fetch_add(1, Ordering::AcqRel);
+    record_pass(PassKind::Drain);
     let groups = automation_runtime::pending_delivery_group_ids();
     drain_local_completions(home, locks, &groups, cancelled).await;
     if cancelled.load(Ordering::Acquire) {
@@ -288,7 +339,7 @@ async fn run_groups(
         let observed = Arc::clone(&observed);
         tasks.spawn(async move {
             #[cfg(test)]
-            record_maintained(&group_id);
+            record_maintained(&group_id, include_unread);
             let (prepare_home, prepare_group, prepare_observed) =
                 (home.clone(), group_id.clone(), observed.clone());
             let prepared = tokio::task::spawn_blocking(move || {
@@ -367,6 +418,7 @@ mod tests {
             task: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             last_unread_tick: Instant::now() - AutomationScheduler::UNREAD_INTERVAL,
+            full_due: Arc::new(AtomicBool::new(false)),
         };
         assert!(scheduler.take_unread_due());
         assert!(!scheduler.take_unread_due());
@@ -423,6 +475,7 @@ mod tests {
             })),
             cancelled,
             last_unread_tick: Instant::now(),
+            full_due: Arc::new(AtomicBool::new(false)),
         };
 
         tokio::time::timeout(Duration::from_secs(1), scheduler.finish())
@@ -462,9 +515,7 @@ mod tests {
                     scheduler.trigger(home.clone(), locks.clone(), true);
                 }
                 _ = scheduler.wait_current(), if scheduler.is_running() => {
-                    if actor_delivery::has_drain_pending() {
-                        scheduler.trigger(home.clone(), locks.clone(), true);
-                    }
+                    scheduler.trigger_pending(home.clone(), locks.clone());
                 }
             }
         }
@@ -517,6 +568,7 @@ mod tests {
             false,
             true,
             Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
         )
         .await;
         for (group, _) in &pending {
@@ -543,5 +595,162 @@ mod tests {
             passes <= MAX_DRAIN_PASSES,
             "sustained pending work must stay within the drain bound, got {passes} passes"
         );
+    }
+
+    #[tokio::test]
+    async fn a_due_periodic_tick_during_a_drain_runs_full_pass_with_unread_before_more_drains() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+        let store = GroupStore::new(home.clone()).expect("store");
+        let mut pending = store.create("pending group", "").expect("pending group");
+        let mut actor = cccc_contracts::Actor::new("peer1");
+        actor.external_session_id = "ext-session-1".into();
+        pending.actors.push(actor);
+        store.save(&pending).expect("save actor");
+        let ledger_path = store.ledger_path(&pending.group_id).expect("ledger");
+        let _ = std::fs::remove_file(&ledger_path);
+        std::fs::create_dir_all(&ledger_path).expect("replace ledger with dir");
+        let idle = store.create("idle group", "").expect("idle group");
+
+        let locks = DispatchLocks::default();
+        let mut scheduler = AutomationScheduler {
+            task: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            last_unread_tick: Instant::now() - AutomationScheduler::UNREAD_INTERVAL,
+            full_due: Arc::new(AtomicBool::new(false)),
+        };
+
+        let clear_logs = || {
+            let _ = actor_delivery::take_drain_pending();
+            PASS_LOG.lock().expect("pass log").clear();
+            MAINTAINED_GROUPS.lock().expect("maintained").clear();
+            MAINTAINED_UNREAD_GROUPS.lock().expect("unread").clear();
+        };
+
+        // Part 1: periodic tick falls due mid-drain while new drain work also
+        // arrives; after wait_current(), trigger_pending() must run the due
+        // full pass with the unread check before any further drain-only run.
+        clear_logs();
+        let blocked = locks.group_write(&pending.group_id).await;
+        actor_delivery::record_group_catchup(&pending.group_id);
+        scheduler.trigger(home.clone(), locks.clone(), true);
+
+        let started = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !PASS_LOG.lock().expect("pass log").is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(started.is_ok(), "drain pass did not start while blocked");
+        assert!(scheduler.is_running());
+        assert!(
+            scheduler.last_unread_tick.elapsed() >= AutomationScheduler::UNREAD_INTERVAL,
+            "drain-only run must not consume the due unread check"
+        );
+
+        // Periodic tick falls due and new drain work arrives while the drain is active.
+        scheduler.trigger(home.clone(), locks.clone(), false);
+        actor_delivery::record_group_catchup(&pending.group_id);
+        scheduler.trigger(home.clone(), locks.clone(), true);
+        assert!(actor_delivery::has_drain_pending());
+
+        drop(blocked);
+        scheduler.wait_current().await;
+
+        assert_eq!(
+            *PASS_LOG.lock().expect("pass log"),
+            vec![PassKind::Drain],
+            "active drain run must yield after its current pass once a periodic tick is due"
+        );
+        assert!(
+            actor_delivery::has_drain_pending(),
+            "new drain work should still be pending when the active run finishes"
+        );
+
+        scheduler.trigger_pending(home.clone(), locks.clone());
+        scheduler.wait_current().await;
+
+        assert_eq!(
+            *PASS_LOG.lock().expect("pass log"),
+            vec![PassKind::Drain, PassKind::Full { include_unread: true }],
+            "due full pass with unread check must run before any further drain-only run"
+        );
+        assert!(
+            MAINTAINED_GROUPS
+                .lock()
+                .expect("maintained")
+                .contains(&idle.group_id),
+            "full pass must visit idle groups"
+        );
+        assert!(
+            MAINTAINED_UNREAD_GROUPS
+                .lock()
+                .expect("unread")
+                .contains(&idle.group_id),
+            "full pass must run the due unread check"
+        );
+        assert!(
+            scheduler.last_unread_tick.elapsed() < AutomationScheduler::UNREAD_INTERVAL,
+            "full pass must record that the due unread check ran"
+        );
+
+        // Part 2: even if a drain wake races ahead of wait_current() right as
+        // the drain task finishes, trigger(..., true) must still honor the due
+        // full pass with its unread check before running a drain-only pass.
+        actor_delivery::shutdown_group(&pending.group_id);
+        scheduler.last_unread_tick = Instant::now() - AutomationScheduler::UNREAD_INTERVAL;
+        clear_logs();
+        let blocked = locks.group_write(&pending.group_id).await;
+        actor_delivery::record_group_catchup(&pending.group_id);
+        scheduler.trigger(home.clone(), locks.clone(), true);
+
+        let started = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !PASS_LOG.lock().expect("pass log").is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(started.is_ok(), "second drain pass did not start");
+
+        scheduler.trigger(home.clone(), locks.clone(), false);
+        actor_delivery::record_group_catchup(&pending.group_id);
+        drop(blocked);
+
+        let finished = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if scheduler.task.as_ref().is_some_and(JoinHandle::is_finished) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(finished.is_ok(), "second drain task did not finish");
+
+        scheduler.trigger(home.clone(), locks.clone(), true);
+        scheduler.wait_current().await;
+
+        assert_eq!(
+            *PASS_LOG.lock().expect("pass log"),
+            vec![PassKind::Drain, PassKind::Full { include_unread: true }],
+            "a racing drain wake after task completion must still run the due full pass first"
+        );
+        assert!(
+            MAINTAINED_UNREAD_GROUPS
+                .lock()
+                .expect("unread")
+                .contains(&idle.group_id),
+            "racing drain wake full pass must run the due unread check"
+        );
+
+        scheduler.finish().await;
+        actor_delivery::shutdown_group(&pending.group_id);
+        actor_delivery::shutdown_group(&idle.group_id);
     }
 }
