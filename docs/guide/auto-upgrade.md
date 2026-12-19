@@ -61,8 +61,10 @@ During `--apply`, `cccc upgrade` replaces the daemon executable without terminat
 When the daemon runs under a systemd service unit, `cccc upgrade` inspects the unit's cgroup and properties (`ActiveState`, `MainPID`, `NRestarts`, `Restart`, `KillMode`):
 
 - **Never calls `systemctl stop`**: Under `Restart=always` and `KillMode=control-group`, invoking `systemctl stop` would kill preserved agent processes in the service cgroup (and potentially the upgrade caller itself).
-- After the `preserve_agents` daemon exit and binary swap, `cccc upgrade` checks whether systemd is already restarting the unit and only calls `systemctl start` if the unit is inactive or failed.
-- If an upgrade aborts or rolls back, `cccc upgrade` cancels any queued `stop` or `restart` jobs for the unit so systemd does not tear down the restored daemon or preserved agents afterward.
+- If the upgrade caller itself runs inside the daemon unit's cgroup and the unit's `KillMode` would kill cgroup siblings (`control-group` or `mixed`), the apply is handed to a detached transient `systemd-run` unit outside that cgroup; the parent returns the child's recorded outcome.
+- Right after the `preserve_agents` shutdown is confirmed, queued `stop`/`restart` jobs for the unit are cancelled so `Restart=always` cannot race the binary swap onto the pre-swap executable.
+- After the `preserve_agents` daemon exit and binary swap, `cccc upgrade` re-inspects the unit and only calls `systemctl start` if the unit is inactive or failed; a failed reinspection is treated as "needs start" rather than reusing stale state.
+- If an upgrade aborts or rolls back, `cccc upgrade` cancels any queued `stop` or `restart` jobs for the unit so systemd does not tear down the restored daemon or preserved agents afterward, and always attempts to restore the backup binary and restart the daemon — writing a recovery hold if either step fails so a down host is never left silent.
 
 ## Automatic Rollback & State Files
 
