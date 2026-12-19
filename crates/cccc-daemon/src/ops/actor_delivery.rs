@@ -334,7 +334,7 @@ pub(in crate::ops) fn record_member_catchup(group: &GroupDoc, actor: &Actor) {
 
 /// Schedule a group-level catch-up when a notification was appended to the ledger
 /// but the group document could not be reloaded to dispatch it immediately.
-pub(in crate::ops) fn record_group_catchup(group_id: &str) {
+pub(crate) fn record_group_catchup(group_id: &str) {
     if let Ok(mut pending) = group_catchups().lock() {
         let revision = pending
             .get(group_id)
