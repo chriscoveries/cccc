@@ -63,7 +63,7 @@ pub(super) fn hash_client_key(kind: &str, by: &str, client_id: &str) -> u64 {
     h
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PositionIndex {
     bytes: Vec<u8>,
     ends: Vec<u32>,
