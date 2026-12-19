@@ -302,17 +302,16 @@ pub(crate) fn find_idempotent(
     let Some(position) = position else {
         return Ok(None);
     };
-    if let Some(event) = event_at_position(path, &entry, position)? {
-        if event.kind == kind
-            && event.by == by
-            && event
-                .data
-                .get("client_id")
-                .and_then(serde_json::Value::as_str)
-                == Some(client_id)
-        {
-            return Ok(Some(event));
-        }
+    if let Some(event) = event_at_position(path, &entry, position)?
+        && event.kind == kind
+        && event.by == by
+        && event
+            .data
+            .get("client_id")
+            .and_then(serde_json::Value::as_str)
+            == Some(client_id)
+    {
+        return Ok(Some(event));
     }
     let snapshot = Snapshot::open(path)?;
     let mut found = None;

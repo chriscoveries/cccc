@@ -374,8 +374,9 @@ fn index_status(
         && let Some(source_event_id) = crate::user_requests::closes(event)
     {
         let key = projection.key_for_insert(positions, source_event_id);
-        if !projection.cancellations.contains_key(&key) {
-            projection.cancellations.insert(key, pos32);
+        if let std::collections::hash_map::Entry::Vacant(slot) = projection.cancellations.entry(key)
+        {
+            slot.insert(pos32);
             added_bytes = added_bytes.saturating_add(12);
         }
     } else if event.kind == "runtime.delivery"
