@@ -112,14 +112,27 @@ pub(super) fn record(group: &GroupDoc, actor: &Actor, event: Option<&Event>) {
     }
 }
 
-pub(in crate::ops) fn set_group_paused(group_id: &str, paused: bool) {
+pub(in crate::ops) fn set_group_paused(group_id: &str, paused: bool) -> bool {
+    let mut resumed = false;
     if let Ok(mut pending) = gaps().lock() {
         for ((group, _), gap) in pending.iter_mut() {
             if group == group_id {
+                if !paused && gap.paused {
+                    resumed = true;
+                }
                 gap.paused = paused;
             }
         }
     }
+    resumed
+}
+
+pub(super) fn has_active_member(group_id: &str, actor_id: &str) -> bool {
+    gaps().lock().is_ok_and(|pending| {
+        pending
+            .get(&(group_id.to_owned(), actor_id.to_owned()))
+            .is_some_and(|gap| !gap.paused)
+    })
 }
 
 /// Some conflicts can only be found at launch, such as the provider of a
