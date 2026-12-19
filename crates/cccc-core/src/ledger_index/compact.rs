@@ -198,3 +198,92 @@ pub struct ActivityProjection {
     pub ts_bytes: Vec<u8>,
     pub entries: Vec<ActivityEntry>,
 }
+
+impl ActivityProjection {
+    pub(super) fn with_capacity(events: usize) -> Self {
+        Self {
+            pool: StringPool::default(),
+            to_pool: Vec::with_capacity(events),
+            ts_bytes: Vec::with_capacity(events.saturating_mul(28)),
+            entries: Vec::with_capacity(events),
+        }
+    }
+
+    pub(super) fn push_ts(&mut self, ts: &str) -> (u32, u8) {
+        let start = self.ts_bytes.len() as u32;
+        let capped = ts.len().min(u8::MAX as usize);
+        self.ts_bytes.extend_from_slice(&ts.as_bytes()[..capped]);
+        (start, capped as u8)
+    }
+    pub fn ts_str(&self, start: u32, len: u8) -> &str {
+        let begin = start as usize;
+        let end = begin.saturating_add(len as usize).min(self.ts_bytes.len());
+        std::str::from_utf8(&self.ts_bytes[begin..end]).unwrap_or("")
+    }
+    pub fn to_tokens(&self, start: u32, len: u16) -> impl Iterator<Item = &str> {
+        let begin = start as usize;
+        let end = begin.saturating_add(len as usize).min(self.to_pool.len());
+        self.to_pool[begin..end]
+            .iter()
+            .map(|&sym| self.pool.get(sym))
+    }
+    pub(super) fn shrink_to_fit(&mut self) {
+        self.to_pool.shrink_to_fit();
+        self.ts_bytes.shrink_to_fit();
+        self.entries.shrink_to_fit();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct EventLru {
+    entries: HashMap<usize, (u64, Event)>,
+    order: VecDeque<(usize, u64)>,
+    clock: u64,
+    pub(super) estimated_bytes: u64,
+}
+
+impl EventLru {
+    pub(super) fn peek(&self, position: usize) -> Option<Event> {
+        self.entries.get(&position).map(|(_, event)| event.clone())
+    }
+
+    pub(super) fn insert(&mut self, position: usize, event: Event, bytes: u64) {
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        if let Some((old_stamp, old_event)) = self.entries.get_mut(&position) {
+            self.estimated_bytes = self
+                .estimated_bytes
+                .saturating_sub(super::estimate_event_bytes(old_event))
+                .saturating_add(bytes);
+            *old_stamp = stamp;
+            *old_event = event;
+            self.order.push_back((position, stamp));
+            return;
+        }
+        while self.entries.len() >= MAX_CACHED_EVENTS {
+            let Some((candidate, candidate_stamp)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&candidate)
+                .is_some_and(|(current, _)| *current == candidate_stamp)
+                && let Some((_, removed)) = self.entries.remove(&candidate)
+            {
+                self.estimated_bytes = self
+                    .estimated_bytes
+                    .saturating_sub(super::estimate_event_bytes(&removed));
+            }
+        }
+        self.entries.insert(position, (stamp, event));
+        self.order.push_back((position, stamp));
+        self.estimated_bytes = self.estimated_bytes.saturating_add(bytes);
+        if self.order.len() > MAX_CACHED_EVENTS.saturating_mul(4) {
+            self.order.retain(|(pos, st)| {
+                self.entries
+                    .get(pos)
+                    .is_some_and(|(current, _)| *current == *st)
+            });
+        }
+    }
+}
