@@ -22,7 +22,7 @@ use crate::commands::common::call;
 use crate::daemon_lifecycle::{self, Receipt, StopIntent};
 use crate::upgrade::release::{ReleaseFetcher, check_release, fetch_and_verify_release};
 use crate::upgrade::systemd::{
-    SystemdControl, SystemdUnitInfo, cancel_queued_stop_or_restart_jobs,
+    DetachedUnitSpec, SystemdControl, SystemdUnitInfo, cancel_queued_stop_or_restart_jobs,
 };
 
 pub const EXIT_OK: i32 = 0;
@@ -593,9 +593,27 @@ impl<'a> UpgradeEngine<'a> {
         let unit_info: Option<SystemdUnitInfo> = systemd_unit
             .as_deref()
             .and_then(|unit| self.systemd.inspect_unit(unit).ok());
-        let _caller_inside_unit = systemd_unit
+        let caller_inside_unit = systemd_unit
             .as_deref()
             .is_some_and(|unit| self.systemd.caller_in_unit(unit));
+        // An updater running inside the daemon's own unit cgroup is killed by
+        // KillMode=control-group/mixed when the daemon exits for the swap, and
+        // a Restart=always unit can race the swap onto the pre-swap binary.
+        // Hand the apply to a detached transient unit outside that cgroup.
+        let self_inside_dangerous_cgroup = caller_inside_unit
+            && unit_info
+                .as_ref()
+                .is_none_or(|info| matches!(info.kill_mode.as_str(), "control-group" | "mixed"));
+        if self_inside_dangerous_cgroup {
+            // Release upgrade.lock so the detached child can take it.
+            drop(_lock_guard);
+            return self.run_apply_detached(
+                attempt_id,
+                req,
+                systemd_unit.as_deref(),
+                unit_info.as_ref(),
+            );
+        }
 
         // 5. Fetch & verify release BEFORE touching disk.
         let verified = match fetch_and_verify_release(
@@ -680,91 +698,55 @@ impl<'a> UpgradeEngine<'a> {
         let stop_report = match self.daemon.stop_preserving_agents(pre.pid) {
             Ok(report) => report,
             Err(err) => {
-                let cancelled = self.cancel_systemd_jobs(systemd_unit.as_deref());
-                let outcome = UpgradeOutcome {
-                    exit_code: EXIT_FAIL,
-                    attempt_id: attempt_id.to_owned(),
-                    mode: req.mode.as_str().to_owned(),
-                    status: "failed".to_owned(),
-                    from_version: pre.version.clone(),
-                    target_version: Some(verified.version.clone()),
-                    asset_name: Some(verified.asset_name.clone()),
-                    asset_sha256: Some(verified.asset_sha256.clone()),
-                    pre_pid: Some(pre.pid),
-                    post_pid: None,
-                    preserved_agents: pre.running_agents.clone(),
+                return self.abort_apply(
+                    attempt_id,
+                    req,
+                    &pre,
+                    &verified,
+                    &backup_path,
                     systemd_unit,
-                    cancelled_jobs: cancelled,
-                    message: format!("keep-agents daemon stop failed: {err}"),
-                };
-                self.persist_record(&outcome);
-                return outcome;
+                    format!("keep-agents daemon stop failed: {err}"),
+                );
             }
         };
 
         if let Err(err) = validate_keep_agents_report(&stop_report, &pre.running_agents) {
-            let cancelled = self.cancel_systemd_jobs(systemd_unit.as_deref());
-            let _ = self.restart_daemon_only(
-                &pre.exe_path,
-                systemd_unit.as_deref(),
-                unit_info.as_ref(),
-            );
-            let outcome = UpgradeOutcome {
-                exit_code: EXIT_FAIL,
-                attempt_id: attempt_id.to_owned(),
-                mode: req.mode.as_str().to_owned(),
-                status: "failed".to_owned(),
-                from_version: pre.version.clone(),
-                target_version: Some(verified.version.clone()),
-                asset_name: Some(verified.asset_name.clone()),
-                asset_sha256: Some(verified.asset_sha256.clone()),
-                pre_pid: Some(pre.pid),
-                post_pid: None,
-                preserved_agents: pre.running_agents.clone(),
+            return self.abort_apply(
+                attempt_id,
+                req,
+                &pre,
+                &verified,
+                &backup_path,
                 systemd_unit,
-                cancelled_jobs: cancelled,
-                message: format!("keep-agents shutdown validation failed: {err}"),
-            };
-            self.persist_record(&outcome);
-            return outcome;
+                format!("keep-agents shutdown validation failed: {err}"),
+            );
         }
+
+        // Suppress Restart=always from racing the swap onto the pre-swap
+        // binary: cancel any queued stop/restart job for the unit. Never
+        // `systemctl stop` here — preserved agents may still be inside the
+        // unit cgroup and a control-group stop would kill them. Best-effort:
+        // post-swap health checks and rollback still cover a lost race.
+        self.suppress_pending_unit_jobs(systemd_unit.as_deref());
 
         // 8. Atomic in-place binary swap with fsync + SHA-256 readback.
         let expected_bin_sha = sha256_hex(&verified.binary_bytes);
         if let Err(err) =
             swap_binary_atomic(&pre.exe_path, &verified.binary_bytes, &expected_bin_sha)
         {
-            let cancelled = self.cancel_systemd_jobs(systemd_unit.as_deref());
-            let _ = restore_binary_atomic(&backup_path, &pre.exe_path, &pre.binary_sha256);
-            let _ = self.restart_daemon_only(
-                &pre.exe_path,
-                systemd_unit.as_deref(),
-                unit_info.as_ref(),
-            );
-            let outcome = UpgradeOutcome {
-                exit_code: EXIT_FAIL,
-                attempt_id: attempt_id.to_owned(),
-                mode: req.mode.as_str().to_owned(),
-                status: "failed".to_owned(),
-                from_version: pre.version.clone(),
-                target_version: Some(verified.version.clone()),
-                asset_name: Some(verified.asset_name.clone()),
-                asset_sha256: Some(verified.asset_sha256.clone()),
-                pre_pid: Some(pre.pid),
-                post_pid: None,
-                preserved_agents: pre.running_agents.clone(),
+            return self.abort_apply(
+                attempt_id,
+                req,
+                &pre,
+                &verified,
+                &backup_path,
                 systemd_unit,
-                cancelled_jobs: cancelled,
-                message: format!("atomic binary swap failed: {err}"),
-            };
-            self.persist_record(&outcome);
-            return outcome;
+                format!("atomic binary swap failed: {err}"),
+            );
         }
 
         // 9. Restart daemon ONLY (never calling systemctl stop).
-        if let Err(err) =
-            self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref(), unit_info.as_ref())
-        {
+        if let Err(err) = self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref()) {
             return self.rollback_after_failure(
                 attempt_id,
                 req,
@@ -772,7 +754,6 @@ impl<'a> UpgradeEngine<'a> {
                 &verified,
                 &backup_path,
                 systemd_unit,
-                unit_info.as_ref(),
                 format!("daemon restart after swap failed: {err}"),
             );
         }
@@ -819,33 +800,215 @@ impl<'a> UpgradeEngine<'a> {
                 &verified,
                 &backup_path,
                 systemd_unit,
-                unit_info.as_ref(),
                 health_err.to_string(),
             ),
         }
     }
 
-    fn restart_daemon_only(
+    /// Runs `cccc upgrade --apply` in a transient systemd unit outside the
+    /// caller's cgroup, then returns the child's recorded outcome. Used when
+    /// the caller itself lives inside the daemon unit's cgroup.
+    fn run_apply_detached(
         &self,
-        exe_path: &Path,
-        systemd_unit: Option<&str>,
+        attempt_id: &str,
+        req: &UpgradeRequest,
+        daemon_unit: Option<&str>,
         unit_info: Option<&SystemdUnitInfo>,
-    ) -> Result<()> {
+    ) -> UpgradeOutcome {
+        let failed = |message: String| UpgradeOutcome {
+            exit_code: EXIT_FAIL,
+            attempt_id: attempt_id.to_owned(),
+            mode: req.mode.as_str().to_owned(),
+            status: "failed".to_owned(),
+            from_version: crate::PRODUCT_VERSION.to_owned(),
+            target_version: None,
+            asset_name: None,
+            asset_sha256: None,
+            pre_pid: None,
+            post_pid: None,
+            preserved_agents: Vec::new(),
+            systemd_unit: daemon_unit.map(str::to_owned),
+            cancelled_jobs: Vec::new(),
+            message,
+        };
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(err) => {
+                return failed(format!(
+                    "cannot locate cccc binary for detached upgrade: {err}"
+                ));
+            }
+        };
+        let mut argv = vec![
+            exe.to_string_lossy().into_owned(),
+            "upgrade".to_owned(),
+            "--apply".to_owned(),
+            "--json".to_owned(),
+        ];
+        if let Some(tag) = &req.requested_tag {
+            argv.push("--version".to_owned());
+            argv.push(tag.clone());
+        }
+        argv.push("--repo".to_owned());
+        argv.push(req.repo.clone());
+        // channel/os/arch are not CLI flags: the child re-reads the same
+        // settings and target triple, so they stay identical.
+
+        let outcome_path = self
+            .paths
+            .root
+            .join(format!("detached-{attempt_id}.outcome.json"));
+        let cccc_home = self
+            .paths
+            .root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.paths.root.clone());
+        let mut env = vec![
+            (
+                "CCCC_HOME".to_owned(),
+                cccc_home.to_string_lossy().into_owned(),
+            ),
+            (
+                "CCCC_UPGRADE_OUTCOME_FILE".to_owned(),
+                outcome_path.to_string_lossy().into_owned(),
+            ),
+        ];
+        if let Ok(api_base) = std::env::var(crate::commands::upgrade::ENV_UPGRADE_API_BASE_URL) {
+            let trimmed = api_base.trim();
+            if !trimmed.is_empty() {
+                env.push((
+                    crate::commands::upgrade::ENV_UPGRADE_API_BASE_URL.to_owned(),
+                    trimmed.to_owned(),
+                ));
+            }
+        }
+        let unit_suffix: String = attempt_id.chars().take(8).collect();
+        let spec = DetachedUnitSpec {
+            name: format!("cccc-upgrade-{unit_suffix}"),
+            user_manager: unit_info.is_some_and(|info| info.control_group.contains("/user.slice/")),
+            run_as_user: unit_info.and_then(|info| {
+                let user = info.user.trim();
+                (!user.is_empty() && user != "root").then(|| user.to_owned())
+            }),
+            env,
+            argv,
+        };
+        let spawn_result = self.systemd.run_detached_unit(&spec);
+        if let Some(outcome) = fs::read_to_string(&outcome_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<UpgradeOutcome>(&text).ok())
+        {
+            return outcome;
+        }
+        match spawn_result {
+            Err(err) => failed(format!(
+                "detached upgrade unit {} failed before recording an outcome: {err}",
+                spec.name
+            )),
+            Ok(()) => failed(format!(
+                "detached upgrade unit {} finished without an outcome record; inspect its journal",
+                spec.name
+            )),
+        }
+    }
+
+    /// Shared abort path for failures after the keep-agents stop window
+    /// opened (stop error/lost confirmation, invalid report, swap error).
+    /// The daemon may already be down and the binary may be half-swapped:
+    /// always attempt restore + restart, and never discard those errors —
+    /// a host left down is the worst outcome.
+    #[allow(clippy::too_many_arguments)]
+    fn abort_apply(
+        &self,
+        attempt_id: &str,
+        req: &UpgradeRequest,
+        pre: &DaemonSnapshot,
+        verified: &crate::upgrade::release::VerifiedRelease,
+        backup_path: &Path,
+        systemd_unit: Option<String>,
+        failure_reason: String,
+    ) -> UpgradeOutcome {
+        let cancelled = self.cancel_systemd_jobs(systemd_unit.as_deref());
+        let restore = restore_binary_atomic(backup_path, &pre.exe_path, &pre.binary_sha256);
+        let restart = self
+            .restart_daemon_only(&pre.exe_path, systemd_unit.as_deref())
+            .and_then(|()| {
+                self.daemon
+                    .wait_for_ready(0, self.ready_timeout)
+                    .map(|_| ())
+            });
+        let recovery = match (&restore, &restart) {
+            (Ok(()), Ok(())) => None,
+            _ => {
+                let detail = format!(
+                    "restore: {}; restart: {}",
+                    match &restore {
+                        Ok(()) => "ok".to_owned(),
+                        Err(err) => err.to_string(),
+                    },
+                    match &restart {
+                        Ok(()) => "ok".to_owned(),
+                        Err(err) => err.to_string(),
+                    },
+                );
+                let hold = HoldState {
+                    reason: format!(
+                        "upgrade aborted ({failure_reason}) and daemon recovery failed ({detail})"
+                    ),
+                    created_at: Utc::now().to_rfc3339(),
+                    attempt_id: Some(attempt_id.to_owned()),
+                    failed_version: Some(verified.version.clone()),
+                    details: Some(detail.clone()),
+                };
+                let _ = write_recovery_hold(&self.paths, &hold);
+                Some(detail)
+            }
+        };
+        let message = match &recovery {
+            Some(detail) => {
+                format!("{failure_reason}; recovery incomplete ({detail}) — host may be down")
+            }
+            None => failure_reason,
+        };
+        let outcome = UpgradeOutcome {
+            exit_code: EXIT_FAIL,
+            attempt_id: attempt_id.to_owned(),
+            mode: req.mode.as_str().to_owned(),
+            status: "failed".to_owned(),
+            from_version: pre.version.clone(),
+            target_version: Some(verified.version.clone()),
+            asset_name: Some(verified.asset_name.clone()),
+            asset_sha256: Some(verified.asset_sha256.clone()),
+            pre_pid: Some(pre.pid),
+            post_pid: None,
+            preserved_agents: pre.running_agents.clone(),
+            systemd_unit,
+            cancelled_jobs: cancelled,
+            message,
+        };
+        self.persist_record(&outcome);
+        outcome
+    }
+
+    fn restart_daemon_only(&self, exe_path: &Path, systemd_unit: Option<&str>) -> Result<()> {
         if let Some(unit) = systemd_unit {
             // Under systemd (especially Restart=always + KillMode=control-group),
-            // never call `systemctl stop`. Check whether systemd already restarted
-            // or is activating the service; only call `systemctl start` if inactive/failed.
-            let current = self
+            // never call `systemctl stop`. Re-inspect the unit; only call
+            // `systemctl start` if inactive/failed. A failed reinspection
+            // must NOT reuse stale state — assume the unit needs a start so
+            // a down daemon is never left down (`start` on an active unit
+            // is a harmless no-op).
+            let needs_start = self
                 .systemd
                 .inspect_unit(unit)
-                .ok()
-                .or_else(|| unit_info.cloned());
-            let needs_start = current.as_ref().is_none_or(|info| {
-                matches!(
-                    info.active_state.as_str(),
-                    "inactive" | "failed" | "deactivating" | ""
-                )
-            });
+                .map(|info| {
+                    matches!(
+                        info.active_state.as_str(),
+                        "inactive" | "failed" | "deactivating" | ""
+                    )
+                })
+                .unwrap_or(true);
             if needs_start {
                 self.systemd.start_unit(unit)?;
             }
@@ -907,7 +1070,6 @@ impl<'a> UpgradeEngine<'a> {
         verified: &crate::upgrade::release::VerifiedRelease,
         backup_path: &Path,
         systemd_unit: Option<String>,
-        unit_info: Option<&SystemdUnitInfo>,
         failure_reason: String,
     ) -> UpgradeOutcome {
         let cancelled = self.cancel_systemd_jobs(systemd_unit.as_deref());
@@ -918,9 +1080,7 @@ impl<'a> UpgradeEngine<'a> {
         }
 
         let restore_result = restore_binary_atomic(backup_path, &pre.exe_path, &pre.binary_sha256)
-            .and_then(|()| {
-                self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref(), unit_info)
-            })
+            .and_then(|()| self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref()))
             .and_then(|()| {
                 let restored = self.daemon.wait_for_ready(0, self.ready_timeout)?;
                 let disk_sha = sha256_file(&pre.exe_path)?;
@@ -1016,6 +1176,31 @@ impl<'a> UpgradeEngine<'a> {
                 );
                 outcome
             }
+        }
+    }
+
+    /// Cancels queued `stop`/`restart` jobs for `unit` until none remain
+    /// (bounded). Used after a keep-agents shutdown to keep `Restart=always`
+    /// from restarting the daemon onto the pre-swap binary mid-upgrade.
+    fn suppress_pending_unit_jobs(&self, systemd_unit: Option<&str>) {
+        let Some(unit) = systemd_unit else {
+            return;
+        };
+        for _ in 0..20 {
+            let pending = self
+                .systemd
+                .list_jobs()
+                .map(|jobs| {
+                    jobs.iter().any(|job| {
+                        job.unit == unit && matches!(job.job_type.as_str(), "stop" | "restart")
+                    })
+                })
+                .unwrap_or(false);
+            if !pending {
+                return;
+            }
+            let _ = cancel_queued_stop_or_restart_jobs(self.systemd, unit);
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -1308,6 +1493,7 @@ mod tests {
         notices: Vec<(String, String, String)>,
         fail_stop: bool,
         fail_restore_version: bool,
+        bad_report: bool,
         swapped_once: bool,
     }
 
@@ -1361,6 +1547,9 @@ mod tests {
                     generation: None,
                     owner_id: None,
                 });
+            }
+            if st.bad_report {
+                report.mode = ShutdownMode::Stop;
             }
             Ok(report)
         }
@@ -1417,6 +1606,9 @@ mod tests {
         started_units: Vec<String>,
         cancelled_jobs: Vec<String>,
         commands_called: Vec<String>,
+        detached_specs: Vec<DetachedUnitSpec>,
+        detached_outcome: Option<UpgradeOutcome>,
+        fail_detached: bool,
     }
 
     struct MockSystemd {
@@ -1460,6 +1652,7 @@ mod tests {
             let mut st = self.state.lock().expect("lock");
             st.commands_called.push(format!("cancel {job_id}"));
             st.cancelled_jobs.push(job_id.to_owned());
+            st.jobs.retain(|job| job.id != job_id);
             Ok(())
         }
 
@@ -1475,6 +1668,31 @@ mod tests {
             if let Some(daemon) = &self.on_start_daemon {
                 let exe = daemon.state.lock().expect("lock").exe_path.clone();
                 daemon.start_daemon(&exe)?;
+            }
+            Ok(())
+        }
+
+        fn run_detached_unit(&self, spec: &DetachedUnitSpec) -> Result<()> {
+            let (outcome, fail) = {
+                let mut st = self.state.lock().expect("lock");
+                st.commands_called
+                    .push(format!("run-detached {}", spec.name));
+                st.detached_specs.push(spec.clone());
+                (st.detached_outcome.clone(), st.fail_detached)
+            };
+            if fail {
+                bail!("simulated systemd-run failure");
+            }
+            if let Some(outcome) = outcome {
+                if let Some((_, path)) = spec
+                    .env
+                    .iter()
+                    .find(|(key, _)| key == "CCCC_UPGRADE_OUTCOME_FILE")
+                {
+                    if let Ok(text) = serde_json::to_string(&outcome) {
+                        let _ = std::fs::write(path, text);
+                    }
+                }
             }
             Ok(())
         }
@@ -1628,8 +1846,9 @@ mod tests {
                     restart_policy: "always".to_owned(),
                     kill_mode: "control-group".to_owned(),
                     control_group: "/system.slice/cccc.service".to_owned(),
+                    user: String::new(),
                 }),
-                caller_in_unit: true,
+                caller_in_unit: false,
                 jobs: vec![],
                 started_units: vec![],
                 cancelled_jobs: vec![],
@@ -1654,6 +1873,7 @@ mod tests {
                     .all(|cmd| !cmd.starts_with("stop")),
                 "systemctl stop must never be called"
             );
+            assert!(st.detached_specs.is_empty());
             assert_eq!(st.started_units, vec!["cccc.service"]);
         }
 
@@ -1671,8 +1891,9 @@ mod tests {
                     restart_policy: "always".to_owned(),
                     kill_mode: "control-group".to_owned(),
                     control_group: "/system.slice/cccc.service".to_owned(),
+                    user: String::new(),
                 }),
-                caller_in_unit: true,
+                caller_in_unit: false,
                 jobs: vec![
                     SystemdJob {
                         id: "501".to_owned(),
@@ -1707,6 +1928,299 @@ mod tests {
         assert_eq!(aborted.cancelled_jobs, vec!["501", "502"]);
         let st = systemd_abort.state.lock().expect("lock");
         assert_eq!(st.cancelled_jobs, vec!["501", "502"]);
+    }
+
+    fn cccc_unit_info(active_state: &str, kill_mode: &str) -> SystemdUnitInfo {
+        SystemdUnitInfo {
+            unit: "cccc.service".to_owned(),
+            active_state: active_state.to_owned(),
+            main_pid: 3000,
+            n_restarts: 0,
+            restart_policy: "always".to_owned(),
+            kill_mode: kill_mode.to_owned(),
+            control_group: "/system.slice/cccc.service".to_owned(),
+            user: "cccc".to_owned(),
+        }
+    }
+
+    #[test]
+    fn apply_inside_dangerous_unit_cgroup_hands_off_to_detached_unit() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let daemon = Arc::new(MockDaemon::new(
+            exe_path.clone(),
+            3000,
+            "0.4.78",
+            vec!["agent-a"],
+        ));
+        // The detached child's recorded outcome is what the parent returns.
+        let child_outcome = UpgradeOutcome {
+            exit_code: EXIT_OK,
+            attempt_id: "child-attempt".to_owned(),
+            mode: "apply".to_owned(),
+            status: "applied".to_owned(),
+            from_version: "0.4.78".to_owned(),
+            target_version: Some("0.4.79".to_owned()),
+            asset_name: None,
+            asset_sha256: None,
+            pre_pid: Some(3000),
+            post_pid: Some(3100),
+            preserved_agents: vec!["agent-a".to_owned()],
+            systemd_unit: Some("cccc.service".to_owned()),
+            cancelled_jobs: Vec::new(),
+            message: "upgraded cccc 0.4.78 -> 0.4.79".to_owned(),
+        };
+        let systemd = MockSystemd {
+            state: Mutex::new(MockSystemdState {
+                unit: Some("cccc.service".to_owned()),
+                unit_info: Some(cccc_unit_info("active", "control-group")),
+                caller_in_unit: true,
+                detached_outcome: Some(child_outcome.clone()),
+                ..Default::default()
+            }),
+            on_start_daemon: None,
+        };
+        let fetcher = HttpReleaseFetcher::new().expect("fetcher");
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths, &fetcher, daemon.as_ref(), &systemd);
+
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, Some("v0.4.79")));
+        assert_eq!(outcome, child_outcome);
+        {
+            let st = daemon.state.lock().expect("lock");
+            assert!(
+                st.stop_calls.is_empty() && st.start_calls.is_empty(),
+                "in-process transaction must not run inside the unit cgroup"
+            );
+        }
+        let st = systemd.state.lock().expect("lock");
+        assert_eq!(st.detached_specs.len(), 1);
+        let spec = &st.detached_specs[0];
+        assert!(spec.name.starts_with("cccc-upgrade-"));
+        assert!(!spec.user_manager);
+        assert_eq!(spec.run_as_user.as_deref(), Some("cccc"));
+        assert!(
+            spec.argv
+                .windows(2)
+                .any(|w| w[0] == "upgrade" && w[1] == "--apply")
+        );
+        assert!(
+            spec.argv
+                .windows(2)
+                .any(|w| w[0] == "--version" && w[1] == "v0.4.79")
+        );
+        assert!(
+            spec.env
+                .iter()
+                .any(|(key, _)| key == "CCCC_UPGRADE_OUTCOME_FILE")
+        );
+    }
+
+    #[test]
+    fn apply_inside_safe_unit_cgroup_stays_in_process() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        let daemon = Arc::new(MockDaemon::new(
+            exe_path.clone(),
+            3000,
+            "0.4.78",
+            vec!["agent-a"],
+        ));
+        let systemd = MockSystemd {
+            state: Mutex::new(MockSystemdState {
+                unit: Some("cccc.service".to_owned()),
+                // KillMode=process does not kill cgroup siblings on daemon exit.
+                unit_info: Some(cccc_unit_info("inactive", "process")),
+                caller_in_unit: true,
+                ..Default::default()
+            }),
+            on_start_daemon: Some(Arc::clone(&daemon)),
+        };
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths, &fetcher, daemon.as_ref(), &systemd)
+            .with_ready_timeout(Duration::from_secs(2));
+
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.status, "applied");
+        let st = systemd.state.lock().expect("lock");
+        assert!(st.detached_specs.is_empty());
+        assert_eq!(st.started_units, vec!["cccc.service"]);
+    }
+
+    #[test]
+    fn lost_stop_confirmation_still_restarts_daemon() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        // Simulates: daemon actually stopped, but the keep-agents
+        // confirmation was lost on the way back.
+        let daemon = MockDaemon::new(exe_path.clone(), 3000, "0.4.78", vec!["agent-a"]);
+        daemon.state.lock().expect("lock").fail_stop = true;
+        let systemd = MockSystemd {
+            state: Mutex::new(MockSystemdState {
+                unit: Some("cccc.service".to_owned()),
+                unit_info: Some(cccc_unit_info("inactive", "control-group")),
+                ..Default::default()
+            }),
+            on_start_daemon: None,
+        };
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &systemd)
+            .with_ready_timeout(Duration::from_secs(2));
+
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_FAIL);
+        assert_eq!(outcome.status, "failed");
+        assert!(outcome.message.contains("keep-agents daemon stop failed"));
+        {
+            let st = systemd.state.lock().expect("lock");
+            // The unit was down, so the abort path must have restarted it.
+            assert_eq!(st.started_units, vec!["cccc.service"]);
+        }
+        // Binary was never swapped and no recovery hold was needed.
+        assert_eq!(
+            fs::read(&exe_path).expect("read exe"),
+            b"cccc-binary-0.4.78"
+        );
+        assert!(check_apply_blocked(&paths).is_none());
+    }
+
+    #[test]
+    fn invalid_shutdown_report_attempts_daemon_restart() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        let daemon = MockDaemon::new(exe_path.clone(), 3000, "0.4.78", vec!["agent-a"]);
+        daemon.state.lock().expect("lock").bad_report = true;
+        let systemd = MockSystemd {
+            state: Mutex::new(MockSystemdState {
+                unit: Some("cccc.service".to_owned()),
+                unit_info: Some(cccc_unit_info("inactive", "control-group")),
+                ..Default::default()
+            }),
+            on_start_daemon: None,
+        };
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &systemd)
+            .with_ready_timeout(Duration::from_secs(2));
+
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_FAIL);
+        assert!(
+            outcome
+                .message
+                .contains("keep-agents shutdown validation failed")
+        );
+        let st = systemd.state.lock().expect("lock");
+        assert_eq!(st.started_units, vec!["cccc.service"]);
+        assert_eq!(
+            fs::read(&exe_path).expect("read exe"),
+            b"cccc-binary-0.4.78"
+        );
+        assert!(check_apply_blocked(&paths).is_none());
+    }
+
+    #[test]
+    fn restart_daemon_only_starts_unit_when_reinspection_fails() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        // inspect_unit always fails (no unit_info) — a stale "active" guess
+        // must not leave a down daemon down.
+        let systemd = MockSystemd {
+            state: Mutex::new(MockSystemdState {
+                unit: Some("cccc.service".to_owned()),
+                unit_info: None,
+                ..Default::default()
+            }),
+            on_start_daemon: None,
+        };
+        let fetcher = HttpReleaseFetcher::new().expect("fetcher");
+        let daemon = MockDaemon::new(temp.path().join("bin/cccc"), 3000, "0.4.78", vec![]);
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &systemd);
+
+        engine
+            .restart_daemon_only(Path::new("/nonexistent/cccc"), Some("cccc.service"))
+            .expect("restart");
+        let st = systemd.state.lock().expect("lock");
+        assert_eq!(st.started_units, vec!["cccc.service"]);
+    }
+
+    #[test]
+    fn queued_restart_job_is_cancelled_before_binary_swap() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        let daemon = Arc::new(MockDaemon::new(
+            exe_path.clone(),
+            3000,
+            "0.4.78",
+            vec!["agent-a"],
+        ));
+        let systemd = MockSystemd {
+            state: Mutex::new(MockSystemdState {
+                unit: Some("cccc.service".to_owned()),
+                unit_info: Some(cccc_unit_info("inactive", "control-group")),
+                jobs: vec![SystemdJob {
+                    id: "777".to_owned(),
+                    unit: "cccc.service".to_owned(),
+                    job_type: "restart".to_owned(),
+                    state: "waiting".to_owned(),
+                }],
+                ..Default::default()
+            }),
+            on_start_daemon: Some(Arc::clone(&daemon)),
+        };
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths, &fetcher, daemon.as_ref(), &systemd)
+            .with_ready_timeout(Duration::from_secs(2));
+
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.status, "applied");
+        let st = systemd.state.lock().expect("lock");
+        // The auto-restart job queued by Restart=always was cancelled before
+        // the swap, then the unit was explicitly started after it.
+        assert!(st.cancelled_jobs.contains(&"777".to_owned()));
+        assert_eq!(st.started_units, vec!["cccc.service"]);
     }
 
     struct RollbackCase<'a> {

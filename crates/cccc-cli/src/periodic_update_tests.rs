@@ -257,7 +257,7 @@ mod auto_upgrade_tick_tests {
     use flate2::write::GzEncoder;
 
     use crate::upgrade::engine::DaemonSnapshot;
-    use crate::upgrade::systemd::{SystemdJob, SystemdUnitInfo};
+    use crate::upgrade::systemd::{DetachedUnitSpec, SystemdJob, SystemdUnitInfo};
 
     fn make_tar_gz_binary(binary_bytes: &[u8]) -> Vec<u8> {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -409,6 +409,10 @@ mod auto_upgrade_tick_tests {
 
         fn start_unit(&self, _unit: &str) -> Result<()> {
             Ok(())
+        }
+
+        fn run_detached_unit(&self, _spec: &DetachedUnitSpec) -> Result<()> {
+            bail!("no detached units in tests")
         }
     }
 

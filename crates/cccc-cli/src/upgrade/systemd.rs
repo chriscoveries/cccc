@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(15);
+const DETACHED_UNIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const SYSTEMCTL_OUTPUT_LIMIT: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +17,8 @@ pub struct SystemdUnitInfo {
     pub restart_policy: String,
     pub kill_mode: String,
     pub control_group: String,
+    #[serde(default)]
+    pub user: String,
 }
 
 impl SystemdUnitInfo {
@@ -33,12 +36,23 @@ pub struct SystemdJob {
     pub state: String,
 }
 
+/// A transient service unit that runs one detached command outside the
+/// caller's cgroup (used when the upgrade caller lives inside the daemon's
+/// own unit cgroup and would be killed by `KillMode=control-group`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetachedUnitSpec {
+    pub name: String,
+    pub user_manager: bool,
+    pub run_as_user: Option<String>,
+    pub env: Vec<(String, String)>,
+    pub argv: Vec<String>,
+}
+
 /// Systemd inspection and recovery interface for native upgrades.
 ///
-/// Intentionally does NOT expose a `stop_unit` method: during a keep-agents
-/// upgrade under `Restart=always` and `KillMode=control-group`, invoking
-/// `systemctl stop` would kill preserved agent processes (and potentially the
-/// calling process itself if invoked from inside the unit).
+/// Intentionally does NOT expose a `stop_unit` method: preserved agents may
+/// still be inside the unit cgroup after a keep-agents shutdown, so a
+/// `systemctl stop` under `KillMode=control-group` would kill them.
 pub trait SystemdControl: Send + Sync {
     fn detect_unit(&self, daemon_pid: u32) -> Option<String>;
     fn inspect_unit(&self, unit: &str) -> Result<SystemdUnitInfo>;
@@ -46,6 +60,7 @@ pub trait SystemdControl: Send + Sync {
     fn list_jobs(&self) -> Result<Vec<SystemdJob>>;
     fn cancel_job(&self, job_id: &str) -> Result<()>;
     fn start_unit(&self, unit: &str) -> Result<()>;
+    fn run_detached_unit(&self, spec: &DetachedUnitSpec) -> Result<()>;
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -86,7 +101,7 @@ impl SystemdControl for SystemctlClient {
             "show",
             unit,
             "--no-pager",
-            "--property=ActiveState,MainPID,NRestarts,Restart,KillMode,ControlGroup",
+            "--property=ActiveState,MainPID,NRestarts,Restart,KillMode,ControlGroup,User",
         ])?;
         Ok(parse_unit_properties(unit, &stdout))
     }
@@ -110,6 +125,50 @@ impl SystemdControl for SystemctlClient {
 
     fn start_unit(&self, unit: &str) -> Result<()> {
         let _ = Self::run_systemctl(&["start", unit])?;
+        Ok(())
+    }
+
+    fn run_detached_unit(&self, spec: &DetachedUnitSpec) -> Result<()> {
+        let manager = if spec.user_manager {
+            "--user"
+        } else {
+            "--system"
+        };
+        let mut args: Vec<String> = vec![
+            "run".to_owned(),
+            manager.to_owned(),
+            "--wait".to_owned(),
+            "--collect".to_owned(),
+            "--quiet".to_owned(),
+            format!("--unit={}", spec.name),
+            "--property=RuntimeMaxSec=20min".to_owned(),
+        ];
+        if let Some(user) = &spec.run_as_user {
+            args.push(format!("--property=User={user}"));
+        }
+        for (key, value) in &spec.env {
+            args.push(format!("--setenv={key}={value}"));
+        }
+        args.extend(spec.argv.iter().cloned());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut command = cccc_runtime::background_command("systemd-run");
+        command.args(&arg_refs);
+        let output = cccc_runtime::capture_command_blocking(
+            &mut command,
+            None,
+            DETACHED_UNIT_TIMEOUT,
+            SYSTEMCTL_OUTPUT_LIMIT,
+        )
+        .with_context(|| format!("failed to execute `systemd-run {}`", args.join(" ")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "`systemd-run {}` failed (status {}): {}",
+                args.join(" "),
+                output.status,
+                stderr.trim()
+            );
+        }
         Ok(())
     }
 }
@@ -179,6 +238,7 @@ pub fn parse_unit_properties(unit: &str, stdout: &str) -> SystemdUnitInfo {
         restart_policy: String::new(),
         kill_mode: String::new(),
         control_group: String::new(),
+        user: String::new(),
     };
     for line in stdout.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -191,6 +251,7 @@ pub fn parse_unit_properties(unit: &str, stdout: &str) -> SystemdUnitInfo {
             "Restart" => info.restart_policy = value.trim().to_owned(),
             "KillMode" => info.kill_mode = value.trim().to_owned(),
             "ControlGroup" => info.control_group = value.trim().to_owned(),
+            "User" => info.user = value.trim().to_owned(),
             _ => {}
         }
     }
@@ -249,12 +310,14 @@ NRestarts=0
 Restart=always
 KillMode=control-group
 ControlGroup=/system.slice/cccc.service
+User=cccc
 ";
         let info = parse_unit_properties("cccc.service", props);
         assert_eq!(info.active_state, "active");
         assert_eq!(info.main_pid, 4242);
         assert_eq!(info.n_restarts, 0);
         assert!(info.is_restart_always_control_group());
+        assert_eq!(info.user, "cccc");
 
         let jobs_out = "\
 101 cccc.service stop waiting
