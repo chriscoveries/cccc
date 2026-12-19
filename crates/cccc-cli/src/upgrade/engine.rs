@@ -891,11 +891,7 @@ impl<'a> UpgradeEngine<'a> {
         }
     }
 
-    fn restart_daemon_only(
-        &self,
-        exe_path: &Path,
-        systemd_unit: Option<&str>,
-    ) -> Result<()> {
+    fn restart_daemon_only(&self, exe_path: &Path, systemd_unit: Option<&str>) -> Result<()> {
         if let Some(unit) = systemd_unit {
             // Under systemd (especially Restart=always + KillMode=control-group),
             // never call `systemctl stop`. Always inspect live state; if reinspection
@@ -1990,7 +1986,12 @@ mod tests {
         let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
         let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
 
-        let daemon = Arc::new(MockDaemon::new(exe_path.clone(), 3200, "0.4.78", vec!["agent-a"]));
+        let daemon = Arc::new(MockDaemon::new(
+            exe_path.clone(),
+            3200,
+            "0.4.78",
+            vec!["agent-a"],
+        ));
         let systemd = MockSystemd {
             state: Mutex::new(MockSystemdState {
                 unit: Some("cccc.service".to_owned()),
@@ -2015,7 +2016,10 @@ mod tests {
         let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(outcome.exit_code, EXIT_OK);
         let st = daemon.state.lock().expect("lock");
-        assert_eq!(st.bytes_on_disk_at_stop.first().map(Vec::as_slice), Some(new_bytes.as_slice()));
+        assert_eq!(
+            st.bytes_on_disk_at_stop.first().map(Vec::as_slice),
+            Some(new_bytes.as_slice())
+        );
     }
 
     #[test]
@@ -2031,7 +2035,12 @@ mod tests {
         let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
         let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
 
-        let daemon = Arc::new(MockDaemon::new(exe_path.clone(), 3300, "0.4.78", vec!["agent-a"]));
+        let daemon = Arc::new(MockDaemon::new(
+            exe_path.clone(),
+            3300,
+            "0.4.78",
+            vec!["agent-a"],
+        ));
         let systemd = MockSystemd {
             state: Mutex::new(MockSystemdState {
                 unit: Some("cccc.service".to_owned()),
@@ -2055,6 +2064,9 @@ mod tests {
         let engine = UpgradeEngine::new(paths, &fetcher, daemon.as_ref(), &systemd)
             .with_ready_timeout(Duration::from_secs(2));
         let _ = engine.run(&base_request(UpgradeMode::Apply, None));
-        assert_eq!(systemd.state.lock().expect("lock").started_units, vec!["cccc.service"]);
+        assert_eq!(
+            systemd.state.lock().expect("lock").started_units,
+            vec!["cccc.service"]
+        );
     }
 }

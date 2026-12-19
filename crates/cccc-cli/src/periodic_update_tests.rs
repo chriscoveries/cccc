@@ -677,7 +677,10 @@ mod auto_upgrade_tick_tests {
         fn detect_unit(&self, _pid: u32) -> Option<String> {
             Some("cccc.service".to_owned())
         }
-        fn inspect_unit(&self, _unit: &str) -> anyhow::Result<crate::upgrade::systemd::SystemdUnitInfo> {
+        fn inspect_unit(
+            &self,
+            _unit: &str,
+        ) -> anyhow::Result<crate::upgrade::systemd::SystemdUnitInfo> {
             anyhow::bail!("unused")
         }
         fn caller_in_unit(&self, _unit: &str) -> bool {
