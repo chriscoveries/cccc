@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 /// the address file. Each request line is answered by `reply_for` and recorded.
 fn stand_in<F>(home: &HomeLayout, reply_for: F) -> mpsc::UnboundedReceiver<DaemonRequest>
 where
-    F: Fn(&DaemonRequest) -> Value + Send + 'static,
+    F: Fn(&DaemonRequest) -> Value + Send + Sync + 'static,
 {
     std::fs::create_dir_all(home.daemon_dir()).expect("daemon directory");
     let socket = home.daemon_dir().join("stand-in.sock");
