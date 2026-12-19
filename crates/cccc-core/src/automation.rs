@@ -687,21 +687,23 @@ fn due_unread_notices(
     #[cfg(test)]
     {
         let cursors = inbox::cursors(home, &group.group_id)?;
-        let expected = ledger::inspect(&ledger_path, |events, positions| {
-            unread_notices(
-                group,
-                &eligible,
-                events,
-                positions,
-                &cursors,
-                MailDelays {
-                    busy: mail_after,
-                    idle: mail_idle_after,
-                    idle_actor_ids,
-                    now: pass == UnreadPass::IdleMailNow,
-                },
-                reply_after,
-            )
+        let expected = ledger::without_counting_decoded(|| {
+            ledger::inspect(&ledger_path, |events, positions| {
+                unread_notices(
+                    group,
+                    &eligible,
+                    events,
+                    positions,
+                    &cursors,
+                    MailDelays {
+                        busy: mail_after,
+                        idle: mail_idle_after,
+                        idle_actor_ids,
+                        now: pass == UnreadPass::IdleMailNow,
+                    },
+                    reply_after,
+                )
+            })
         })?;
         let signature = |events: &[Event]| {
             events

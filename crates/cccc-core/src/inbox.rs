@@ -531,6 +531,38 @@ pub fn is_for_actor(group: &GroupDoc, event: &Event, actor_id: &str) -> bool {
         || (to.contains(&"@foreman") && effective_role(group, actor_id) == Some(ActorRole::Foreman))
 }
 
+/// Equivalent of [is_for_actor] for a projected chat.message without
+/// decoding the full [Event].
+pub fn chat_is_for_actor<'a>(
+    group: &GroupDoc,
+    by: &str,
+    to: impl IntoIterator<Item = &'a str>,
+    actor_id: &str,
+) -> bool {
+    if by == actor_id {
+        return false;
+    }
+    let internal = find(group, actor_id).is_some_and(|actor| actor.internal_kind.is_some());
+    let mut empty = true;
+    for item in to {
+        empty = false;
+        if internal {
+            if item == actor_id {
+                return true;
+            }
+            continue;
+        }
+        if item == actor_id
+            || item == "@all"
+            || (item == "@peers" && effective_role(group, actor_id) == Some(ActorRole::Peer))
+            || (item == "@foreman" && effective_role(group, actor_id) == Some(ActorRole::Foreman))
+        {
+            return true;
+        }
+    }
+    !internal && empty
+}
+
 pub fn actor_generation_positions(events: &[Event]) -> HashMap<String, usize> {
     let mut positions = HashMap::new();
     for (index, event) in events.iter().enumerate() {
