@@ -66,37 +66,62 @@ impl LedgerIndex {
     /// every published event in place; the next query retries.
     fn catch_up(&mut self, snapshot: &Snapshot) -> io::Result<()> {
         let mut tail = Vec::new();
-        let offsets = snapshot.visit(&self.offsets, |event, _| {
-            tail.push(event);
+        let offsets = snapshot.visit(&self.offsets, |event, location| {
+            tail.push((event, location));
             ControlFlow::Continue(())
         })?;
-        for event in tail {
-            self.push_event(event);
+        for (event, location) in tail {
+            self.push_event(event, location, true);
         }
         self.sources = snapshot.sources.clone();
         self.offsets = offsets;
         Ok(())
     }
 
-    fn push_event(&mut self, event: Event) {
-        let position = self.events.len();
-        self.positions.insert(event.id.clone(), position);
+    fn shrink_to_fit(&mut self) {
+        self.locations.shrink_to_fit();
+        self.positions.shrink_to_fit();
+        self.client_ids.shrink_to_fit();
+        self.relays.shrink_to_fit();
+        self.activity.shrink_to_fit();
+        self.status.shrink_to_fit();
+    }
+
+    fn estimated_bytes(&self) -> u64 {
+        self.projection_bytes
+            .saturating_add(self.events_lru.estimated_bytes)
+    }
+
+    fn push_event(&mut self, event: Event, location: Location, cache_event: bool) {
+        let position = self.locations.len();
+        self.locations.push(CompactLocation::from_location(location));
+        let mut added_bytes = (std::mem::size_of::<CompactLocation>() as u64)
+            .saturating_add(self.positions.push(&event.id, position));
         if let Some(client_id) = event
             .data
             .get("client_id")
             .and_then(serde_json::Value::as_str)
         {
-            self.client_ids.insert(
-                (event.kind.clone(), event.by.clone(), client_id.to_owned()),
-                position,
-            );
+            let hash = hash_client_key(&event.kind, &event.by, client_id);
+            if self.client_ids.insert(hash, position as u32).is_none() {
+                added_bytes = added_bytes.saturating_add(16);
+            }
         }
-        index_relay(&mut self.relays, &self.events, &event, position);
+        index_relay(&mut self.relays, &event, position);
         index_actor_generation(&event, position, &mut self.actor_generations);
-        self.estimated_bytes = self
-            .estimated_bytes
-            .saturating_add(estimate_event_bytes(&event));
-        self.events.push(event);
+        added_bytes =
+            added_bytes.saturating_add(index_activity(&event, position, &mut self.activity));
+        added_bytes = added_bytes.saturating_add(index_status(
+            &event,
+            position,
+            &self.positions,
+            &mut self.status,
+        ));
+        self.projection_bytes = self.projection_bytes.saturating_add(added_bytes);
+        if cache_event {
+            let bytes = estimate_event_bytes(&event);
+            self.events_lru.insert(position, event, bytes);
+        }
     }
 }
 
