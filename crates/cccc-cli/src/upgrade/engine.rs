@@ -1946,16 +1946,14 @@ mod tests {
             if fail {
                 bail!("simulated systemd-run failure");
             }
-            if let Some(outcome) = outcome {
-                if let Some((_, path)) = spec
+            if let Some(outcome) = outcome
+                && let Some((_, path)) = spec
                     .env
                     .iter()
                     .find(|(key, _)| key == "CCCC_UPGRADE_OUTCOME_FILE")
-                {
-                    if let Ok(text) = serde_json::to_string(&outcome) {
-                        let _ = std::fs::write(path, text);
-                    }
-                }
+                && let Ok(text) = serde_json::to_string(&outcome)
+            {
+                let _ = std::fs::write(path, text);
             }
             Ok(())
         }
