@@ -209,9 +209,7 @@ fn record_maintained(group_id: &str, include_unread: bool) {
     if let Ok(mut groups) = MAINTAINED_GROUPS.lock() {
         groups.push(group_id.to_owned());
     }
-    if include_unread
-        && let Ok(mut groups) = MAINTAINED_UNREAD_GROUPS.lock()
-    {
+    if include_unread && let Ok(mut groups) = MAINTAINED_UNREAD_GROUPS.lock() {
         groups.push(group_id.to_owned());
     }
 }
@@ -675,7 +673,12 @@ mod tests {
 
         assert_eq!(
             *PASS_LOG.lock().expect("pass log"),
-            vec![PassKind::Drain, PassKind::Full { include_unread: true }],
+            vec![
+                PassKind::Drain,
+                PassKind::Full {
+                    include_unread: true
+                }
+            ],
             "due full pass with unread check must run before any further drain-only run"
         );
         assert!(
@@ -738,7 +741,12 @@ mod tests {
 
         assert_eq!(
             *PASS_LOG.lock().expect("pass log"),
-            vec![PassKind::Drain, PassKind::Full { include_unread: true }],
+            vec![
+                PassKind::Drain,
+                PassKind::Full {
+                    include_unread: true
+                }
+            ],
             "a racing drain wake after task completion must still run the due full pass first"
         );
         assert!(
