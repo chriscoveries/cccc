@@ -94,7 +94,12 @@ pub struct DaemonSnapshot {
     pub exe_path: PathBuf,
     pub binary_sha256: String,
     pub version: String,
+    /// Display names ("group_id/actor_id") of running agents.
     pub running_agents: Vec<String>,
+    /// Canonical preserved-identity keys "group_id/actor_id/actor_created_at"
+    /// used for health comparisons — a recreated actor reusing an id gets a
+    /// different created_at and is NOT reported as preserved.
+    pub agent_keys: Vec<String>,
 }
 
 pub trait DaemonOps: Send + Sync {
@@ -135,48 +140,70 @@ impl LiveDaemonOps {
         std::env::current_exe().context("failed to resolve current cccc executable path")
     }
 
-    async fn list_running_agents_async(client: &DaemonClient) -> Vec<String> {
-        let Ok(groups_resp) = call(client, "groups", json!({})).await else {
-            return Vec::new();
-        };
+    /// Inventories running agents. Fail-closed: a failed `groups` or
+    /// `actor_list` call is an error, never an empty/partial inventory —
+    /// a silently dropped group would later be reported as preserved.
+    async fn list_running_agents_async(
+        client: &DaemonClient,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let groups_resp = call(client, "groups", json!({}))
+            .await
+            .context("agent inventory failed: groups call")?;
         if !groups_resp.ok {
-            return Vec::new();
+            bail!("agent inventory failed: groups call returned an error");
         }
+        let groups = groups_resp
+            .result
+            .get("groups")
+            .and_then(Value::as_array)
+            .context("agent inventory failed: groups response has no groups array")?;
         let mut agents = Vec::new();
-        let Some(groups) = groups_resp.result.get("groups").and_then(Value::as_array) else {
-            return agents;
-        };
+        let mut keys = Vec::new();
         for group in groups {
             let Some(group_id) = group.get("group_id").and_then(Value::as_str) else {
-                continue;
+                bail!("agent inventory failed: group entry missing group_id");
             };
-            let Ok(actors_resp) = call(
+            let actors_resp = call(
                 client,
                 "actor_list",
                 json!({ "group_id": group_id, "include_unread": false }),
             )
             .await
-            else {
-                continue;
-            };
+            .with_context(|| format!("agent inventory failed: actor_list for {group_id}"))?;
             if !actors_resp.ok {
-                continue;
+                bail!("agent inventory failed: actor_list for {group_id} returned an error");
             }
-            let Some(actors) = actors_resp.result.get("actors").and_then(Value::as_array) else {
-                continue;
-            };
+            let actors = actors_resp
+                .result
+                .get("actors")
+                .and_then(Value::as_array)
+                .with_context(|| {
+                    format!("agent inventory failed: actor_list for {group_id} has no actors array")
+                })?;
             for actor in actors {
                 let running = actor
                     .get("running")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if running && let Some(actor_id) = actor.get("id").and_then(Value::as_str) {
-                    agents.push(format!("{group_id}/{actor_id}"));
+                if !running {
+                    continue;
                 }
+                let Some(actor_id) = actor.get("id").and_then(Value::as_str) else {
+                    bail!("agent inventory failed: running actor in {group_id} missing id");
+                };
+                let created_at = actor
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                agents.push(format!("{group_id}/{actor_id}"));
+                keys.push(format!("{group_id}/{actor_id}/{created_at}"));
             }
         }
         agents.sort();
-        agents
+        agents.dedup();
+        keys.sort();
+        keys.dedup();
+        Ok((agents, keys))
     }
 }
 
@@ -203,15 +230,24 @@ impl DaemonOps for LiveDaemonOps {
                 .ok_or_else(|| anyhow::anyhow!("daemon ping did not return version"))?
                 .to_owned();
             let exe_path = Self::resolve_daemon_exe(pid)?;
-            let binary_sha256 = sha256_file(&exe_path)
-                .with_context(|| format!("failed to hash daemon binary {}", exe_path.display()))?;
-            let running_agents = Self::list_running_agents_async(&client).await;
+            // Hash the live inode via /proc/<pid>/exe, not the pathname:
+            // the path may already have been replaced and no longer match
+            // the running (possibly deleted) executable.
+            #[cfg(target_os = "linux")]
+            let hash_source = PathBuf::from(format!("/proc/{pid}/exe"));
+            #[cfg(not(target_os = "linux"))]
+            let hash_source = exe_path.clone();
+            let binary_sha256 = sha256_file(&hash_source).with_context(|| {
+                format!("failed to hash daemon binary {}", hash_source.display())
+            })?;
+            let (running_agents, agent_keys) = Self::list_running_agents_async(&client).await?;
             Ok(DaemonSnapshot {
                 pid,
                 exe_path,
                 binary_sha256,
                 version,
                 running_agents,
+                agent_keys,
             })
         })
     }
@@ -363,12 +399,31 @@ impl<'a> UpgradeEngine<'a> {
     }
 
     fn run_check(&self, attempt_id: &str, req: &UpgradeRequest) -> UpgradeOutcome {
-        let pre = self.daemon.snapshot().ok();
-        let from_version = pre
-            .as_ref()
-            .map(|s| s.version.clone())
-            .unwrap_or_else(|| crate::PRODUCT_VERSION.to_owned());
-        let pre_pid = pre.as_ref().map(|s| s.pid);
+        // Fail closed: never report up_to_date/available from the CLI's own
+        // version when the live daemon cannot be snapshotted.
+        let pre = match self.daemon.snapshot() {
+            Ok(snap) => snap,
+            Err(err) => {
+                return UpgradeOutcome {
+                    exit_code: EXIT_FAIL,
+                    attempt_id: attempt_id.to_owned(),
+                    mode: req.mode.as_str().to_owned(),
+                    status: "failed".to_owned(),
+                    from_version: crate::PRODUCT_VERSION.to_owned(),
+                    target_version: None,
+                    asset_name: None,
+                    asset_sha256: None,
+                    pre_pid: None,
+                    post_pid: None,
+                    preserved_agents: Vec::new(),
+                    systemd_unit: None,
+                    cancelled_jobs: Vec::new(),
+                    message: format!("upgrade check failed: cannot snapshot running daemon: {err}"),
+                };
+            }
+        };
+        let from_version = pre.version.clone();
+        let pre_pid = Some(pre.pid);
 
         match check_release(
             self.fetcher,
@@ -404,8 +459,8 @@ impl<'a> UpgradeEngine<'a> {
                     asset_sha256: None,
                     pre_pid,
                     post_pid: None,
-                    preserved_agents: pre.map(|s| s.running_agents).unwrap_or_default(),
-                    systemd_unit: pre_pid.and_then(|pid| self.systemd.detect_unit(pid)),
+                    preserved_agents: pre.running_agents.clone(),
+                    systemd_unit: self.systemd.detect_unit(pre.pid),
                     cancelled_jobs: Vec::new(),
                     message,
                 }
@@ -430,13 +485,30 @@ impl<'a> UpgradeEngine<'a> {
     }
 
     fn run_dry_run(&self, attempt_id: &str, req: &UpgradeRequest) -> UpgradeOutcome {
-        let pre = self.daemon.snapshot().ok();
-        let from_version = pre
-            .as_ref()
-            .map(|s| s.version.clone())
-            .unwrap_or_else(|| crate::PRODUCT_VERSION.to_owned());
-        let pre_pid = pre.as_ref().map(|s| s.pid);
-        let systemd_unit = pre_pid.and_then(|pid| self.systemd.detect_unit(pid));
+        let pre = match self.daemon.snapshot() {
+            Ok(snap) => snap,
+            Err(err) => {
+                return UpgradeOutcome {
+                    exit_code: EXIT_FAIL,
+                    attempt_id: attempt_id.to_owned(),
+                    mode: req.mode.as_str().to_owned(),
+                    status: "failed".to_owned(),
+                    from_version: crate::PRODUCT_VERSION.to_owned(),
+                    target_version: None,
+                    asset_name: None,
+                    asset_sha256: None,
+                    pre_pid: None,
+                    post_pid: None,
+                    preserved_agents: Vec::new(),
+                    systemd_unit: None,
+                    cancelled_jobs: Vec::new(),
+                    message: format!("dry-run failed: cannot snapshot running daemon: {err}"),
+                };
+            }
+        };
+        let from_version = pre.version.clone();
+        let pre_pid = Some(pre.pid);
+        let systemd_unit = self.systemd.detect_unit(pre.pid);
 
         if let Some(reason) = check_apply_blocked(&self.paths) {
             return UpgradeOutcome {
@@ -450,7 +522,7 @@ impl<'a> UpgradeEngine<'a> {
                 asset_sha256: None,
                 pre_pid,
                 post_pid: None,
-                preserved_agents: pre.map(|s| s.running_agents).unwrap_or_default(),
+                preserved_agents: pre.running_agents.clone(),
                 systemd_unit,
                 cancelled_jobs: Vec::new(),
                 message: reason,
@@ -476,7 +548,7 @@ impl<'a> UpgradeEngine<'a> {
                 asset_sha256: Some(verified.asset_sha256.clone()),
                 pre_pid,
                 post_pid: None,
-                preserved_agents: pre.map(|s| s.running_agents).unwrap_or_default(),
+                preserved_agents: pre.running_agents.clone(),
                 systemd_unit,
                 cancelled_jobs: Vec::new(),
                 message: format!(
@@ -553,7 +625,7 @@ impl<'a> UpgradeEngine<'a> {
 
         // 2. Check hold / recovery-hold / rollback-latch before apply.
         if let Some(reason) = check_apply_blocked(&self.paths) {
-            let outcome = UpgradeOutcome {
+            let mut outcome = UpgradeOutcome {
                 exit_code: EXIT_DEFERRED_OR_HELD,
                 attempt_id: attempt_id.to_owned(),
                 mode: req.mode.as_str().to_owned(),
@@ -569,21 +641,21 @@ impl<'a> UpgradeEngine<'a> {
                 cancelled_jobs: Vec::new(),
                 message: reason,
             };
-            self.persist_record(&outcome);
+            self.persist_record(&mut outcome);
             return outcome;
         }
 
         // 3. Snapshot live daemon.
-        let pre = match self.daemon.snapshot() {
+        let mut pre = match self.daemon.snapshot() {
             Ok(snap) => snap,
             Err(err) => {
-                let outcome = self.simple_failure(
+                let mut outcome = self.simple_failure(
                     attempt_id,
                     req,
                     crate::PRODUCT_VERSION.to_owned(),
                     format!("failed to snapshot running daemon: {err}"),
                 );
-                self.persist_record(&outcome);
+                self.persist_record(&mut outcome);
                 return outcome;
             }
         };
@@ -626,7 +698,7 @@ impl<'a> UpgradeEngine<'a> {
         ) {
             Ok(v) => v,
             Err(err) => {
-                let outcome = UpgradeOutcome {
+                let mut outcome = UpgradeOutcome {
                     exit_code: EXIT_FAIL,
                     attempt_id: attempt_id.to_owned(),
                     mode: req.mode.as_str().to_owned(),
@@ -642,13 +714,13 @@ impl<'a> UpgradeEngine<'a> {
                     cancelled_jobs: Vec::new(),
                     message: format!("release verification failed (binary untouched): {err}"),
                 };
-                self.persist_record(&outcome);
+                self.persist_record(&mut outcome);
                 return outcome;
             }
         };
 
         if !req.force_same_version && verified.version == pre.version {
-            let outcome = UpgradeOutcome {
+            let mut outcome = UpgradeOutcome {
                 exit_code: EXIT_OK,
                 attempt_id: attempt_id.to_owned(),
                 mode: req.mode.as_str().to_owned(),
@@ -664,7 +736,37 @@ impl<'a> UpgradeEngine<'a> {
                 cancelled_jobs: Vec::new(),
                 message: format!("cccc is already running target version {}", pre.version),
             };
-            self.persist_record(&outcome);
+            self.persist_record(&mut outcome);
+            return outcome;
+        }
+
+        // Refuse any target below the live version: a stale pin or an
+        // older published build must never replace a newer running daemon.
+        let live_ver = semver::Version::parse(pre.version.trim_start_matches('v'));
+        let target_ver = semver::Version::parse(verified.version.trim_start_matches('v'));
+        if let (Ok(live), Ok(target)) = (&live_ver, &target_ver)
+            && target < live
+        {
+            let mut outcome = UpgradeOutcome {
+                exit_code: EXIT_FAIL,
+                attempt_id: attempt_id.to_owned(),
+                mode: req.mode.as_str().to_owned(),
+                status: "failed".to_owned(),
+                from_version: pre.version.clone(),
+                target_version: Some(verified.version.clone()),
+                asset_name: Some(verified.asset_name.clone()),
+                asset_sha256: Some(verified.asset_sha256.clone()),
+                pre_pid: Some(pre.pid),
+                post_pid: None,
+                preserved_agents: pre.running_agents.clone(),
+                systemd_unit,
+                cancelled_jobs: Vec::new(),
+                message: format!(
+                    "refusing downgrade: live {} is newer than target {}",
+                    pre.version, verified.version
+                ),
+            };
+            self.persist_record(&mut outcome);
             return outcome;
         }
 
@@ -674,7 +776,7 @@ impl<'a> UpgradeEngine<'a> {
             .backup_dir
             .join(format!("cccc.prev.{attempt_id}"));
         if let Err(err) = backup_binary(&pre.exe_path, &backup_path, &pre.binary_sha256) {
-            let outcome = UpgradeOutcome {
+            let mut outcome = UpgradeOutcome {
                 exit_code: EXIT_FAIL,
                 attempt_id: attempt_id.to_owned(),
                 mode: req.mode.as_str().to_owned(),
@@ -690,9 +792,58 @@ impl<'a> UpgradeEngine<'a> {
                 cancelled_jobs: Vec::new(),
                 message: format!("failed to back up prior binary: {err}"),
             };
-            self.persist_record(&outcome);
+            self.persist_record(&mut outcome);
             return outcome;
         }
+
+        // 6b. Re-baseline immediately before the stop window: a manual
+        // restart or crash+Restart=always during the download may have
+        // replaced the daemon. Never stop a successor against a stale
+        // snapshot — if identity-defining fields changed, refuse and let
+        // the caller retry against the new baseline.
+        let fresh = match self.daemon.snapshot() {
+            Ok(snap) => snap,
+            Err(err) => {
+                let mut outcome = self.simple_failure(
+                    attempt_id,
+                    req,
+                    pre.version.clone(),
+                    format!("daemon became unreachable during upgrade: {err}"),
+                );
+                self.persist_record(&mut outcome);
+                return outcome;
+            }
+        };
+        if fresh.pid != pre.pid
+            || fresh.binary_sha256 != pre.binary_sha256
+            || fresh.version != pre.version
+        {
+            let mut outcome = UpgradeOutcome {
+                exit_code: EXIT_FAIL,
+                attempt_id: attempt_id.to_owned(),
+                mode: req.mode.as_str().to_owned(),
+                status: "failed".to_owned(),
+                from_version: fresh.version.clone(),
+                target_version: Some(verified.version.clone()),
+                asset_name: Some(verified.asset_name.clone()),
+                asset_sha256: Some(verified.asset_sha256.clone()),
+                pre_pid: Some(fresh.pid),
+                post_pid: None,
+                preserved_agents: fresh.running_agents.clone(),
+                systemd_unit,
+                cancelled_jobs: Vec::new(),
+                message: format!(
+                    "daemon changed during upgrade download (pid {} -> {}, version {} -> {}); retry the upgrade",
+                    pre.pid, fresh.pid, pre.version, fresh.version
+                ),
+            };
+            self.persist_record(&mut outcome);
+            return outcome;
+        }
+        // Same daemon process: adopt the freshest agent inventory so
+        // post-swap health compares against current truth.
+        pre.running_agents = fresh.running_agents;
+        pre.agent_keys = fresh.agent_keys;
 
         // 7. Stop ONLY the daemon via keep-agents (ShutdownMode::PreserveAgents).
         let stop_report = match self.daemon.stop_preserving_agents(pre.pid) {
@@ -710,7 +861,7 @@ impl<'a> UpgradeEngine<'a> {
             }
         };
 
-        if let Err(err) = validate_keep_agents_report(&stop_report, &pre.running_agents) {
+        if let Err(err) = validate_keep_agents_report(&stop_report, &pre) {
             return self.abort_apply(
                 attempt_id,
                 req,
@@ -759,10 +910,15 @@ impl<'a> UpgradeEngine<'a> {
         }
 
         // 10. Post-swap health check.
-        let health = self.verify_post_swap_health(&pre, &verified.version, systemd_unit.as_deref());
+        let health = self.verify_post_swap_health(
+            &pre,
+            &verified.version,
+            sha256_hex(&verified.binary_bytes).as_str(),
+            systemd_unit.as_deref(),
+        );
         match health {
             Ok(post) => {
-                let outcome = UpgradeOutcome {
+                let mut outcome = UpgradeOutcome {
                     exit_code: EXIT_OK,
                     attempt_id: attempt_id.to_owned(),
                     mode: req.mode.as_str().to_owned(),
@@ -785,7 +941,7 @@ impl<'a> UpgradeEngine<'a> {
                         pre.running_agents.len()
                     ),
                 };
-                self.persist_record(&outcome);
+                self.persist_record(&mut outcome);
                 let _ = self.daemon.broadcast_notice(
                     "info",
                     &format!("CCCC upgraded to {}", verified.version),
@@ -961,8 +1117,11 @@ impl<'a> UpgradeEngine<'a> {
                     failed_version: Some(verified.version.clone()),
                     details: Some(detail.clone()),
                 };
-                let _ = write_recovery_hold(&self.paths, &hold);
-                Some(detail)
+                let hold_err = write_recovery_hold(&self.paths, &hold).err();
+                Some(match hold_err {
+                    Some(err) => format!("{detail}; WARNING: failed to write recovery hold: {err}"),
+                    None => detail,
+                })
             }
         };
         let message = match &recovery {
@@ -971,7 +1130,7 @@ impl<'a> UpgradeEngine<'a> {
             }
             None => failure_reason,
         };
-        let outcome = UpgradeOutcome {
+        let mut outcome = UpgradeOutcome {
             exit_code: EXIT_FAIL,
             attempt_id: attempt_id.to_owned(),
             mode: req.mode.as_str().to_owned(),
@@ -987,7 +1146,7 @@ impl<'a> UpgradeEngine<'a> {
             cancelled_jobs: cancelled,
             message,
         };
-        self.persist_record(&outcome);
+        self.persist_record(&mut outcome);
         outcome
     }
 
@@ -1021,6 +1180,7 @@ impl<'a> UpgradeEngine<'a> {
         &self,
         pre: &DaemonSnapshot,
         target_version: &str,
+        expected_binary_sha256: &str,
         systemd_unit: Option<&str>,
     ) -> Result<DaemonSnapshot> {
         let post = self.daemon.wait_for_ready(pre.pid, self.ready_timeout)?;
@@ -1036,12 +1196,20 @@ impl<'a> UpgradeEngine<'a> {
                 post.version
             );
         }
-        let post_agents: BTreeSet<&str> = post.running_agents.iter().map(String::as_str).collect();
+        // The restarted daemon must be executing the swapped binary: its
+        // live /proc/<pid>/exe hash must equal the verified release bytes.
+        if post.binary_sha256 != expected_binary_sha256 {
+            bail!(
+                "post-swap health check failed: daemon binary sha256 {} does not match expected {expected_binary_sha256}",
+                post.binary_sha256
+            );
+        }
+        let post_keys: BTreeSet<&str> = post.agent_keys.iter().map(String::as_str).collect();
         let missing: Vec<&str> = pre
-            .running_agents
+            .agent_keys
             .iter()
             .map(String::as_str)
-            .filter(|agent| !post_agents.contains(agent))
+            .filter(|key| !post_keys.contains(key))
             .collect();
         if !missing.is_empty() {
             bail!(
@@ -1055,6 +1223,13 @@ impl<'a> UpgradeEngine<'a> {
                 bail!(
                     "post-swap health check failed: systemd unit {unit} reported NRestarts={}",
                     post_unit.n_restarts
+                );
+            }
+            if post_unit.main_pid != 0 && post_unit.main_pid != post.pid {
+                bail!(
+                    "post-swap health check failed: systemd unit {unit} MainPID {} does not match daemon PID {}",
+                    post_unit.main_pid,
+                    post.pid
                 );
             }
         }
@@ -1074,15 +1249,29 @@ impl<'a> UpgradeEngine<'a> {
     ) -> UpgradeOutcome {
         let cancelled = self.cancel_systemd_jobs(systemd_unit.as_deref());
 
-        // Best-effort keep-agents stop of the unhealthy daemon before restoring the binary.
-        if let Ok(current) = self.daemon.snapshot() {
-            let _ = self.daemon.stop_preserving_agents(current.pid);
-        }
+        // Best-effort keep-agents stop of the unhealthy daemon before
+        // restoring the binary — but never silently: if a daemon was
+        // reachable and the stop failed, the restore chain must fail so a
+        // recovery hold is written instead of restarting over a live daemon.
+        let current = self.daemon.snapshot().ok();
+        let stopped_pid = current.as_ref().map(|snap| snap.pid);
+        let pre_stop = match &current {
+            Some(snap) => self.daemon.stop_preserving_agents(snap.pid).map(|_| ()),
+            None => Ok(()),
+        };
 
-        let restore_result = restore_binary_atomic(backup_path, &pre.exe_path, &pre.binary_sha256)
+        let restore_result = pre_stop
+            .and_then(|()| restore_binary_atomic(backup_path, &pre.exe_path, &pre.binary_sha256))
             .and_then(|()| self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref()))
             .and_then(|()| {
                 let restored = self.daemon.wait_for_ready(0, self.ready_timeout)?;
+                // Do not accept the very daemon we just stopped: a healthy
+                // rollback must be a new process, not the stale survivor.
+                if let Some(old_pid) = stopped_pid
+                    && restored.pid == old_pid
+                {
+                    bail!("restored daemon still reports stopped PID {old_pid}");
+                }
                 let disk_sha = sha256_file(&pre.exe_path)?;
                 if disk_sha != pre.binary_sha256 {
                     bail!(
@@ -1111,9 +1300,9 @@ impl<'a> UpgradeEngine<'a> {
                     failed_version: verified.version.clone(),
                     restored_sha256: Some(pre.binary_sha256.clone()),
                 };
-                let _ = write_rollback_latch(&self.paths, &latch);
+                let latch_err = write_rollback_latch(&self.paths, &latch).err();
 
-                let outcome = UpgradeOutcome {
+                let mut outcome = UpgradeOutcome {
                     exit_code: EXIT_ROLLED_BACK,
                     attempt_id: attempt_id.to_owned(),
                     mode: req.mode.as_str().to_owned(),
@@ -1127,12 +1316,18 @@ impl<'a> UpgradeEngine<'a> {
                     preserved_agents: restored.running_agents.clone(),
                     systemd_unit,
                     cancelled_jobs: cancelled,
-                    message: format!(
-                        "rolled back to {} after upgrade to {} failed: {failure_reason}",
-                        pre.version, verified.version
-                    ),
+                    message: match &latch_err {
+                        Some(err) => format!(
+                            "rolled back to {} after upgrade to {} failed: {failure_reason}; WARNING: failed to write rollback latch: {err}",
+                            pre.version, verified.version
+                        ),
+                        None => format!(
+                            "rolled back to {} after upgrade to {} failed: {failure_reason}",
+                            pre.version, verified.version
+                        ),
+                    },
                 };
-                self.persist_record(&outcome);
+                self.persist_record(&mut outcome);
                 let _ = self.daemon.broadcast_notice(
                     "error",
                     &format!("CCCC upgrade to {} rolled back", verified.version),
@@ -1150,9 +1345,14 @@ impl<'a> UpgradeEngine<'a> {
                     failed_version: Some(verified.version.clone()),
                     details: Some(restore_err.to_string()),
                 };
-                let _ = write_recovery_hold(&self.paths, &hold);
+                let hold_err = write_recovery_hold(&self.paths, &hold).err();
+                let mut hold_reason = hold.reason.clone();
+                if let Some(err) = &hold_err {
+                    hold_reason =
+                        format!("{hold_reason}; WARNING: failed to write recovery hold: {err}");
+                }
 
-                let outcome = UpgradeOutcome {
+                let mut outcome = UpgradeOutcome {
                     exit_code: EXIT_FAIL,
                     attempt_id: attempt_id.to_owned(),
                     mode: req.mode.as_str().to_owned(),
@@ -1166,9 +1366,9 @@ impl<'a> UpgradeEngine<'a> {
                     preserved_agents: pre.running_agents.clone(),
                     systemd_unit,
                     cancelled_jobs: cancelled,
-                    message: hold.reason,
+                    message: hold_reason,
                 };
-                self.persist_record(&outcome);
+                self.persist_record(&mut outcome);
                 let _ = self.daemon.broadcast_notice(
                     "error",
                     &format!("CCCC upgrade recovery hold ({})", verified.version),
@@ -1192,7 +1392,9 @@ impl<'a> UpgradeEngine<'a> {
                 .list_jobs()
                 .map(|jobs| {
                     jobs.iter().any(|job| {
-                        job.unit == unit && matches!(job.job_type.as_str(), "stop" | "restart")
+                        job.unit == unit
+                            && job.state != "running"
+                            && matches!(job.job_type.as_str(), "stop" | "restart")
                     })
                 })
                 .unwrap_or(false);
@@ -1236,7 +1438,10 @@ impl<'a> UpgradeEngine<'a> {
         }
     }
 
-    fn persist_record(&self, outcome: &UpgradeOutcome) {
+    /// Persists the last-upgrade record. A failed write is never silent:
+    /// the error is appended to the outcome message so the operator sees
+    /// that audit state may be missing.
+    fn persist_record(&self, outcome: &mut UpgradeOutcome) {
         let record = UpgradeRecord {
             attempt_id: outcome.attempt_id.clone(),
             timestamp: Utc::now().to_rfc3339(),
@@ -1257,11 +1462,16 @@ impl<'a> UpgradeEngine<'a> {
             systemd_unit: outcome.systemd_unit.clone(),
             cancelled_jobs: outcome.cancelled_jobs.clone(),
         };
-        let _ = write_last_record(&self.paths, &record);
+        if let Err(err) = write_last_record(&self.paths, &record) {
+            outcome.message = format!(
+                "{}; WARNING: failed to persist upgrade record: {err}",
+                outcome.message
+            );
+        }
     }
 }
 
-fn validate_keep_agents_report(report: &ShutdownReport, running_agents: &[String]) -> Result<()> {
+fn validate_keep_agents_report(report: &ShutdownReport, pre: &DaemonSnapshot) -> Result<()> {
     if report.mode != ShutdownMode::PreserveAgents {
         bail!(
             "expected ShutdownMode::PreserveAgents, got {:?}",
@@ -1274,11 +1484,32 @@ fn validate_keep_agents_report(report: &ShutdownReport, running_agents: &[String
             report.unconfirmed_count()
         );
     }
-    if !running_agents.is_empty() && report.retained.is_empty() {
-        bail!(
-            "expected retained agents in keep-agents receipt for {} running agents, but retained list was empty",
-            running_agents.len()
-        );
+    if !pre.agent_keys.is_empty() {
+        // Every inventoried agent must appear in the receipt under its full
+        // preserved identity (group, actor id, actor created_at) — a name
+        // match alone would let a recreated actor pass as preserved.
+        let retained: BTreeSet<String> = report
+            .retained
+            .iter()
+            .map(|agent| {
+                format!(
+                    "{}/{}/{}",
+                    agent.group_id, agent.actor_id, agent.actor_created_at
+                )
+            })
+            .collect();
+        let missing: Vec<&str> = pre
+            .agent_keys
+            .iter()
+            .map(String::as_str)
+            .filter(|key| !retained.contains(*key))
+            .collect();
+        if !missing.is_empty() {
+            bail!(
+                "keep-agents receipt did not retain expected agents: {}",
+                missing.join(", ")
+            );
+        }
     }
     Ok(())
 }
@@ -1488,12 +1719,16 @@ mod tests {
         post_swap_pid: Option<u32>,
         post_swap_version: Option<String>,
         post_swap_agents: Option<Vec<String>>,
+        post_swap_sha256: Option<String>,
+        snapshot_calls: usize,
+        bump_pid_once: bool,
         stop_calls: Vec<u32>,
         start_calls: Vec<PathBuf>,
         notices: Vec<(String, String, String)>,
         fail_stop: bool,
         fail_restore_version: bool,
         bad_report: bool,
+        fail_snapshot: bool,
         swapped_once: bool,
     }
 
@@ -1517,14 +1752,31 @@ mod tests {
 
     impl DaemonOps for MockDaemon {
         fn snapshot(&self) -> Result<DaemonSnapshot> {
-            let st = self.state.lock().expect("lock");
-            let sha = sha256_file(&st.exe_path)?;
+            let mut st = self.state.lock().expect("lock");
+            if st.fail_snapshot {
+                bail!("simulated daemon unreachable");
+            }
+            st.snapshot_calls += 1;
+            if st.bump_pid_once && st.snapshot_calls == 2 {
+                st.pid += 1000;
+                st.bump_pid_once = false;
+            }
+            let sha = match (&st.post_swap_sha256, st.swapped_once) {
+                (Some(fake), true) => fake.clone(),
+                _ => sha256_file(&st.exe_path)?,
+            };
             Ok(DaemonSnapshot {
                 pid: st.pid,
                 exe_path: st.exe_path.clone(),
                 binary_sha256: sha,
                 version: st.version.clone(),
                 running_agents: st.running_agents.clone(),
+                // Matches the retained identities stop_preserving_agents emits.
+                agent_keys: st
+                    .running_agents
+                    .iter()
+                    .map(|agent| format!("g1/{agent}/2026-12-18T00:00:00Z"))
+                    .collect(),
             })
         }
 
@@ -1609,6 +1861,7 @@ mod tests {
         detached_specs: Vec<DetachedUnitSpec>,
         detached_outcome: Option<UpgradeOutcome>,
         fail_detached: bool,
+        stale_main_pid: bool,
     }
 
     struct MockSystemd {
@@ -1668,6 +1921,16 @@ mod tests {
             if let Some(daemon) = &self.on_start_daemon {
                 let exe = daemon.state.lock().expect("lock").exe_path.clone();
                 daemon.start_daemon(&exe)?;
+                let (pid, stale) = {
+                    let dst = daemon.state.lock().expect("lock");
+                    (dst.pid, self.state.lock().expect("lock").stale_main_pid)
+                };
+                let mut st = self.state.lock().expect("lock");
+                if let Some(info) = st.unit_info.as_mut()
+                    && !stale
+                {
+                    info.main_pid = pid;
+                }
             }
             Ok(())
         }
@@ -2221,6 +2484,233 @@ mod tests {
         // the swap, then the unit was explicitly started after it.
         assert!(st.cancelled_jobs.contains(&"777".to_owned()));
         assert_eq!(st.started_units, vec!["cccc.service"]);
+    }
+
+    #[test]
+    fn keep_agents_report_rejects_recreated_actor_identity() {
+        use cccc_daemon::session_owner::AgentIdentity;
+
+        let mut report =
+            ShutdownReport::new(1, "req-test".to_owned(), ShutdownMode::PreserveAgents);
+        report.retained.push(AgentIdentity {
+            group_id: "g1".to_owned(),
+            actor_id: "agent-a".to_owned(),
+            actor_created_at: "2026-01-01T00:00:00Z".to_owned(),
+            generation: None,
+            owner_id: None,
+        });
+        let pre = DaemonSnapshot {
+            pid: 1,
+            exe_path: PathBuf::from("/x/cccc"),
+            binary_sha256: "aa".to_owned(),
+            version: "0.4.78".to_owned(),
+            running_agents: vec!["g1/agent-a".to_owned()],
+            agent_keys: vec!["g1/agent-a/2026-12-18T00:00:00Z".to_owned()],
+        };
+        // Same actor id but a different created_at = a recreated actor, not
+        // the preserved one: the receipt must not pass.
+        let err = validate_keep_agents_report(&report, &pre).expect_err("must reject");
+        assert!(err.to_string().contains("did not retain"));
+
+        report.retained[0].actor_created_at = "2026-12-18T00:00:00Z".to_owned();
+        validate_keep_agents_report(&report, &pre).expect("matching identity passes");
+    }
+
+    #[test]
+    fn daemon_restart_during_download_refuses_stale_baseline() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        // The second snapshot (the pre-stop re-baseline) sees a new PID:
+        // the daemon was restarted while the release was downloading.
+        let daemon = MockDaemon::new(exe_path.clone(), 3000, "0.4.78", vec!["agent-a"]);
+        daemon.state.lock().expect("lock").bump_pid_once = true;
+        let systemd = MockSystemd::none();
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &systemd)
+            .with_ready_timeout(Duration::from_secs(2));
+
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_FAIL);
+        assert_eq!(outcome.status, "failed");
+        assert!(
+            outcome
+                .message
+                .contains("daemon changed during upgrade download")
+        );
+        let st = daemon.state.lock().expect("lock");
+        assert!(st.stop_calls.is_empty(), "must not stop the successor");
+        drop(st);
+        assert_eq!(
+            fs::read(&exe_path).expect("read exe"),
+            b"cccc-binary-0.4.78"
+        );
+        assert!(check_apply_blocked(&paths).is_none());
+    }
+
+    #[test]
+    fn post_swap_health_rejects_mismatched_live_binary_sha() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        let old_bytes = b"cccc-binary-0.4.78";
+        fs::write(&exe_path, old_bytes).expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        // After the "restart" the live daemon reports a binary sha that does
+        // not match the verified release bytes.
+        let daemon = MockDaemon::new(exe_path.clone(), 5000, "0.4.78", vec![]);
+        {
+            let mut st = daemon.state.lock().expect("lock");
+            st.post_swap_sha256 = Some("0".repeat(64));
+        }
+        let systemd = MockSystemd::none();
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &systemd)
+            .with_ready_timeout(Duration::from_secs(2));
+
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_ROLLED_BACK);
+        assert!(outcome.message.contains("binary sha256"));
+        assert_eq!(fs::read(&exe_path).expect("read restored"), old_bytes);
+    }
+
+    #[test]
+    fn post_swap_health_rejects_main_pid_mismatch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.79").expect("write new");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let expected_sha = sha256_hex(new_bytes);
+        let daemon = MockDaemon::new(exe_path.clone(), 3100, "0.4.79", vec![]);
+        let systemd = MockSystemd {
+            state: Mutex::new(MockSystemdState {
+                unit: Some("cccc.service".to_owned()),
+                unit_info: Some(SystemdUnitInfo {
+                    main_pid: 9999,
+                    ..cccc_unit_info("active", "control-group")
+                }),
+                ..Default::default()
+            }),
+            on_start_daemon: None,
+        };
+        let fetcher = HttpReleaseFetcher::new().expect("fetcher");
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &systemd);
+
+        let pre = DaemonSnapshot {
+            pid: 3000,
+            exe_path: exe_path.clone(),
+            binary_sha256: "aa".to_owned(),
+            version: "0.4.78".to_owned(),
+            running_agents: vec![],
+            agent_keys: vec![],
+        };
+        let err = engine
+            .verify_post_swap_health(&pre, "0.4.79", &expected_sha, Some("cccc.service"))
+            .expect_err("MainPID mismatch must fail health");
+        assert!(err.to_string().contains("MainPID"));
+    }
+
+    #[test]
+    fn apply_refuses_downgrade_below_live_version() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.80").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        // Live daemon is NEWER than the newest published release: a stale
+        // pin or rolled-back channel must never downgrade it.
+        let daemon = MockDaemon::new(exe_path.clone(), 6000, "0.4.80", vec![]);
+        let systemd = MockSystemd::none();
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &systemd)
+            .with_ready_timeout(Duration::from_secs(2));
+
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_FAIL);
+        assert_eq!(outcome.status, "failed");
+        assert!(outcome.message.contains("refusing downgrade"));
+        assert_eq!(
+            fs::read(&exe_path).expect("read exe"),
+            b"cccc-binary-0.4.80"
+        );
+        assert!(daemon.state.lock().expect("lock").stop_calls.is_empty());
+    }
+
+    #[test]
+    fn check_fails_closed_when_daemon_unsnapshotable() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let daemon = MockDaemon::new(exe_path, 7000, "0.4.78", vec![]);
+        daemon.state.lock().expect("lock").fail_snapshot = true;
+        let systemd = MockSystemd::none();
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let fetcher = HttpReleaseFetcher::new().expect("fetcher");
+        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &systemd);
+
+        let outcome = engine.run(&base_request(UpgradeMode::Check, None));
+        assert_eq!(outcome.exit_code, EXIT_FAIL);
+        assert_eq!(outcome.status, "failed");
+        assert!(outcome.message.contains("cannot snapshot running daemon"));
+        // Must NOT claim up_to_date from the CLI's own version.
+        assert_ne!(outcome.status, "up_to_date");
+    }
+
+    #[test]
+    fn check_fails_when_release_lacks_platform_asset() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        let daemon = MockDaemon::new(exe_path, 8000, "0.4.78", vec![]);
+        let systemd = MockSystemd::none();
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &systemd);
+
+        // aarch64 asset is absent from the release: check must fail rather
+        // than report "available" for a platform that cannot be served.
+        let mut req = base_request(UpgradeMode::Check, None);
+        req.arch = "aarch64".to_owned();
+        let outcome = engine.run(&req);
+        assert_eq!(outcome.exit_code, EXIT_FAIL);
+        assert_eq!(outcome.status, "failed");
+        assert!(outcome.message.contains("platform asset"));
     }
 
     struct RollbackCase<'a> {

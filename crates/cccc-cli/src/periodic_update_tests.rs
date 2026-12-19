@@ -338,6 +338,7 @@ mod auto_upgrade_tick_tests {
                 binary_sha256,
                 version,
                 running_agents: vec!["g_1/peer".to_owned()],
+                agent_keys: vec!["g_1/peer/2026-12-18T00:00:00Z".to_owned()],
             })
         }
 

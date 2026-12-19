@@ -105,6 +105,22 @@ pub fn check_release(
     let selected = select_release(&releases, channel, requested_tag)?;
     let version = selected.normalized_version().to_owned();
     let asset_name = platform_asset_name(&selected.tag_name, os, arch)?;
+    // Never report "available" for a release that cannot actually serve
+    // this platform: both the sums and the platform archive must exist.
+    if selected.find_asset(SHA256SUMS_ASSET_NAME).is_none() {
+        bail!(
+            "release {} is missing required `{}` asset",
+            selected.tag_name,
+            SHA256SUMS_ASSET_NAME
+        );
+    }
+    if selected.find_asset(&asset_name).is_none() {
+        bail!(
+            "release {} does not contain expected platform asset `{}`",
+            selected.tag_name,
+            asset_name
+        );
+    }
     Ok(ReleaseCandidate {
         tag_name: selected.tag_name.clone(),
         version,
