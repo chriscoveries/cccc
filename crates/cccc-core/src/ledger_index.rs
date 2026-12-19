@@ -752,13 +752,15 @@ mod tests {
         std::io::Write::write_all(&mut file, &encoded).expect("second event");
         file.sync_data().expect("commit");
         drop(writer);
-        assert_eq!(entry.read().expect("index").events.len(), 1);
+        assert_eq!(entry.read().expect("index").locations.len(), 1);
 
         // Decoding is counted per thread, so parallel tests cannot disturb it.
         let decoded = crate::ledger::snapshot::decoded_records();
         let index = current(&path).expect("caught up");
         let index = index.read().expect("index");
-        assert_eq!(index.events, vec![first, second]);
+        assert_eq!(index.locations.len(), 2);
+        assert_eq!(index.positions.id_at(0), first.id);
+        assert_eq!(index.positions.id_at(1), second.id);
         assert_eq!(
             index.sources,
             Snapshot::open(&path).expect("snapshot").sources
@@ -874,7 +876,7 @@ mod tests {
         std::fs::rename(&copy, &archive).expect("replace archive");
         let published = |index: &LedgerIndex| {
             (
-                index.events.clone(),
+                index.locations.clone(),
                 index.positions.clone(),
                 index.sources.clone(),
                 index.offsets.clone(),
@@ -888,7 +890,9 @@ mod tests {
             .expect_err("the archive changed after the snapshot");
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert_eq!(published(&entry.read().expect("index")), before);
-        assert_eq!(before.0, vec![sealed.clone(), first.clone()]);
+        assert_eq!(before.0.len(), 2);
+        assert_eq!(before.1.id_at(0), sealed.id);
+        assert_eq!(before.1.id_at(1), first.id);
 
         // The next query sees a different archive, rebuilds, and finds each
         // event once.
@@ -912,7 +916,8 @@ mod tests {
         let snapshot = Snapshot::open(&path).expect("snapshot");
         crate::ledger::append(&path, &second).expect("second event");
         let mut index = LedgerIndex::rebuild(&snapshot).expect("rebuild");
-        assert_eq!(index.events, vec![first.clone()]);
+        assert_eq!(index.locations.len(), 1);
+        assert_eq!(index.positions.id_at(0), first.id);
         assert_eq!(index.offsets, vec![snapshot.sources[0].len]);
 
         let decoded = crate::ledger::snapshot::decoded_records();
@@ -920,7 +925,9 @@ mod tests {
             .catch_up(&Snapshot::open(&path).expect("later snapshot"))
             .expect("catch up");
         assert_eq!(crate::ledger::snapshot::decoded_records() - decoded, 1);
-        assert_eq!(index.events, vec![first, second]);
+        assert_eq!(index.locations.len(), 2);
+        assert_eq!(index.positions.id_at(0), first.id);
+        assert_eq!(index.positions.id_at(1), second.id);
     }
 
     #[test]
@@ -975,5 +982,74 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn warm_projections_and_targeted_lookups_do_zero_ledger_reads() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("ledger.jsonl");
+        let mut req = Event::new("chat.message", "g_zero");
+        req.by = "peer1".into();
+        req.data = serde_json::json!({
+            "to": ["peer2", "user"],
+            "message_mode": "request_reply",
+            "client_id": "cid-1",
+            "text": "please check"
+        })
+        .as_object()
+        .cloned()
+        .expect("data");
+        crate::ledger::append(&path, &req).expect("append request");
+
+        let _ = current(&path).expect("warm index");
+        let decoded_before = crate::ledger::snapshot::decoded_records();
+
+        let activity_len =
+            inspect_activity(&path, |proj, _| proj.entries.len()).expect("activity");
+        assert_eq!(activity_len, 1);
+        let req_len =
+            inspect_status_projection(&path, |proj, _, _| proj.local_requests.len()).expect("req");
+        assert_eq!(req_len, 1);
+        assert!(!has_retired_receipt(&path, &req.id).expect("retired"));
+        assert_eq!(
+            find_event(&path, &req.id).expect("find_event").map(|e| e.id),
+            Some(req.id.clone())
+        );
+        assert_eq!(
+            events_at_positions(&path, &[0]).expect("at_pos").len(),
+            1
+        );
+        assert_eq!(
+            crate::ledger::snapshot::decoded_records(),
+            decoded_before,
+            "warm projections and recent lookups must perform zero ledger reads"
+        );
+
+        for i in 0..(MAX_CACHED_EVENTS + 16) {
+            let mut filler = Event::new("chat.message", "g_zero");
+            filler.by = "peer2".into();
+            filler.data.insert("text".into(), format!("msg-{i}").into());
+            crate::ledger::append(&path, &filler).expect("append filler");
+        }
+        let before_evicted = crate::ledger::snapshot::decoded_records();
+        assert_eq!(
+            find_event(&path, &req.id).expect("evicted").map(|e| e.id),
+            Some(req.id.clone())
+        );
+        assert_eq!(
+            crate::ledger::snapshot::decoded_records(),
+            before_evicted + 1,
+            "LRU miss should decode only the targeted record"
+        );
+        let after_promote = crate::ledger::snapshot::decoded_records();
+        assert_eq!(
+            find_event(&path, &req.id).expect("promoted").map(|e| e.id),
+            Some(req.id)
+        );
+        assert_eq!(
+            crate::ledger::snapshot::decoded_records(),
+            after_promote,
+            "re-promoted event should serve from LRU with zero reads"
+        );
     }
 }
