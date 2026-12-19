@@ -241,6 +241,104 @@ fn connect_reply_author_from_event(event: &Event) -> Option<String> {
     Some(format!("connect:{instance_id}:{sender_id}:{generation}"))
 }
 
+fn index_status(
+    event: &Event,
+    position: usize,
+    positions: &PositionIndex,
+    projection: &mut StatusProjection,
+) -> u64 {
+    let mut added_bytes = 0u64;
+    let pos32 = position as u32;
+    projection.foreman_tenures.note(event, position);
+    if event.kind == "group.create"
+        && event.data.get("imported") == Some(&serde_json::Value::Bool(true))
+    {
+        projection.latest_imported_position = Some(position);
+    }
+    if event.kind == "actor.add"
+        && let Some(actor_id) = event
+            .data
+            .get("actor")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|actor| actor.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|actor_id| !actor_id.is_empty())
+    {
+        if let Some(recorded) = event
+            .data
+            .get("actor")
+            .and_then(|actor| serde_json::from_value::<cccc_contracts::Actor>(actor.clone()).ok())
+            && recorded.id == actor_id
+        {
+            projection.actor_generation_identities.insert(
+                actor_id.to_owned(),
+                crate::actors::generation_identity(&recorded),
+            );
+        } else {
+            projection.actor_generation_identities.remove(actor_id);
+        }
+    }
+    if crate::group_bridge_retirement::is_retired_receipt(event)
+        && let Some(source_id) = event
+            .data
+            .get("source_event_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+    {
+        let key = projection.key_for_insert(positions, source_id);
+        if projection.retired_receipts.insert(key) {
+            added_bytes = added_bytes.saturating_add(8);
+        }
+    }
+    if event.kind == "chat.message" {
+        let is_inbound_copy = event.by.starts_with("group_bridge:")
+            || ["src_group_id", "src_instance_id"].iter().any(|key| {
+                event
+                    .data
+                    .get(*key)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|value| !value.is_empty())
+            });
+        let is_cross_group_source = event
+            .data
+            .get("dst_group_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|group_id| !group_id.trim().is_empty());
+        if event
+            .data
+            .get("message_mode")
+            .and_then(serde_json::Value::as_str)
+            == Some("request_reply")
+            && !is_inbound_copy
+            && !is_cross_group_source
+            && !event.data.contains_key("connect_message")
+        {
+            let group_id = projection.pool.intern(&event.group_id);
+            let by = projection.pool.intern(&event.by);
+            let (to_start, to_len) =
+                intern_to_tokens(&event.data, &mut projection.pool, &mut projection.to_pool);
+            let (ts_start, ts_len) = projection.push_ts(&event.ts);
+            let addresses_chet = event.by != crate::actors::CHET_SERVICE_PRINCIPAL
+                && projection
+                    .to_tokens(to_start, to_len)
+                    .any(|item| item == crate::actors::CHET_SERVICE_PRINCIPAL);
+            added_bytes = added_bytes
+                .saturating_add(std::mem::size_of::<LocalRequestRecord>() as u64)
+                .saturating_add(ts_len as u64)
+                .saturating_add((to_len as u64) * 4);
+            projection.local_requests.push(LocalRequestRecord {
+                position: pos32,
+                group_id,
+                by,
+                ts_start,
+                ts_len,
+                to_start,
+                to_len,
+                targets_user: crate::user_requests::targets_user(event),
+                addresses_chet,
+            });
+        }
 fn estimate_event_bytes(event: &Event) -> u64 {
     let strings = [
         &event.id,
