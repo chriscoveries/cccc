@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 /// Proven periods of former Foreman service, in ledger order.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ForemanTenures {
     former: Vec<(Range<usize>, String)>,
     current: Option<(String, usize)>,
@@ -29,7 +29,7 @@ impl ForemanTenures {
         tenures
     }
 
-    pub(super) fn note(&mut self, event: &Event, position: usize) {
+    pub(crate) fn note(&mut self, event: &Event, position: usize) {
         match event.kind.as_str() {
             "actor.add" => {
                 let Some(actor) = actor_add_id(event) else {
