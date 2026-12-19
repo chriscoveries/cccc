@@ -486,6 +486,10 @@ fn estimate_value_bytes(value: &serde_json::Value) -> u64 {
 }
 
 fn current(path: &Path) -> io::Result<Arc<RwLock<LedgerIndex>>> {
+    Ok(current_with_snapshot(path)?.0)
+}
+
+fn current_with_snapshot(path: &Path) -> io::Result<(Arc<RwLock<LedgerIndex>>, Snapshot)> {
     // Capture source identities and committed byte bounds under a short
     // shared lock, then release it before taking the index lock or decoding
     // so appends never wait on disk reads or gzip decompression.
@@ -498,7 +502,7 @@ fn current(path: &Path) -> io::Result<Arc<RwLock<LedgerIndex>>> {
         .sources
         == snapshot.sources
     {
-        return Ok(entry);
+        return Ok((entry, snapshot));
     }
     let mut index = entry
         .write()
@@ -517,10 +521,10 @@ fn current(path: &Path) -> io::Result<Arc<RwLock<LedgerIndex>>> {
         .iter()
         .map(|source| source.len)
         .sum::<u64>()
-        .max(index.estimated_bytes);
+        .max(index.estimated_bytes());
     drop(index);
     cache::update_weight(path, weight, &entry);
-    Ok(entry)
+    Ok((entry, snapshot))
 }
 
 pub(crate) fn note_append(path: &Path, event: &Event, source: Source, start: u64, end: u64) {
@@ -543,11 +547,19 @@ pub(crate) fn note_append(path: &Path, event: &Event, source: Source, start: u64
     {
         return;
     }
-    index.push_event(event.clone());
+    index.push_event(
+        event.clone(),
+        Location {
+            source: active_idx,
+            offset: start,
+            end,
+        },
+        true,
+    );
     index.sources[active_idx] = source;
     index.offsets[active_idx] = end;
     let source_bytes: u64 = index.sources.iter().map(|token| token.len).sum();
-    let weight = source_bytes.max(index.estimated_bytes);
+    let weight = source_bytes.max(index.estimated_bytes());
     drop(index);
     cache::update_weight(path, weight, &cached);
 }
@@ -600,8 +612,7 @@ fn relay_rank(event: &Event) -> u8 {
 // replace it only by being a current copy where an earlier-release form held,
 // so a forward that copies the old client ID cannot hide the delivery.
 fn index_relay(
-    relays: &mut HashMap<String, usize>,
-    events: &[Event],
+    relays: &mut HashMap<String, (u8, usize)>,
     event: &Event,
     position: usize,
 ) {
@@ -616,12 +627,11 @@ fn index_relay(
     };
     if relays
         .get(source_id)
-        .and_then(|&held| events.get(held))
-        .is_some_and(|held| relay_rank(held) >= rank)
+        .is_some_and(|&(held_rank, _)| held_rank >= rank)
     {
         return;
     }
-    relays.insert(source_id.to_owned(), position);
+    relays.insert(source_id.to_owned(), (rank, position));
 }
 
 #[cfg(test)]
