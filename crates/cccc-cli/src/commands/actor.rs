@@ -48,6 +48,24 @@ pub async fn run(client: &DaemonClient, home: &HomeLayout, args: ActorArgs) -> R
         ActorAction::Stop(target) => lifecycle(client, home, "actor_stop", target).await?,
         ActorAction::Restart(target) => lifecycle(client, home, "actor_restart", target).await?,
         ActorAction::NewSession { target, if_idle_at } => {
+            if if_idle_at.is_some() {
+                let ping = call(client, "ping", json!({})).await?;
+                let supported = ping.ok
+                    && ping.result["capabilities"]["actor_new_session_if_idle_at"] == json!(true);
+                if !supported {
+                    let version = ping
+                        .result
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    anyhow::bail!(
+                        "--if-idle-at refused: daemon {version} does not advertise \
+                         actor_new_session_if_idle_at support, so it would ignore the \
+                         condition and reset the session unconditionally; upgrade the \
+                         daemon or omit --if-idle-at"
+                    );
+                }
+            }
             let mut args = json!({
                 "group_id":group(home, target.group_id)?,
                 "actor_id":target.actor_id,

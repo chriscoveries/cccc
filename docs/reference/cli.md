@@ -349,7 +349,10 @@ to the attached scope key before persistence.
 For automated cuts, use the `idle_turn_generation` field from `cccc actor list`.
 The conditional cut refuses if delivery has entered the old session, its turn
 generation has changed, or authoritative idle state is unavailable. A missing
-or null field means the caller should skip that actor.
+or null field means the caller should skip that actor. The CLI pings the
+daemon first and refuses `--if-idle-at` unless it advertises
+`actor_new_session_if_idle_at`: an older daemon would silently ignore the
+condition and reset the session unconditionally.
 If the provider cannot account for a pending delivery or the tracking limit
 is reached, the token can stay unavailable for the rest of that session.
 
