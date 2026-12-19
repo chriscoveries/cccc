@@ -86,15 +86,15 @@ impl PositionIndex {
         self.bytes.extend_from_slice(id.as_bytes());
         self.ends.push(self.bytes.len() as u32);
         let hash = hash_bytes(id.as_bytes());
-        if let Some(existing) = self.buckets.get_mut(&hash) {
-            if self.id_at(*existing as usize) == id {
-                *existing = pos;
+        if let Some(existing) = self.buckets.get(&hash).copied() {
+            if self.id_at(existing as usize) == id {
+                self.buckets.insert(hash, pos);
             } else if let Some(slot) = self
                 .collisions
-                .iter_mut()
-                .find(|(h, p)| *h == hash && self.id_at(*p as usize) == id)
+                .iter()
+                .position(|(h, p)| *h == hash && self.id_at(*p as usize) == id)
             {
-                slot.1 = pos;
+                self.collisions[slot].1 = pos;
             } else {
                 self.collisions.push((hash, pos));
             }
