@@ -194,10 +194,10 @@ pub async fn run(home: &HomeLayout, args: UpgradeArgs) -> Result<i32> {
     // own cgroup), record the outcome where the parent process expects it.
     if let Ok(path) = std::env::var("CCCC_UPGRADE_OUTCOME_FILE") {
         let trimmed = path.trim();
-        if !trimmed.is_empty() {
-            if let Ok(text) = serde_json::to_string(&outcome) {
-                let _ = std::fs::write(trimmed, text);
-            }
+        if !trimmed.is_empty()
+            && let Ok(text) = serde_json::to_string(&outcome)
+        {
+            let _ = std::fs::write(trimmed, text);
         }
     }
 
