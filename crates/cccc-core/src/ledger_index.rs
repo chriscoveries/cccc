@@ -146,6 +146,101 @@ fn index_actor_generation(
     }
 }
 
+fn intern_to_tokens(
+    data: &serde_json::Map<String, serde_json::Value>,
+    pool: &mut StringPool,
+    to_pool: &mut Vec<u32>,
+) -> (u32, u16) {
+    let start = to_pool.len() as u32;
+    if let Some(items) = data.get("to").and_then(serde_json::Value::as_array) {
+        for item in items.iter().filter_map(serde_json::Value::as_str) {
+            if to_pool.len() - start as usize >= u16::MAX as usize {
+                break;
+            }
+            let sym = pool.intern(item);
+            to_pool.push(sym);
+        }
+    }
+    (start, (to_pool.len() - start as usize) as u16)
+}
+
+fn index_activity(event: &Event, position: usize, projection: &mut ActivityProjection) -> u64 {
+    match event.kind.as_str() {
+        "chat.message" => {
+            let by = projection.pool.intern(&event.by);
+            let (to_start, to_len) =
+                intern_to_tokens(&event.data, &mut projection.pool, &mut projection.to_pool);
+            let (ts_start, ts_len) = projection.push_ts(&event.ts);
+            projection.entries.push(ActivityEntry {
+                position: position as u32,
+                ts_start,
+                ts_len,
+                kind: ActivityKind::ChatMessage {
+                    by,
+                    to_start,
+                    to_len,
+                },
+            });
+            (std::mem::size_of::<ActivityEntry>() as u64)
+                .saturating_add(ts_len as u64)
+                .saturating_add((to_len as u64) * 4)
+        }
+        "system.notify"
+            if event.data.get("kind").and_then(serde_json::Value::as_str) == Some("automation")
+                && event
+                    .data
+                    .get("context")
+                    .and_then(|context| context.get("run_kind"))
+                    .and_then(serde_json::Value::as_str)
+                    != Some("manual") =>
+        {
+            if let Some(target_actor_id) = event
+                .data
+                .get("target_actor_id")
+                .and_then(serde_json::Value::as_str)
+            {
+                let target = projection.pool.intern(target_actor_id);
+                let (ts_start, ts_len) = projection.push_ts(&event.ts);
+                projection.entries.push(ActivityEntry {
+                    position: position as u32,
+                    ts_start,
+                    ts_len,
+                    kind: ActivityKind::ScheduledNotice {
+                        target_actor_id: target,
+                    },
+                });
+                (std::mem::size_of::<ActivityEntry>() as u64).saturating_add(ts_len as u64)
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn connect_reply_author_from_event(event: &Event) -> Option<String> {
+    let connect = event.data.get("connect_message")?.as_object()?;
+    if connect.get("reply_to").is_none_or(serde_json::Value::is_null) {
+        return None;
+    }
+    let instance_id = connect
+        .get("source")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|source| source.get("instance_id"))
+        .and_then(serde_json::Value::as_str)?;
+    if event.by != format!("connect:{instance_id}") {
+        return None;
+    }
+    let sender = connect.get("sender").and_then(serde_json::Value::as_object)?;
+    let sender_id = sender.get("id").and_then(serde_json::Value::as_str)?;
+    let generation = match sender.get("generation")? {
+        serde_json::Value::String(value) => value.clone(),
+        serde_json::Value::Number(value) => value.to_string(),
+        _ => return None,
+    };
+    Some(format!("connect:{instance_id}:{sender_id}:{generation}"))
+}
+
 fn estimate_event_bytes(event: &Event) -> u64 {
     let strings = [
         &event.id,
