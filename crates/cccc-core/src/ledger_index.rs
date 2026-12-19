@@ -1,39 +1,62 @@
 use cccc_contracts::Event;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use crate::ledger::snapshot::{Snapshot, Source};
+use crate::ledger::snapshot::{Location, Snapshot, Source};
 
 mod cache;
+mod compact;
 mod queries;
-pub(crate) use queries::{find_event, find_idempotent, find_relay, inspect, inspect_status};
+mod status_projection;
+pub use compact::{ActivityEntry, ActivityKind, ActivityProjection, PositionIndex, StringPool};
+pub use status_projection::{CompactPairs, LocalRequestRecord, StatusProjection};
+pub(crate) use queries::{
+    events_after, events_at_positions, find_event, find_idempotent, find_relay,
+    has_retired_receipt, inspect, inspect_activity, inspect_positions_and_generations,
+    inspect_status, inspect_status_projection, prefix_candidates, read_all,
+};
 
-type ClientKey = (String, String, String);
+#[cfg(test)]
+use compact::MAX_CACHED_EVENTS;
+use compact::{CompactLocation, EventLru, SMALL_REBUILD_LRU_BYTES, hash_client_key};
 
 #[derive(Default)]
 struct LedgerIndex {
     sources: Vec<Source>,
     offsets: Vec<u64>,
-    events: Vec<Event>,
-    positions: HashMap<String, usize>,
-    client_ids: HashMap<ClientKey, usize>,
-    relays: HashMap<String, usize>,
+    locations: Vec<CompactLocation>,
+    positions: PositionIndex,
+    client_ids: HashMap<u64, u32>,
+    relays: HashMap<String, (u8, usize)>,
     actor_generations: HashMap<String, usize>,
-    estimated_bytes: u64,
+    activity: ActivityProjection,
+    status: StatusProjection,
+    events_lru: EventLru,
+    projection_bytes: u64,
 }
 
 impl LedgerIndex {
     fn rebuild(snapshot: &Snapshot) -> io::Result<Self> {
-        let mut index = Self::default();
-        let offsets = snapshot.visit(&[], |event, _| {
-            index.push_event(event);
+        let total_bytes: u64 = snapshot.sources.iter().map(|s| s.len).sum();
+        let est = ((total_bytes / 256) as usize).min(250_000);
+        let mut index = Self {
+            locations: Vec::with_capacity(est),
+            positions: PositionIndex::with_capacity(est),
+            activity: ActivityProjection::with_capacity(est),
+            ..Self::default()
+        };
+        let cache_events = total_bytes <= SMALL_REBUILD_LRU_BYTES;
+        let offsets = snapshot.visit(&[], |event, location| {
+            index.push_event(event, location, cache_events);
             ControlFlow::Continue(())
         })?;
         index.sources = snapshot.sources.clone();
         index.offsets = offsets;
+        index.shrink_to_fit();
         Ok(index)
     }
 
