@@ -2116,6 +2116,7 @@ mod tests {
                 started_units: vec![],
                 cancelled_jobs: vec![],
                 commands_called: vec![],
+                ..Default::default()
             }),
             on_start_daemon: Some(Arc::clone(&daemon)),
         };
@@ -2180,6 +2181,7 @@ mod tests {
                 started_units: vec![],
                 cancelled_jobs: vec![],
                 commands_called: vec![],
+                ..Default::default()
             }),
             on_start_daemon: None,
         };
