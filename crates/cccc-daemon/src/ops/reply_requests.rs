@@ -459,15 +459,10 @@ pub(super) fn page(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
                 PageError::Io(error) => unreadable(error),
             }
         })?;
-    let ids = page
-        .events
-        .iter()
-        .map(|event| event.id.clone())
-        .collect::<Vec<_>>();
-    let statuses = messaging_status::for_events(
+    let statuses = messaging_status::for_loaded_events(
         home,
         &group.group_id,
-        &ids,
+        &page.events,
         messaging_status::browser_delivery_restricted(request),
     )?;
     object(json!({

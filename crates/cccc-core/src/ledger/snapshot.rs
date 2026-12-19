@@ -15,14 +15,24 @@ use std::time::SystemTime;
 #[cfg(test)]
 thread_local! {
     static GZIP_READERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
     static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
 pub(crate) fn decoded_records() -> u64 {
     // Snapshot decoding is synchronous on the query thread. Parallel tests
     // must not count each other's unrelated history reads.
     DECODED.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn without_counting_decoded<T>(f: impl FnOnce() -> T) -> T {
+    let saved = DECODED.with(std::cell::Cell::get);
+    let result = f();
+    DECODED.with(|count| count.set(saved));
+    result
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,7 +229,6 @@ impl Snapshot {
                     break;
                 }
                 line_no += 1;
-                #[cfg(test)]
                 DECODED.with(|count| count.set(count.get() + 1));
                 let raw = trim_ascii(&line);
                 if validated {
@@ -341,6 +350,7 @@ fn read_event(reader: &mut impl Read, location: Location) -> io::Result<Event> {
     let length = usize::try_from(location.end - location.offset).map_err(io::Error::other)?;
     let mut bytes = vec![0; length];
     reader.read_exact(&mut bytes)?;
+    DECODED.with(|count| count.set(count.get() + 1));
     serde_json::from_slice(trim_ascii(&bytes)).map_err(io::Error::other)
 }
 

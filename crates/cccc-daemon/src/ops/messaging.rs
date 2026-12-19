@@ -1269,18 +1269,12 @@ fn reply_cross_group(
 }
 
 pub(super) fn reject_retired_reply(home: &HomeLayout, target: &Event) -> Result<(), OpError> {
-    use cccc_core::group_bridge_retirement::{is_retired_message, is_retired_receipt};
+    use cccc_core::group_bridge_retirement::is_retired_message;
     let path = store(home)?
         .ledger_path(&target.group_id)
         .map_err(OpError::io)?;
     let retired = is_retired_message(target)
-        || cccc_core::ledger::inspect(&path, |events, _| {
-            events.iter().any(|event| {
-                is_retired_receipt(event)
-                    && event.data.get("source_event_id").and_then(Value::as_str) == Some(&target.id)
-            })
-        })
-        .map_err(OpError::io)?;
+        || cccc_core::ledger::has_retired_receipt(&path, &target.id).map_err(OpError::io)?;
     if retired {
         return Err(OpError::new(
             "group_bridge_retired",
@@ -1389,15 +1383,16 @@ fn message_deliver(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     let ledger_path = store(home)?
         .ledger_path(&group.group_id)
         .map_err(OpError::io)?;
-    let (source_position, generations) =
-        cccc_core::ledger::inspect_status(&ledger_path, |_events, positions, generations| {
+    let (source_position, generations) = cccc_core::ledger::inspect_positions_and_generations(
+        &ledger_path,
+        |positions, generations| {
             positions
                 .get(&source.id)
-                .copied()
                 .map(|pos| (pos, generations.clone()))
-        })
-        .map_err(OpError::io)?
-        .ok_or_else(|| OpError::new("event_not_found", "source event is not in the ledger"))?;
+        },
+    )
+    .map_err(OpError::io)?
+    .ok_or_else(|| OpError::new("event_not_found", "source event is not in the ledger"))?;
     let mut requested = Vec::new();
     for value in actor_ids {
         let actor_id = value

@@ -12,6 +12,10 @@ use std::time::SystemTime;
 mod browser_delivery;
 mod reverse;
 pub(crate) mod snapshot;
+pub use crate::ledger_index::{
+    ActivityEntry, ActivityKind, ActivityProjection, CompactPairs, LocalRequestRecord,
+    PositionIndex, StatusProjection, StringPool,
+};
 pub use browser_delivery::{
     BROWSER_DELIVERY_DETAILS_RESTRICTED, BROWSER_DELIVERY_TRANSPORT,
     RESTRICT_BROWSER_DELIVERY_DETAILS, has_browser_delivery_diagnostics,
@@ -19,6 +23,16 @@ pub use browser_delivery::{
     restrict_browser_delivery_status,
 };
 pub use reverse::visit_newest_first;
+
+/// Number of ledger records decoded by Snapshot on the current thread.
+pub fn snapshot_decoded_records() -> u64 {
+    snapshot::decoded_records()
+}
+
+#[cfg(test)]
+pub(crate) fn without_counting_decoded<T>(f: impl FnOnce() -> T) -> T {
+    snapshot::without_counting_decoded(f)
+}
 
 /// Visit a committed oldest-first snapshot without retaining Event payloads.
 /// Source identities and byte bounds are captured under the reader lock. Only
@@ -337,7 +351,7 @@ fn append_locked(file: &mut File, encoded: &[u8]) -> io::Result<()> {
 #[track_caller]
 pub fn read_all(path: &Path) -> io::Result<Vec<Event>> {
     note_index_query("read_all");
-    crate::ledger_index::inspect(path, |events, _| events.to_vec())
+    crate::ledger_index::read_all(path)
 }
 
 #[cfg(test)]
@@ -636,17 +650,7 @@ pub fn events_after(path: &Path, event_id: &str, limit: usize) -> io::Result<Vec
         return Ok(Vec::new());
     }
     note_index_query("events_after");
-    crate::ledger_index::inspect(path, |events, positions| {
-        let Some(index) = positions.get(event_id).copied() else {
-            return Vec::new();
-        };
-        events
-            .iter()
-            .skip(index.saturating_add(1))
-            .take(limit)
-            .cloned()
-            .collect()
-    })
+    crate::ledger_index::events_after(path, event_id, limit)
 }
 
 /// Compute a projection without cloning the full history. The callback holds
@@ -672,6 +676,52 @@ pub fn inspect_status<T>(
 ) -> io::Result<T> {
     note_index_query("inspect_status");
     crate::ledger_index::inspect_status(path, inspect)
+}
+
+/// Read the incremental activity projection without decoding ledger records on a warm cache.
+pub fn inspect_activity<T>(
+    path: &Path,
+    inspect: impl FnOnce(&ActivityProjection, &std::collections::HashMap<String, usize>) -> T,
+) -> io::Result<T> {
+    crate::ledger_index::inspect_activity(path, inspect)
+}
+
+/// Read the incremental status projection without decoding ledger records on a warm cache.
+pub fn inspect_status_projection<T>(
+    path: &Path,
+    inspect: impl FnOnce(
+        &StatusProjection,
+        &PositionIndex,
+        &std::collections::HashMap<String, usize>,
+    ) -> T,
+) -> io::Result<T> {
+    crate::ledger_index::inspect_status_projection(path, inspect)
+}
+
+/// Read event positions and actor generations without decoding ledger records on a warm cache.
+pub fn inspect_positions_and_generations<T>(
+    path: &Path,
+    inspect: impl FnOnce(&PositionIndex, &std::collections::HashMap<String, usize>) -> T,
+) -> io::Result<T> {
+    crate::ledger_index::inspect_positions_and_generations(path, inspect)
+}
+
+/// Check whether a retired manual Group Bridge receipt references source_event_id.
+pub fn has_retired_receipt(path: &Path, source_event_id: &str) -> io::Result<bool> {
+    crate::ledger_index::has_retired_receipt(path, source_event_id)
+}
+
+/// Fetch specific ledger positions using the bounded LRU cache with targeted snapshot fallback.
+pub fn events_at_positions(
+    path: &Path,
+    positions: &[usize],
+) -> io::Result<std::collections::HashMap<usize, Event>> {
+    crate::ledger_index::events_at_positions(path, positions)
+}
+
+/// Fetch events at or after `from` whose ID starts with `prefix` without scanning the ledger.
+pub fn prefix_candidates(path: &Path, from: usize, prefix: &str) -> io::Result<Vec<Event>> {
+    crate::ledger_index::prefix_candidates(path, from, prefix)
 }
 
 #[track_caller]

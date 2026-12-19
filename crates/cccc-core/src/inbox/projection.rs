@@ -917,7 +917,9 @@ mod tests {
         assert_eq!(prior.id, receipt.id);
         assert_eq!(count(), 2);
         assert_eq!(awaiting(), [next.id.clone()].into());
-        assert_eq!(decoded_records() - start, 2 + 2 * 3);
+        // Snapshot::read_event now counts targeted single-event decodes
+        // (latest_delivery_receipt reads the externally appended receipt once).
+        assert_eq!(decoded_records() - start, 2 + 2 * 3 + 1);
     }
 
     #[test]
