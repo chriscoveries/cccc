@@ -751,9 +751,27 @@ impl<'a> UpgradeEngine<'a> {
             Ok(report) => report,
             Err(err) => {
                 let cancelled = self.cancel_systemd_jobs(systemd_unit.as_deref());
-                if swapped_before_stop {
-                    let _ = restore_binary_atomic(&backup_path, &pre.exe_path, &pre.binary_sha256);
+                let mut recovery_errors = Vec::new();
+                if swapped_before_stop
+                    && let Err(restore_err) =
+                        restore_binary_atomic(&backup_path, &pre.exe_path, &pre.binary_sha256)
+                {
+                    recovery_errors.push(format!("restore failed: {restore_err}"));
                 }
+                // Confirmation may have been lost AFTER the daemon exited.
+                // Probe liveness and restart the prior binary if the daemon is no longer reachable.
+                if self.daemon.snapshot().is_err()
+                    && let Err(restart_err) =
+                        self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref())
+                {
+                    recovery_errors.push(format!("restart failed: {restart_err}"));
+                }
+                let message = self.record_recovery_errors(
+                    attempt_id,
+                    &verified.version,
+                    &format!("keep-agents daemon stop failed: {err}"),
+                    &recovery_errors,
+                );
                 let outcome = UpgradeOutcome {
                     exit_code: EXIT_FAIL,
                     attempt_id: attempt_id.to_owned(),
@@ -768,7 +786,7 @@ impl<'a> UpgradeEngine<'a> {
                     preserved_agents: pre.running_agents.clone(),
                     systemd_unit,
                     cancelled_jobs: cancelled,
-                    message: format!("keep-agents daemon stop failed: {err}"),
+                    message,
                 };
                 self.persist_record(&outcome);
                 return outcome;
@@ -777,10 +795,35 @@ impl<'a> UpgradeEngine<'a> {
 
         if let Err(err) = validate_keep_agents_report(&stop_report, &pre.running_agents) {
             let cancelled = self.cancel_systemd_jobs(systemd_unit.as_deref());
-            if swapped_before_stop {
-                let _ = restore_binary_atomic(&backup_path, &pre.exe_path, &pre.binary_sha256);
+            let mut recovery_errors = Vec::new();
+            let restored_ok = if swapped_before_stop {
+                match restore_binary_atomic(&backup_path, &pre.exe_path, &pre.binary_sha256) {
+                    Ok(()) => true,
+                    Err(restore_err) => {
+                        recovery_errors.push(format!("restore failed: {restore_err}"));
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+            if restored_ok
+                || sha256_file(&pre.exe_path).ok().as_deref() == Some(pre.binary_sha256.as_str())
+            {
+                if let Err(restart_err) =
+                    self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref())
+                {
+                    recovery_errors.push(format!("restart failed: {restart_err}"));
+                }
+            } else {
+                recovery_errors.push("restart skipped: prior binary not verified on disk".to_owned());
             }
-            let _ = self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref());
+            let message = self.record_recovery_errors(
+                attempt_id,
+                &verified.version,
+                &format!("keep-agents shutdown validation failed: {err}"),
+                &recovery_errors,
+            );
             let outcome = UpgradeOutcome {
                 exit_code: EXIT_FAIL,
                 attempt_id: attempt_id.to_owned(),
@@ -795,7 +838,7 @@ impl<'a> UpgradeEngine<'a> {
                 preserved_agents: pre.running_agents.clone(),
                 systemd_unit,
                 cancelled_jobs: cancelled,
-                message: format!("keep-agents shutdown validation failed: {err}"),
+                message,
             };
             self.persist_record(&outcome);
             return outcome;
@@ -807,8 +850,32 @@ impl<'a> UpgradeEngine<'a> {
                 swap_binary_atomic(&pre.exe_path, &verified.binary_bytes, &expected_bin_sha)
         {
             let cancelled = self.cancel_systemd_jobs(systemd_unit.as_deref());
-            let _ = restore_binary_atomic(&backup_path, &pre.exe_path, &pre.binary_sha256);
-            let _ = self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref());
+            let mut recovery_errors = Vec::new();
+            let restored_ok =
+                match restore_binary_atomic(&backup_path, &pre.exe_path, &pre.binary_sha256) {
+                    Ok(()) => true,
+                    Err(restore_err) => {
+                        recovery_errors.push(format!("restore failed: {restore_err}"));
+                        false
+                    }
+                };
+            if restored_ok
+                || sha256_file(&pre.exe_path).ok().as_deref() == Some(pre.binary_sha256.as_str())
+            {
+                if let Err(restart_err) =
+                    self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref())
+                {
+                    recovery_errors.push(format!("restart failed: {restart_err}"));
+                }
+            } else {
+                recovery_errors.push("restart skipped: prior binary not verified on disk".to_owned());
+            }
+            let message = self.record_recovery_errors(
+                attempt_id,
+                &verified.version,
+                &format!("atomic binary swap failed: {err}"),
+                &recovery_errors,
+            );
             let outcome = UpgradeOutcome {
                 exit_code: EXIT_FAIL,
                 attempt_id: attempt_id.to_owned(),
@@ -823,7 +890,7 @@ impl<'a> UpgradeEngine<'a> {
                 preserved_agents: pre.running_agents.clone(),
                 systemd_unit,
                 cancelled_jobs: cancelled,
-                message: format!("atomic binary swap failed: {err}"),
+                message,
             };
             self.persist_record(&outcome);
             return outcome;
@@ -1077,6 +1144,29 @@ impl<'a> UpgradeEngine<'a> {
                 outcome
             }
         }
+    }
+
+    fn record_recovery_errors(
+        &self,
+        attempt_id: &str,
+        target_version: &str,
+        primary_error: &str,
+        recovery_errors: &[String],
+    ) -> String {
+        if recovery_errors.is_empty() {
+            return primary_error.to_owned();
+        }
+        let combined = format!("{primary_error}; {}", recovery_errors.join("; "));
+        let hold = HoldState {
+            reason: combined.clone(),
+            created_at: Utc::now().to_rfc3339(),
+            attempt_id: Some(attempt_id.to_owned()),
+            failed_version: Some(target_version.to_owned()),
+        };
+        if let Err(hold_err) = write_recovery_hold(&self.paths, &hold) {
+            return format!("{combined}; failed to write recovery hold: {hold_err}");
+        }
+        combined
     }
 
     fn cancel_systemd_jobs(&self, systemd_unit: Option<&str>) -> Vec<String> {
@@ -1367,6 +1457,10 @@ mod tests {
         start_calls: Vec<PathBuf>,
         notices: Vec<(String, String, String)>,
         fail_stop: bool,
+        fail_stop_after_exit: bool,
+        invalid_report_mode: bool,
+        fail_start: bool,
+        daemon_down: bool,
         fail_restore_version: bool,
         swapped_once: bool,
         bytes_on_disk_at_stop: Vec<Vec<u8>>,
@@ -1393,6 +1487,9 @@ mod tests {
     impl DaemonOps for MockDaemon {
         fn snapshot(&self) -> Result<DaemonSnapshot> {
             let st = self.state.lock().expect("lock");
+            if st.daemon_down {
+                bail!("daemon is not running");
+            }
             let sha = sha256_file(&st.exe_path)?;
             Ok(DaemonSnapshot {
                 pid: st.pid,
@@ -1409,8 +1506,19 @@ mod tests {
             if let Ok(bytes) = fs::read(&st.exe_path) {
                 st.bytes_on_disk_at_stop.push(bytes);
             }
+            if st.fail_stop_after_exit {
+                st.daemon_down = true;
+                bail!("simulated lost stop confirmation after exit");
+            }
             if st.fail_stop {
                 bail!("simulated keep-agents stop failure");
+            }
+            if st.invalid_report_mode {
+                return Ok(ShutdownReport {
+                    mode: ShutdownMode::StopAll,
+                    retained: Vec::new(),
+                    unconfirmed: Vec::new(),
+                });
             }
             let mut report = ShutdownReport::new(
                 expected_pid,
@@ -1432,6 +1540,10 @@ mod tests {
         fn start_daemon(&self, exe_path: &Path) -> Result<()> {
             let mut st = self.state.lock().expect("lock");
             st.start_calls.push(exe_path.to_path_buf());
+            if st.fail_start {
+                bail!("simulated daemon start failure");
+            }
+            st.daemon_down = false;
             let disk = fs::read_to_string(exe_path).unwrap_or_default();
             if !st.swapped_once {
                 st.swapped_once = true;
@@ -2056,5 +2168,69 @@ mod tests {
             .with_ready_timeout(Duration::from_secs(2));
         let _ = engine.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(systemd.state.lock().expect("lock").started_units, vec!["cccc.service"]);
+    }
+
+    #[test]
+    fn unconfirmed_stop_after_exit_restarts_daemon_and_writes_hold_on_restart_error() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("cccc");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        let daemon = MockDaemon::new(exe_path.clone(), 4100, "0.4.78", vec!["agent-a"]);
+        daemon.state.lock().expect("lock").fail_stop_after_exit = true;
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade-1"));
+        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &MockSystemd::none());
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_FAIL);
+        assert_eq!(daemon.state.lock().expect("lock").start_calls, vec![exe_path.clone()]);
+        assert!(!daemon.state.lock().expect("lock").daemon_down);
+
+        let daemon2 = MockDaemon::new(exe_path.clone(), 4101, "0.4.78", vec!["agent-a"]);
+        {
+            let mut st = daemon2.state.lock().expect("lock");
+            st.fail_stop_after_exit = true;
+            st.fail_start = true;
+        }
+        let paths2 = UpgradePaths::from_root(temp.path().join("upgrade-2"));
+        let engine2 = UpgradeEngine::new(paths2.clone(), &fetcher, &daemon2, &MockSystemd::none());
+        let outcome2 = engine2.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome2.exit_code, EXIT_FAIL);
+        assert!(outcome2.message.contains("restart failed"));
+        assert!(read_recovery_hold(&paths2).expect("read").is_some());
+    }
+
+    #[test]
+    fn invalid_shutdown_report_surfaces_restart_failure_and_writes_recovery_hold() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("cccc");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        let daemon = MockDaemon::new(exe_path.clone(), 4200, "0.4.78", vec!["agent-a"]);
+        {
+            let mut st = daemon.state.lock().expect("lock");
+            st.invalid_report_mode = true;
+            st.fail_start = true;
+        }
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &MockSystemd::none());
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_FAIL);
+        assert!(outcome.message.contains("keep-agents shutdown validation failed"));
+        assert!(outcome.message.contains("restart failed"));
+        assert!(read_recovery_hold(&paths).expect("read").is_some());
     }
 }
