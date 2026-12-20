@@ -1280,7 +1280,7 @@ impl<'a> UpgradeEngine<'a> {
                 };
                 let hold_err = write_recovery_hold(&self.paths, &hold).err();
                 Some(match hold_err {
-                    Some(err) => format!("{detail}; WARNING: failed to write recovery hold: {err}"),
+                    Some(err) => format!("{detail}; failed to write recovery hold: {err}"),
                     None => detail,
                 })
             }
@@ -1487,9 +1487,28 @@ impl<'a> UpgradeEngine<'a> {
                     restored_sha256: Some(pre.binary_sha256.clone()),
                 };
                 let latch_err = write_rollback_latch(&self.paths, &latch).err();
+                // The latch is what stops the next run from retrying the
+                // release that just failed — a rollback that cannot record
+                // it is a failure, not a rolled_back success.
+                let (exit_code, rollback_msg) = match &latch_err {
+                    None => (
+                        EXIT_ROLLED_BACK,
+                        format!(
+                            "rolled back to {} after upgrade to {} failed: {failure_reason}",
+                            pre.version, verified.version
+                        ),
+                    ),
+                    Some(err) => (
+                        EXIT_FAIL,
+                        format!(
+                            "rolled back to {} after upgrade to {} failed: {failure_reason}; failed to persist rollback latch: {err}",
+                            pre.version, verified.version
+                        ),
+                    ),
+                };
 
                 let mut outcome = UpgradeOutcome {
-                    exit_code: EXIT_ROLLED_BACK,
+                    exit_code,
                     attempt_id: attempt_id.to_owned(),
                     mode: req.mode.as_str().to_owned(),
                     status: "rolled_back".to_owned(),
@@ -1502,16 +1521,7 @@ impl<'a> UpgradeEngine<'a> {
                     preserved_agents: restored.running_agents.clone(),
                     systemd_unit,
                     cancelled_jobs: cancelled,
-                    message: match &latch_err {
-                        Some(err) => format!(
-                            "rolled back to {} after upgrade to {} failed: {failure_reason}; WARNING: failed to write rollback latch: {err}",
-                            pre.version, verified.version
-                        ),
-                        None => format!(
-                            "rolled back to {} after upgrade to {} failed: {failure_reason}",
-                            pre.version, verified.version
-                        ),
-                    },
+                    message: rollback_msg,
                 };
                 self.persist_record(&mut outcome);
                 let _ = self.daemon.broadcast_notice(
@@ -1534,8 +1544,7 @@ impl<'a> UpgradeEngine<'a> {
                 let hold_err = write_recovery_hold(&self.paths, &hold).err();
                 let mut hold_reason = hold.reason.clone();
                 if let Some(err) = &hold_err {
-                    hold_reason =
-                        format!("{hold_reason}; WARNING: failed to write recovery hold: {err}");
+                    hold_reason = format!("{hold_reason}; failed to persist recovery hold: {err}");
                 }
 
                 let mut outcome = UpgradeOutcome {
@@ -1649,10 +1658,11 @@ impl<'a> UpgradeEngine<'a> {
             cancelled_jobs: outcome.cancelled_jobs.clone(),
         };
         if let Err(err) = write_last_record(&self.paths, &record) {
-            outcome.message = format!(
-                "{}; WARNING: failed to persist upgrade record: {err}",
-                outcome.message
-            );
+            // The run's durable record is the audit trail for every later
+            // decision (holds, latches, up_to_date). A run that cannot write
+            // it must not report success.
+            outcome.message = format!("{}; failed to persist last.json: {err}", outcome.message);
+            outcome.exit_code = EXIT_FAIL;
         }
     }
 }
@@ -1938,6 +1948,7 @@ mod tests {
         swapped_once: bool,
         auto_restart_on_stop: bool,
         sticky_post_swap_sha256: bool,
+        create_dir_on_stop: Option<PathBuf>,
     }
 
     struct MockDaemon {
@@ -2024,6 +2035,11 @@ mod tests {
                 } else {
                     "0.4.78".to_owned()
                 };
+            }
+            if let Some(dir) = st.create_dir_on_stop.clone() {
+                // A filesystem obstacle appearing mid-run (after the
+                // blocked-check reads): the durable write must fail.
+                let _ = fs::create_dir_all(&dir);
             }
             Ok(report)
         }
@@ -3492,6 +3508,70 @@ mod tests {
             "{}",
             outcome.message
         );
+    }
+
+    #[test]
+    fn durability_write_failures_escalate_the_outcome() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("cccc");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        // 1. last.json unwritable: the run applied but cannot record it —
+        // the outcome must fail, not report success.
+        let p_last = UpgradePaths::from_root(temp.path().join("u-last"));
+        fs::create_dir_all(&p_last.last_record_file).expect("dir obstacle");
+        let d_last = MockDaemon::new(exe_path.clone(), 9000, "0.4.78", vec!["agent-a"]);
+        let systemd_last = MockSystemd::none();
+        let e_last = UpgradeEngine::new(p_last, &fetcher, &d_last, &systemd_last)
+            .with_ready_timeout(Duration::from_secs(2));
+        let o_last = e_last.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(o_last.exit_code, EXIT_FAIL, "{}", o_last.message);
+        assert!(o_last.message.contains("failed to persist last.json"));
+
+        // 2. rollback latch unwritable: the rollback happened but the
+        // failed-version latch is lost — report failure, not rolled_back.
+        // The obstacle appears mid-run (during the stop) so the initial
+        // blocked-check still sees no latch.
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("rewrite old");
+        let p_latch = UpgradePaths::from_root(temp.path().join("u-latch"));
+        let d_latch = MockDaemon::new(exe_path.clone(), 9100, "0.4.78", vec!["agent-a"]);
+        {
+            let mut st = d_latch.state.lock().expect("lock");
+            st.post_swap_pid = Some(9100);
+            st.create_dir_on_stop = Some(p_latch.rollback_latch_file.clone());
+        }
+        let systemd_latch = MockSystemd::none();
+        let e_latch = UpgradeEngine::new(p_latch, &fetcher, &d_latch, &systemd_latch)
+            .with_ready_timeout(Duration::from_secs(2));
+        let o_latch = e_latch.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(o_latch.exit_code, EXIT_FAIL, "{}", o_latch.message);
+        assert!(o_latch.message.contains("failed to persist rollback latch"));
+
+        // 3. recovery hold unwritable: the restore verification failed and
+        // the hold that would block the next run is lost — the message must
+        // say so instead of only warning.
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("rewrite old");
+        let p_hold = UpgradePaths::from_root(temp.path().join("u-hold"));
+        let d_hold = MockDaemon::new(exe_path.clone(), 9200, "0.4.78", vec!["agent-a"]);
+        {
+            let mut st = d_hold.state.lock().expect("lock");
+            st.post_swap_pid = Some(9200);
+            st.fail_restore_version = true;
+            st.create_dir_on_stop = Some(p_hold.recovery_hold_file.clone());
+        }
+        let systemd_hold = MockSystemd::none();
+        let e_hold = UpgradeEngine::new(p_hold, &fetcher, &d_hold, &systemd_hold)
+            .with_ready_timeout(Duration::from_secs(2));
+        let o_hold = e_hold.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(o_hold.exit_code, EXIT_FAIL, "{}", o_hold.message);
+        assert!(o_hold.message.contains("failed to persist recovery hold"));
     }
 
     #[test]
