@@ -1401,13 +1401,8 @@ impl<'a> UpgradeEngine<'a> {
                         .unwrap_or_else(|| "unknown".to_owned())
                 );
             }
-            if post_unit.main_pid != 0 && post_unit.main_pid != post.pid {
-                bail!(
-                    "post-swap health check failed: systemd unit {unit} MainPID {} does not match daemon PID {}",
-                    post_unit.main_pid,
-                    post.pid
-                );
-            }
+            verify_restarted_unit(&post_unit, unit, post.pid)
+                .map_err(|err| anyhow::anyhow!("post-swap health check failed: {err}"))?;
         }
         Ok(post)
     }
@@ -3436,6 +3431,67 @@ mod tests {
         let err = verify_restarted_unit(&info, "cccc.service", 4242)
             .expect_err("non-active unit must fail");
         assert!(err.to_string().contains("ActiveState"), "{err}");
+    }
+
+    #[test]
+    fn post_swap_health_rejects_unit_that_is_not_active() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        // The daemon answers ping/version/sha correctly after the swap, but
+        // systemd still reports the unit as activating — the upgrade must
+        // not report applied while the unit is not active.
+        let daemon = Arc::new(MockDaemon::new(
+            exe_path.clone(),
+            3000,
+            "0.4.78",
+            vec!["agent-a"],
+        ));
+        let systemd = MockSystemd {
+            state: Mutex::new(MockSystemdState {
+                unit: Some("cccc.service".to_owned()),
+                unit_info: Some(SystemdUnitInfo {
+                    unit: "cccc.service".to_owned(),
+                    active_state: "inactive".to_owned(),
+                    main_pid: 3000,
+                    n_restarts: 0,
+                    restart_policy: "on-failure".to_owned(),
+                    kill_mode: "control-group".to_owned(),
+                    control_group: "/system.slice/cccc.service".to_owned(),
+                    user: String::new(),
+                }),
+                caller_in_unit: false,
+                // pre-fetch inspect, restart_daemon_only inspect (inactive ->
+                // start), post-swap health inspect (still activating).
+                active_state_queue: vec![
+                    "active".to_owned(),
+                    "inactive".to_owned(),
+                    "activating".to_owned(),
+                ],
+                ..Default::default()
+            }),
+            on_start_daemon: Some(Arc::clone(&daemon)),
+        };
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, daemon.as_ref(), &systemd)
+            .with_ready_timeout(Duration::from_secs(2));
+
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_ne!(outcome.exit_code, EXIT_OK, "{}", outcome.message);
+        assert!(
+            outcome.message.contains("ActiveState"),
+            "{}",
+            outcome.message
+        );
     }
 
     #[test]
