@@ -2901,4 +2901,172 @@ mod tests {
         assert_eq!(o_hold.exit_code, EXIT_FAIL);
         assert!(o_hold.message.contains("failed to persist recovery hold"));
     }
+
+    struct FailingDownloadFetcher {
+        fail_releases: bool,
+        inner_url: String,
+    }
+
+    impl ReleaseFetcher for FailingDownloadFetcher {
+        fn fetch_releases(&self, repo: &str) -> Result<Vec<cccc_core::upgrade::GitHubRelease>> {
+            if self.fail_releases {
+                bail!("simulated release API outage");
+            }
+            HttpReleaseFetcher::with_api_base(self.inner_url.clone())?.fetch_releases(repo)
+        }
+        fn download_bytes(&self, _url: &str) -> Result<Vec<u8>> {
+            bail!("simulated interrupted archive download")
+        }
+    }
+
+    #[test]
+    fn proof_harness_interrupted_upgrade_at_each_step_leaves_running_daemon() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let old_bytes = b"cccc-binary-0.4.78";
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let good_url = build_fake_server(asset_name, archive.clone(), sums, "v0.4.79");
+        let bad_sums_url = build_fake_server(
+            asset_name,
+            archive,
+            format!("{}  {asset_name}\n", "0".repeat(64)),
+            "v0.4.79",
+        );
+
+        // Step 1: interrupted download -> daemon still running on 0.4.78, disk untouched.
+        {
+            let exe = temp.path().join("cccc-step-dl");
+            fs::write(&exe, old_bytes).expect("write");
+            let daemon = MockDaemon::new(exe.clone(), 10001, "0.4.78", vec!["agent-a", "agent-b"]);
+            let fetcher = FailingDownloadFetcher {
+                fail_releases: false,
+                inner_url: good_url.clone(),
+            };
+            let paths = UpgradePaths::from_root(temp.path().join("p-dl"));
+            let out = UpgradeEngine::new(paths, &fetcher, &daemon, &MockSystemd::none())
+                .run(&base_request(UpgradeMode::Apply, None));
+            assert_eq!(out.exit_code, EXIT_FAIL);
+            let snap = daemon.snapshot().expect("running");
+            assert_eq!(snap.version, "0.4.78");
+            assert_eq!(snap.running_agents, vec!["agent-a", "agent-b"]);
+            assert_eq!(fs::read(&exe).expect("read"), old_bytes);
+        }
+
+        // Step 2: verification failure (bad SHA256SUMS) -> daemon untouched on 0.4.78.
+        {
+            let exe = temp.path().join("cccc-step-verify");
+            fs::write(&exe, old_bytes).expect("write");
+            let daemon = MockDaemon::new(exe.clone(), 10002, "0.4.78", vec!["agent-a"]);
+            let fetcher = HttpReleaseFetcher::with_api_base(bad_sums_url).expect("fetcher");
+            let paths = UpgradePaths::from_root(temp.path().join("p-verify"));
+            let out = UpgradeEngine::new(paths, &fetcher, &daemon, &MockSystemd::none())
+                .run(&base_request(UpgradeMode::Apply, None));
+            assert_eq!(out.exit_code, EXIT_FAIL);
+            let snap = daemon.snapshot().expect("running");
+            assert_eq!(snap.version, "0.4.78");
+            assert_eq!(fs::read(&exe).expect("read"), old_bytes);
+        }
+
+        // Step 3: stop failure -> daemon still running on 0.4.78, disk untouched.
+        {
+            let exe = temp.path().join("cccc-step-stop");
+            fs::write(&exe, old_bytes).expect("write");
+            let daemon = MockDaemon::new(exe.clone(), 10003, "0.4.78", vec!["agent-a"]);
+            daemon.state.lock().expect("lock").fail_stop = true;
+            let fetcher = HttpReleaseFetcher::with_api_base(good_url.clone()).expect("fetcher");
+            let paths = UpgradePaths::from_root(temp.path().join("p-stop"));
+            let out = UpgradeEngine::new(paths, &fetcher, &daemon, &MockSystemd::none())
+                .run(&base_request(UpgradeMode::Apply, None));
+            assert_eq!(out.exit_code, EXIT_FAIL);
+            let snap = daemon.snapshot().expect("running");
+            assert_eq!(snap.version, "0.4.78");
+            assert_eq!(fs::read(&exe).expect("read"), old_bytes);
+        }
+
+        // Step 4: post-swap health failure -> automatic rollback restores 0.4.78 + latch.
+        {
+            let exe = temp.path().join("cccc-step-health");
+            fs::write(&exe, old_bytes).expect("write");
+            let daemon = MockDaemon::new(exe.clone(), 10004, "0.4.78", vec!["agent-a", "agent-b"]);
+            daemon.state.lock().expect("lock").post_swap_agents = Some(vec!["agent-a".to_owned()]);
+            let fetcher = HttpReleaseFetcher::with_api_base(good_url).expect("fetcher");
+            let paths = UpgradePaths::from_root(temp.path().join("p-health"));
+            let out = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &MockSystemd::none())
+                .with_ready_timeout(Duration::from_secs(2))
+                .run(&base_request(UpgradeMode::Apply, None));
+            assert_eq!(out.exit_code, EXIT_ROLLED_BACK);
+            let snap = daemon.snapshot().expect("running after rollback");
+            assert_eq!(snap.version, "0.4.78");
+            assert_eq!(fs::read(&exe).expect("read"), old_bytes);
+            assert!(read_rollback_latch(&paths).expect("read latch").is_some());
+        }
+    }
+
+    #[test]
+    fn proof_harness_repeated_partial_fleet_runs_converge_without_thrashing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let old_bytes = b"cccc-binary-0.4.78";
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let good_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let good_fetcher = HttpReleaseFetcher::with_api_base(good_url.clone()).expect("fetcher");
+        let transient_fetcher = FailingDownloadFetcher {
+            fail_releases: true,
+            inner_url: good_url,
+        };
+
+        // Host A: healthy on tick 1 -> applied, then up_to_date with 0 stops on tick 2.
+        let exe_a = temp.path().join("host-a-cccc");
+        fs::write(&exe_a, old_bytes).expect("write");
+        let daemon_a = MockDaemon::new(exe_a.clone(), 11001, "0.4.78", vec!["agent-a"]);
+        let paths_a = UpgradePaths::from_root(temp.path().join("home-a"));
+
+        // Host B: fails transiently on tick 1, converges to 0.4.79 on tick 2.
+        let exe_b = temp.path().join("host-b-cccc");
+        fs::write(&exe_b, old_bytes).expect("write");
+        let daemon_b = MockDaemon::new(exe_b.clone(), 11002, "0.4.78", vec!["agent-b"]);
+        let paths_b = UpgradePaths::from_root(temp.path().join("home-b"));
+
+        // Host C: fails health check on tick 1 -> rolled back + latched; stays held on tick 2.
+        let exe_c = temp.path().join("host-c-cccc");
+        fs::write(&exe_c, old_bytes).expect("write");
+        let daemon_c = MockDaemon::new(exe_c.clone(), 11003, "0.4.78", vec!["agent-c"]);
+        daemon_c.state.lock().expect("lock").post_swap_version = Some("0.4.78".to_owned());
+        let paths_c = UpgradePaths::from_root(temp.path().join("home-c"));
+
+        // Tick 1 across the 3-host fleet.
+        let a1 = UpgradeEngine::new(paths_a.clone(), &good_fetcher, &daemon_a, &MockSystemd::none())
+            .with_ready_timeout(Duration::from_secs(2))
+            .run(&base_request(UpgradeMode::Apply, None));
+        let b1 = UpgradeEngine::new(paths_b.clone(), &transient_fetcher, &daemon_b, &MockSystemd::none())
+            .run(&base_request(UpgradeMode::Apply, None));
+        let c1 = UpgradeEngine::new(paths_c.clone(), &good_fetcher, &daemon_c, &MockSystemd::none())
+            .with_ready_timeout(Duration::from_secs(2))
+            .run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(a1.status, "applied");
+        assert_eq!(b1.exit_code, EXIT_FAIL);
+        assert_eq!(c1.exit_code, EXIT_ROLLED_BACK);
+
+        // Tick 2: A stays up_to_date (no extra stop), B converges to applied, C stays latched/held.
+        let stops_a_before = daemon_a.state.lock().expect("lock").stop_calls.len();
+        let a2 = UpgradeEngine::new(paths_a, &good_fetcher, &daemon_a, &MockSystemd::none())
+            .run(&base_request(UpgradeMode::Apply, None));
+        let b2 = UpgradeEngine::new(paths_b, &good_fetcher, &daemon_b, &MockSystemd::none())
+            .with_ready_timeout(Duration::from_secs(2))
+            .run(&base_request(UpgradeMode::Apply, None));
+        let c2 = UpgradeEngine::new(paths_c, &good_fetcher, &daemon_c, &MockSystemd::none())
+            .run(&base_request(UpgradeMode::Apply, None));
+
+        assert_eq!(a2.status, "up_to_date");
+        assert_eq!(daemon_a.state.lock().expect("lock").stop_calls.len(), stops_a_before);
+        assert_eq!(b2.status, "applied");
+        assert_eq!(daemon_b.snapshot().expect("b").running_agents, vec!["agent-b"]);
+        assert_eq!(c2.exit_code, EXIT_DEFERRED_OR_HELD);
+        assert_eq!(c2.status, "held");
+        assert_eq!(daemon_c.snapshot().expect("c").version, "0.4.78");
+    }
 }
