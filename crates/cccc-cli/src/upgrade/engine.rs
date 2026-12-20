@@ -684,7 +684,7 @@ impl<'a> UpgradeEngine<'a> {
 
         // 2. Check hold / recovery-hold / rollback-latch before apply.
         if let Some(reason) = check_apply_blocked(&self.paths) {
-            let outcome = UpgradeOutcome {
+            let mut outcome = UpgradeOutcome {
                 exit_code: EXIT_DEFERRED_OR_HELD,
                 attempt_id: attempt_id.to_owned(),
                 mode: req.mode.as_str().to_owned(),
@@ -700,7 +700,7 @@ impl<'a> UpgradeEngine<'a> {
                 cancelled_jobs: Vec::new(),
                 message: reason,
             };
-            self.persist_record(&outcome);
+            self.persist_record(&mut outcome);
             return outcome;
         }
 
@@ -708,13 +708,13 @@ impl<'a> UpgradeEngine<'a> {
         let pre = match self.daemon.snapshot() {
             Ok(snap) => snap,
             Err(err) => {
-                let outcome = self.simple_failure(
+                let mut outcome = self.simple_failure(
                     attempt_id,
                     req,
                     crate::PRODUCT_VERSION.to_owned(),
                     format!("failed to snapshot running daemon: {err}"),
                 );
-                self.persist_record(&outcome);
+                self.persist_record(&mut outcome);
                 return outcome;
             }
         };
@@ -743,7 +743,7 @@ impl<'a> UpgradeEngine<'a> {
                     "refusing in-place apply inside systemd unit {unit_label} (unit properties unavailable; failing closed against KillMode=control-group)"
                 ),
             };
-            let outcome = UpgradeOutcome {
+            let mut outcome = UpgradeOutcome {
                 exit_code: EXIT_DEFERRED_OR_HELD,
                 attempt_id: attempt_id.to_owned(),
                 mode: req.mode.as_str().to_owned(),
@@ -759,7 +759,7 @@ impl<'a> UpgradeEngine<'a> {
                 cancelled_jobs: Vec::new(),
                 message: detail,
             };
-            self.persist_record(&outcome);
+            self.persist_record(&mut outcome);
             return outcome;
         }
 
@@ -775,7 +775,7 @@ impl<'a> UpgradeEngine<'a> {
         ) {
             Ok(v) => v,
             Err(err) => {
-                let outcome = UpgradeOutcome {
+                let mut outcome = UpgradeOutcome {
                     exit_code: EXIT_FAIL,
                     attempt_id: attempt_id.to_owned(),
                     mode: req.mode.as_str().to_owned(),
@@ -791,14 +791,14 @@ impl<'a> UpgradeEngine<'a> {
                     cancelled_jobs: Vec::new(),
                     message: format!("release verification failed (binary untouched): {err}"),
                 };
-                self.persist_record(&outcome);
+                self.persist_record(&mut outcome);
                 return outcome;
             }
         };
 
         match compare_versions(&pre.version, &verified.version) {
             Ok(std::cmp::Ordering::Less) => {
-                let outcome = UpgradeOutcome {
+                let mut outcome = UpgradeOutcome {
                     exit_code: EXIT_FAIL,
                     attempt_id: attempt_id.to_owned(),
                     mode: req.mode.as_str().to_owned(),
@@ -817,11 +817,11 @@ impl<'a> UpgradeEngine<'a> {
                         verified.version, pre.version
                     ),
                 };
-                self.persist_record(&outcome);
+                self.persist_record(&mut outcome);
                 return outcome;
             }
             Ok(std::cmp::Ordering::Equal) if !req.force_same_version => {
-                let outcome = UpgradeOutcome {
+                let mut outcome = UpgradeOutcome {
                     exit_code: EXIT_OK,
                     attempt_id: attempt_id.to_owned(),
                     mode: req.mode.as_str().to_owned(),
@@ -837,7 +837,7 @@ impl<'a> UpgradeEngine<'a> {
                     cancelled_jobs: Vec::new(),
                     message: format!("already running version {}", pre.version),
                 };
-                self.persist_record(&outcome);
+                self.persist_record(&mut outcome);
                 return outcome;
             }
             Ok(_) => {}
@@ -848,12 +848,12 @@ impl<'a> UpgradeEngine<'a> {
                     pre.version.clone(),
                     format!("failed to compare live and target versions: {err}"),
                 );
-                self.persist_record(&outcome);
+                self.persist_record(&mut outcome);
                 return outcome;
             }
         }
         if false {
-            let outcome = UpgradeOutcome {
+            let mut outcome = UpgradeOutcome {
                 exit_code: EXIT_OK,
                 attempt_id: attempt_id.to_owned(),
                 mode: req.mode.as_str().to_owned(),
@@ -869,7 +869,7 @@ impl<'a> UpgradeEngine<'a> {
                 cancelled_jobs: Vec::new(),
                 message: format!("cccc is already running target version {}", pre.version),
             };
-            self.persist_record(&outcome);
+            self.persist_record(&mut outcome);
             return outcome;
         }
 
@@ -877,7 +877,7 @@ impl<'a> UpgradeEngine<'a> {
         let current = match self.daemon.snapshot() {
             Ok(snap) => snap,
             Err(err) => {
-                let outcome = UpgradeOutcome {
+                let mut outcome = UpgradeOutcome {
                     exit_code: EXIT_FAIL,
                     attempt_id: attempt_id.to_owned(),
                     mode: req.mode.as_str().to_owned(),
@@ -893,7 +893,7 @@ impl<'a> UpgradeEngine<'a> {
                     cancelled_jobs: Vec::new(),
                     message: format!("failed to re-snapshot daemon before backup: {err}"),
                 };
-                self.persist_record(&outcome);
+                self.persist_record(&mut outcome);
                 return outcome;
             }
         };
@@ -901,7 +901,7 @@ impl<'a> UpgradeEngine<'a> {
             || current.binary_sha256 != pre.binary_sha256
             || current.version != pre.version
         {
-            let outcome = UpgradeOutcome {
+            let mut outcome = UpgradeOutcome {
                 exit_code: EXIT_DEFERRED_OR_HELD,
                 attempt_id: attempt_id.to_owned(),
                 mode: req.mode.as_str().to_owned(),
@@ -920,14 +920,14 @@ impl<'a> UpgradeEngine<'a> {
                     pre.pid, current.pid, pre.version, current.version
                 ),
             };
-            self.persist_record(&outcome);
+            self.persist_record(&mut outcome);
             return outcome;
         }
 
         // 6. Backup current binary with fsync + SHA-256 readback.
         let backup_path = self.paths.backup_dir.join(format!("cccc-{attempt_id}.bak"));
         if let Err(err) = backup_binary(&pre.exe_path, &backup_path, &pre.binary_sha256) {
-            let outcome = UpgradeOutcome {
+            let mut outcome = UpgradeOutcome {
                 exit_code: EXIT_FAIL,
                 attempt_id: attempt_id.to_owned(),
                 mode: req.mode.as_str().to_owned(),
@@ -943,7 +943,7 @@ impl<'a> UpgradeEngine<'a> {
                 cancelled_jobs: Vec::new(),
                 message: format!("failed to back up prior binary: {err}"),
             };
-            self.persist_record(&outcome);
+            self.persist_record(&mut outcome);
             return outcome;
         }
 
@@ -960,7 +960,7 @@ impl<'a> UpgradeEngine<'a> {
                 swap_binary_atomic(&pre.exe_path, &verified.binary_bytes, &expected_bin_sha)
             {
                 let cancelled = self.cancel_systemd_jobs(systemd_unit.as_deref());
-                let outcome = UpgradeOutcome {
+                let mut outcome = UpgradeOutcome {
                     exit_code: EXIT_FAIL,
                     attempt_id: attempt_id.to_owned(),
                     mode: req.mode.as_str().to_owned(),
@@ -976,7 +976,7 @@ impl<'a> UpgradeEngine<'a> {
                     cancelled_jobs: cancelled,
                     message: format!("atomic binary swap before stop failed: {err}"),
                 };
-                self.persist_record(&outcome);
+                self.persist_record(&mut outcome);
                 return outcome;
             }
             swapped_before_stop = true;
@@ -1008,7 +1008,7 @@ impl<'a> UpgradeEngine<'a> {
                     &format!("keep-agents daemon stop failed: {err}"),
                     &recovery_errors,
                 );
-                let outcome = UpgradeOutcome {
+                let mut outcome = UpgradeOutcome {
                     exit_code: EXIT_FAIL,
                     attempt_id: attempt_id.to_owned(),
                     mode: req.mode.as_str().to_owned(),
@@ -1024,7 +1024,7 @@ impl<'a> UpgradeEngine<'a> {
                     cancelled_jobs: cancelled,
                     message,
                 };
-                self.persist_record(&outcome);
+                self.persist_record(&mut outcome);
                 return outcome;
             }
         };
@@ -1060,7 +1060,7 @@ impl<'a> UpgradeEngine<'a> {
                 &format!("keep-agents shutdown validation failed: {err}"),
                 &recovery_errors,
             );
-            let outcome = UpgradeOutcome {
+            let mut outcome = UpgradeOutcome {
                 exit_code: EXIT_FAIL,
                 attempt_id: attempt_id.to_owned(),
                 mode: req.mode.as_str().to_owned(),
@@ -1076,7 +1076,7 @@ impl<'a> UpgradeEngine<'a> {
                 cancelled_jobs: cancelled,
                 message,
             };
-            self.persist_record(&outcome);
+            self.persist_record(&mut outcome);
             return outcome;
         }
 
@@ -1112,7 +1112,7 @@ impl<'a> UpgradeEngine<'a> {
                 &format!("atomic binary swap failed: {err}"),
                 &recovery_errors,
             );
-            let outcome = UpgradeOutcome {
+            let mut outcome = UpgradeOutcome {
                 exit_code: EXIT_FAIL,
                 attempt_id: attempt_id.to_owned(),
                 mode: req.mode.as_str().to_owned(),
@@ -1128,7 +1128,7 @@ impl<'a> UpgradeEngine<'a> {
                 cancelled_jobs: cancelled,
                 message,
             };
-            self.persist_record(&outcome);
+            self.persist_record(&mut outcome);
             return outcome;
         }
 
@@ -1150,7 +1150,7 @@ impl<'a> UpgradeEngine<'a> {
         let health = self.verify_post_swap_health(&pre, &verified.version, &expected_bin_sha, systemd_unit.as_deref());
         match health {
             Ok(post) => {
-                let outcome = UpgradeOutcome {
+                let mut outcome = UpgradeOutcome {
                     exit_code: EXIT_OK,
                     attempt_id: attempt_id.to_owned(),
                     mode: req.mode.as_str().to_owned(),
@@ -1173,7 +1173,7 @@ impl<'a> UpgradeEngine<'a> {
                         pre.running_agents.len()
                     ),
                 };
-                self.persist_record(&outcome);
+                self.persist_record(&mut outcome);
                 let _ = self.daemon.broadcast_notice(
                     "info",
                     &format!("CCCC upgraded to {}", verified.version),
@@ -1370,10 +1370,25 @@ impl<'a> UpgradeEngine<'a> {
                     failed_version: verified.version.clone(),
                     restored_sha256: Some(pre.binary_sha256.clone()),
                 };
-                let _ = write_rollback_latch(&self.paths, &latch);
+                let (exit_code, message) = match write_rollback_latch(&self.paths, &latch) {
+                    Ok(()) => (
+                        EXIT_ROLLED_BACK,
+                        format!(
+                            "rolled back to {} after upgrade to {} failed: {failure_reason}",
+                            pre.version, verified.version
+                        ),
+                    ),
+                    Err(err) => (
+                        EXIT_FAIL,
+                        format!(
+                            "rolled back to {} after upgrade to {} failed: {failure_reason}; failed to persist rollback latch: {err}",
+                            pre.version, verified.version
+                        ),
+                    ),
+                };
 
-                let outcome = UpgradeOutcome {
-                    exit_code: EXIT_ROLLED_BACK,
+                let mut outcome = UpgradeOutcome {
+                    exit_code,
                     attempt_id: attempt_id.to_owned(),
                     mode: req.mode.as_str().to_owned(),
                     status: "rolled_back".to_owned(),
@@ -1386,15 +1401,12 @@ impl<'a> UpgradeEngine<'a> {
                     preserved_agents: restored.running_agents.clone(),
                     systemd_unit,
                     cancelled_jobs: cancelled,
-                    message: format!(
-                        "rolled back to {} after upgrade to {} failed: {failure_reason}",
-                        pre.version, verified.version
-                    ),
+                    message,
                 };
-                self.persist_record(&outcome);
+                self.persist_record(&mut outcome);
                 let _ = self.daemon.broadcast_notice(
                     "error",
-                    &format!("CCCC upgrade to {} rolled back", verified.version),
+                    &format!("CCCC upgrade rolled back to {}", pre.version),
                     &outcome.message,
                 );
                 outcome
@@ -1409,9 +1421,15 @@ impl<'a> UpgradeEngine<'a> {
                     failed_version: Some(verified.version.clone()),
                     details: Some(restore_err.to_string()),
                 };
-                let _ = write_recovery_hold(&self.paths, &hold);
+                let message = match write_recovery_hold(&self.paths, &hold) {
+                    Ok(()) => hold.reason.clone(),
+                    Err(err) => format!(
+                        "{}; failed to persist recovery hold: {err}",
+                        hold.reason
+                    ),
+                };
 
-                let outcome = UpgradeOutcome {
+                let mut outcome = UpgradeOutcome {
                     exit_code: EXIT_FAIL,
                     attempt_id: attempt_id.to_owned(),
                     mode: req.mode.as_str().to_owned(),
@@ -1425,15 +1443,9 @@ impl<'a> UpgradeEngine<'a> {
                     preserved_agents: pre.running_agents.clone(),
                     systemd_unit,
                     cancelled_jobs: cancelled,
-                    message: hold.reason,
+                    message,
                 };
-                self.persist_record(&outcome);
-                let _ = self.daemon.broadcast_notice(
-                    "error",
-                    &format!("CCCC upgrade recovery hold ({})", verified.version),
-                    &outcome.message,
-                );
-                outcome
+                self.persist_record(&mut outcome);
             }
         }
     }
@@ -1496,7 +1508,7 @@ impl<'a> UpgradeEngine<'a> {
         }
     }
 
-    fn persist_record(&self, outcome: &UpgradeOutcome) {
+    fn persist_record(&self, outcome: &mut UpgradeOutcome) {
         let record = UpgradeRecord {
             attempt_id: outcome.attempt_id.clone(),
             timestamp: Utc::now().to_rfc3339(),
@@ -1517,7 +1529,10 @@ impl<'a> UpgradeEngine<'a> {
             systemd_unit: outcome.systemd_unit.clone(),
             cancelled_jobs: outcome.cancelled_jobs.clone(),
         };
-        let _ = write_last_record(&self.paths, &record);
+        if let Err(err) = write_last_record(&self.paths, &record) {
+            outcome.message = format!("{}; failed to persist last.json: {err}", outcome.message);
+            outcome.exit_code = EXIT_FAIL;
+        }
     }
 }
 
@@ -2850,5 +2865,57 @@ mod tests {
         let chk2 = engine2.run(&req);
         assert_eq!(chk2.exit_code, EXIT_FAIL);
         assert!(chk2.message.contains("does not contain expected platform asset"));
+    }
+
+    #[test]
+    fn durability_write_failures_surface_in_outcome_and_exit_code() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("cccc");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        // 1. Failed last.json write escalates exit_code to EXIT_FAIL.
+        let p_last = UpgradePaths::from_root(temp.path().join("u-last"));
+        fs::create_dir_all(&p_last.last_record_file).expect("dir obstacle");
+        let d_last = MockDaemon::new(exe_path.clone(), 9000, "0.4.78", vec!["agent-a"]);
+        let e_last = UpgradeEngine::new(p_last, &fetcher, &d_last, &MockSystemd::none())
+            .with_ready_timeout(Duration::from_secs(2));
+        let o_last = e_last.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(o_last.exit_code, EXIT_FAIL);
+        assert!(o_last.message.contains("failed to persist last.json"));
+
+        // 2. Failed rollback latch write escalates EXIT_ROLLED_BACK -> EXIT_FAIL.
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("rewrite old");
+        let p_latch = UpgradePaths::from_root(temp.path().join("u-latch"));
+        fs::create_dir_all(&p_latch.rollback_latch_file).expect("dir obstacle");
+        let d_latch = MockDaemon::new(exe_path.clone(), 9100, "0.4.78", vec!["agent-a"]);
+        d_latch.state.lock().expect("lock").post_swap_pid = Some(9100);
+        let e_latch = UpgradeEngine::new(p_latch, &fetcher, &d_latch, &MockSystemd::none())
+            .with_ready_timeout(Duration::from_secs(2));
+        let o_latch = e_latch.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(o_latch.exit_code, EXIT_FAIL);
+        assert!(o_latch.message.contains("failed to persist rollback latch"));
+
+        // 3. Failed recovery hold write is surfaced in outcome.message.
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("rewrite old");
+        let p_hold = UpgradePaths::from_root(temp.path().join("u-hold"));
+        fs::create_dir_all(&p_hold.recovery_hold_file).expect("dir obstacle");
+        let d_hold = MockDaemon::new(exe_path.clone(), 9200, "0.4.78", vec!["agent-a"]);
+        {
+            let mut st = d_hold.state.lock().expect("lock");
+            st.post_swap_pid = Some(9200);
+            st.fail_restore_version = true;
+        }
+        let e_hold = UpgradeEngine::new(p_hold, &fetcher, &d_hold, &MockSystemd::none())
+            .with_ready_timeout(Duration::from_secs(2));
+        let o_hold = e_hold.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(o_hold.exit_code, EXIT_FAIL);
+        assert!(o_hold.message.contains("failed to persist recovery hold"));
     }
 }
