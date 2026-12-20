@@ -1787,6 +1787,7 @@ mod tests {
         fail_restore_version: bool,
         swapped_once: bool,
         bytes_on_disk_at_stop: Vec<Vec<u8>>,
+        create_dir_on_stop: Option<PathBuf>,
     }
 
     struct MockDaemon {
@@ -1847,6 +1848,9 @@ mod tests {
             st.stop_calls.push(expected_pid);
             if let Ok(bytes) = fs::read(&st.exe_path) {
                 st.bytes_on_disk_at_stop.push(bytes);
+            }
+            if let Some(dir) = st.create_dir_on_stop.take() {
+                let _ = fs::create_dir_all(dir);
             }
             if st.fail_stop_after_exit {
                 st.daemon_down = true;
@@ -1944,7 +1948,7 @@ mod tests {
         cancelled_jobs: Vec<String>,
         commands_called: Vec<String>,
         inspect_calls: usize,
-        fail_inspect_after: Option<usize>,
+        fail_inspect_once: Option<usize>,
     }
 
     struct MockSystemd {
@@ -1970,9 +1974,7 @@ mod tests {
             let mut st = self.state.lock().expect("lock");
             st.commands_called.push(format!("show {unit}"));
             st.inspect_calls += 1;
-            if let Some(limit) = st.fail_inspect_after
-                && st.inspect_calls > limit
-            {
+            if st.fail_inspect_once == Some(st.inspect_calls) {
                 bail!("simulated systemd inspect failure");
             }
             st.unit_info
@@ -2173,7 +2175,7 @@ mod tests {
                 cancelled_jobs: vec![],
                 commands_called: vec![],
                 inspect_calls: 0,
-                fail_inspect_after: None,
+                fail_inspect_once: None,
             }),
             on_start_daemon: Some(Arc::clone(&daemon)),
         };
@@ -2237,7 +2239,7 @@ mod tests {
                 cancelled_jobs: vec![],
                 commands_called: vec![],
                 inspect_calls: 0,
-                fail_inspect_after: None,
+                fail_inspect_once: None,
             }),
             on_start_daemon: None,
         };
@@ -2524,7 +2526,7 @@ mod tests {
                     control_group: "/system.slice/cccc.service".to_owned(),
                 }),
                 caller_in_unit: false,
-                fail_inspect_after: Some(1),
+                fail_inspect_once: Some(2),
                 ..Default::default()
             }),
             on_start_daemon: Some(Arc::clone(&daemon)),
@@ -2533,7 +2535,8 @@ mod tests {
         let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
         let engine = UpgradeEngine::new(paths, &fetcher, daemon.as_ref(), &systemd)
             .with_ready_timeout(Duration::from_secs(2));
-        let _ = engine.run(&base_request(UpgradeMode::Apply, None));
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_OK);
         assert_eq!(
             systemd.state.lock().expect("lock").started_units,
             vec!["cccc.service"]
@@ -2934,9 +2937,12 @@ mod tests {
         // 2. Failed rollback latch write escalates EXIT_ROLLED_BACK -> EXIT_FAIL.
         fs::write(&exe_path, b"cccc-binary-0.4.78").expect("rewrite old");
         let p_latch = UpgradePaths::from_root(temp.path().join("u-latch"));
-        fs::create_dir_all(&p_latch.rollback_latch_file).expect("dir obstacle");
         let d_latch = MockDaemon::new(exe_path.clone(), 9100, "0.4.78", vec!["agent-a"]);
-        d_latch.state.lock().expect("lock").post_swap_pid = Some(9100);
+        {
+            let mut st = d_latch.state.lock().expect("lock");
+            st.post_swap_pid = Some(9100);
+            st.create_dir_on_stop = Some(p_latch.rollback_latch_file.clone());
+        }
         let systemd_none = MockSystemd::none();
         let e_latch = UpgradeEngine::new(p_latch, &fetcher, &d_latch, &systemd_none)
             .with_ready_timeout(Duration::from_secs(2));
@@ -2947,12 +2953,12 @@ mod tests {
         // 3. Failed recovery hold write is surfaced in outcome.message.
         fs::write(&exe_path, b"cccc-binary-0.4.78").expect("rewrite old");
         let p_hold = UpgradePaths::from_root(temp.path().join("u-hold"));
-        fs::create_dir_all(&p_hold.recovery_hold_file).expect("dir obstacle");
         let d_hold = MockDaemon::new(exe_path.clone(), 9200, "0.4.78", vec!["agent-a"]);
         {
             let mut st = d_hold.state.lock().expect("lock");
             st.post_swap_pid = Some(9200);
             st.fail_restore_version = true;
+            st.create_dir_on_stop = Some(p_hold.recovery_hold_file.clone());
         }
         let systemd_none = MockSystemd::none();
         let e_hold = UpgradeEngine::new(p_hold, &fetcher, &d_hold, &systemd_none)

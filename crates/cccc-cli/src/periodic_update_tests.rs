@@ -631,7 +631,7 @@ mod auto_upgrade_tick_tests {
         dl.extend(pinned_dl);
 
         let fetcher = FakeFetcher::new(vec![rc_rel, stable_rel, pinned_rel], dl);
-        let daemon = FakeDaemon::new(exe, "0.4.78", "0.4.80-rc.1");
+        let daemon = FakeDaemon::new(exe, "0.4.76", "0.4.80-rc.1");
 
         // Channel "rc" picks the prerelease v0.4.80-rc.1.
         let rc_settings = AutoUpgradeSettings {
