@@ -305,7 +305,7 @@ async fn stop_without_daemon(
 /// old pid legitimately answering, while an accepted one may still be exiting
 /// — upgrade recovery uses the flag to tell those apart.
 #[derive(Debug)]
-pub(crate) struct StopFailure {
+pub struct StopFailure {
     pub(crate) delivered: bool,
     pub(crate) detail: String,
 }
