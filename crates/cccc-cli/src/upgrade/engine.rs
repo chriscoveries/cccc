@@ -128,16 +128,38 @@ impl LiveDaemonOps {
     fn resolve_daemon_exe(pid: u32) -> Result<PathBuf> {
         #[cfg(target_os = "linux")]
         {
-            if let Ok(path) = fs::read_link(format!("/proc/{pid}/exe")) {
-                let raw = path.to_string_lossy();
-                if let Some(stripped) = raw.strip_suffix(" (deleted)") {
-                    return Ok(PathBuf::from(stripped));
-                }
-                return Ok(path);
+            let proc_exe = format!("/proc/{pid}/exe");
+            let path = fs::read_link(&proc_exe)
+                .with_context(|| format!("failed to read symlink {proc_exe}"))?;
+            let raw = path.to_string_lossy();
+            if let Some(stripped) = raw.strip_suffix(" (deleted)") {
+                return Ok(PathBuf::from(stripped));
             }
+            return Ok(path);
         }
-        let _ = pid;
-        std::env::current_exe().context("failed to resolve current cccc executable path")
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            std::env::current_exe().context("failed to resolve current cccc executable path")
+        }
+    }
+
+    fn hash_running_daemon_exe(pid: u32, fallback_path: &Path) -> Result<String> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = fallback_path;
+            let proc_exe = PathBuf::from(format!("/proc/{pid}/exe"));
+            sha256_file(&proc_exe).with_context(|| {
+                format!("failed to hash running daemon image {}", proc_exe.display())
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            sha256_file(fallback_path).with_context(|| {
+                format!("failed to hash daemon binary {}", fallback_path.display())
+            })
+        }
     }
 
     async fn list_running_identities_async(client: &DaemonClient) -> Result<Vec<AgentIdentity>> {
@@ -245,8 +267,7 @@ impl DaemonOps for LiveDaemonOps {
                 .ok_or_else(|| anyhow::anyhow!("daemon ping did not return version"))?
                 .to_owned();
             let exe_path = Self::resolve_daemon_exe(pid)?;
-            let binary_sha256 = sha256_file(&exe_path)
-                .with_context(|| format!("failed to hash daemon binary {}", exe_path.display()))?;
+            let binary_sha256 = Self::hash_running_daemon_exe(pid, &exe_path)?;
             let running_identities = Self::list_running_identities_async(&client).await?;
             let running_agents = running_identities.iter().map(agent_label).collect();
             Ok(DaemonSnapshot {
@@ -955,7 +976,7 @@ impl<'a> UpgradeEngine<'a> {
         }
 
         // 10. Post-swap health check.
-        let health = self.verify_post_swap_health(&pre, &verified.version, systemd_unit.as_deref());
+        let health = self.verify_post_swap_health(&pre, &verified.version, &expected_bin_sha, systemd_unit.as_deref());
         match health {
             Ok(post) => {
                 let outcome = UpgradeOutcome {
@@ -1031,6 +1052,7 @@ impl<'a> UpgradeEngine<'a> {
         &self,
         pre: &DaemonSnapshot,
         target_version: &str,
+        expected_bin_sha: &str,
         systemd_unit: Option<&str>,
     ) -> Result<DaemonSnapshot> {
         let post = self.daemon.wait_for_ready(pre.pid, self.ready_timeout)?;
@@ -1044,6 +1066,18 @@ impl<'a> UpgradeEngine<'a> {
             bail!(
                 "post-swap health check failed: expected version {target_version}, got {}",
                 post.version
+            );
+        }
+        if post.binary_sha256 != expected_bin_sha {
+            bail!(
+                "post-swap health check failed: live daemon binary sha256 mismatch: expected {expected_bin_sha}, got {}",
+                post.binary_sha256
+            );
+        }
+        let disk_sha = sha256_file(&pre.exe_path)?;
+        if disk_sha != expected_bin_sha {
+            bail!(
+                "post-swap health check failed: on-disk binary sha256 mismatch: expected {expected_bin_sha}, got {disk_sha}"
             );
         }
         let missing = missing_identities(&pre.running_identities, &post.running_identities);
@@ -1060,6 +1094,19 @@ impl<'a> UpgradeEngine<'a> {
                 bail!(
                     "post-swap health check failed: systemd unit {unit} reported NRestarts={}",
                     post_unit.n_restarts
+                );
+            }
+            if post_unit.active_state != "active" {
+                bail!(
+                    "post-swap health check failed: systemd unit {unit} ActiveState={}",
+                    post_unit.active_state
+                );
+            }
+            if post_unit.main_pid != post.pid {
+                bail!(
+                    "post-swap health check failed: systemd unit {unit} MainPID={} does not match live daemon pid {}",
+                    post_unit.main_pid,
+                    post.pid
                 );
             }
         }
@@ -1080,31 +1127,66 @@ impl<'a> UpgradeEngine<'a> {
     ) -> UpgradeOutcome {
         let cancelled = self.cancel_systemd_jobs(systemd_unit.as_deref());
 
-        // Best-effort keep-agents stop of the unhealthy daemon before restoring the binary.
+        let mut stop_err: Option<anyhow::Error> = None;
+        let mut failed_pid = pre.pid;
         if let Ok(current) = self.daemon.snapshot() {
-            let _ = self.daemon.stop_preserving_agents(current.pid);
+            failed_pid = current.pid;
+            if let Err(err) = self.daemon.stop_preserving_agents(current.pid) {
+                stop_err = Some(err);
+            }
         }
 
-        let restore_result = restore_binary_atomic(backup_path, &pre.exe_path, &pre.binary_sha256)
-            .and_then(|()| self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref()))
-            .and_then(|()| {
-                let restored = self.daemon.wait_for_ready(0, self.ready_timeout)?;
-                let disk_sha = sha256_file(&pre.exe_path)?;
-                if disk_sha != pre.binary_sha256 {
-                    bail!(
-                        "restored binary digest mismatch: expected {}, got {disk_sha}",
-                        pre.binary_sha256
-                    );
-                }
-                if restored.version != pre.version {
-                    bail!(
-                        "restored daemon version mismatch: expected {}, got {}",
-                        pre.version,
-                        restored.version
-                    );
-                }
-                Ok(restored)
-            });
+        let restore_result = match stop_err {
+            Some(err) => Err(anyhow::anyhow!(
+                "failed to stop unhealthy daemon (pid {failed_pid}) before rollback restore: {err}"
+            )),
+            None => restore_binary_atomic(backup_path, &pre.exe_path, &pre.binary_sha256)
+                .and_then(|()| self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref()))
+                .and_then(|()| {
+                    let restored = self.daemon.wait_for_ready(failed_pid, self.ready_timeout)?;
+                    if restored.pid == failed_pid {
+                        bail!("restored daemon PID did not change from failed pid {failed_pid}");
+                    }
+                    let disk_sha = sha256_file(&pre.exe_path)?;
+                    if disk_sha != pre.binary_sha256 {
+                        bail!(
+                            "restored binary digest mismatch: expected {}, got {disk_sha}",
+                            pre.binary_sha256
+                        );
+                    }
+                    if restored.binary_sha256 != pre.binary_sha256 {
+                        bail!(
+                            "restored live daemon binary sha256 mismatch: expected {}, got {}",
+                            pre.binary_sha256,
+                            restored.binary_sha256
+                        );
+                    }
+                    if restored.version != pre.version {
+                        bail!(
+                            "restored daemon version mismatch: expected {}, got {}",
+                            pre.version,
+                            restored.version
+                        );
+                    }
+                    if let Some(unit) = systemd_unit.as_deref() {
+                        let post_unit = self.systemd.inspect_unit(unit)?;
+                        if post_unit.active_state != "active" {
+                            bail!(
+                                "restored systemd unit {unit} ActiveState={}",
+                                post_unit.active_state
+                            );
+                        }
+                        if post_unit.main_pid != restored.pid {
+                            bail!(
+                                "restored systemd unit {unit} MainPID={} does not match live daemon pid {}",
+                                post_unit.main_pid,
+                                restored.pid
+                            );
+                        }
+                    }
+                    Ok(restored)
+                }),
+        };
 
         let now = Utc::now().to_rfc3339();
         match restore_result {
@@ -1525,6 +1607,9 @@ mod tests {
         invalid_report_mode: bool,
         fail_start: bool,
         daemon_down: bool,
+        fail_rollback_stop: bool,
+        post_swap_sha256: Option<String>,
+        keep_pid_on_rollback: bool,
         fail_restore_version: bool,
         swapped_once: bool,
         bytes_on_disk_at_stop: Vec<Vec<u8>>,
@@ -1566,7 +1651,13 @@ mod tests {
             if st.daemon_down {
                 bail!("daemon is not running");
             }
-            let sha = sha256_file(&st.exe_path)?;
+            let sha = if st.swapped_once {
+                st.post_swap_sha256
+                    .clone()
+                    .unwrap_or(sha256_file(&st.exe_path)?)
+            } else {
+                sha256_file(&st.exe_path)?
+            };
             Ok(DaemonSnapshot {
                 pid: st.pid,
                 exe_path: st.exe_path.clone(),
@@ -1587,7 +1678,7 @@ mod tests {
                 st.daemon_down = true;
                 bail!("simulated lost stop confirmation after exit");
             }
-            if st.fail_stop {
+            if st.fail_stop || (st.fail_rollback_stop && st.swapped_once) {
                 bail!("simulated keep-agents stop failure");
             }
             if st.invalid_report_mode {
@@ -1644,7 +1735,10 @@ mod tests {
                 }
             } else {
                 // Rollback restart
-                st.pid += 100;
+                st.post_swap_sha256 = None;
+                if !st.keep_pid_on_rollback {
+                    st.pid += 100;
+                }
                 if st.fail_restore_version {
                     st.version = "0.0.0-broken".to_owned();
                 } else if disk.contains("0.4.78") {
@@ -1741,6 +1835,10 @@ mod tests {
             if let Some(daemon) = &self.on_start_daemon {
                 let exe = daemon.state.lock().expect("lock").exe_path.clone();
                 daemon.start_daemon(&exe)?;
+                let new_pid = daemon.state.lock().expect("lock").pid;
+                if let Some(info) = self.state.lock().expect("lock").unit_info.as_mut() {
+                    info.main_pid = new_pid;
+                }
             }
             Ok(())
         }
@@ -2378,5 +2476,71 @@ mod tests {
         assert_eq!(outcome.exit_code, EXIT_ROLLED_BACK);
         assert_eq!(outcome.status, "rolled_back");
         assert!(outcome.message.contains("identity changed"));
+    }
+
+    #[test]
+    fn rollback_triggers_on_live_binary_sha_mismatch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("cccc");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        let daemon = MockDaemon::new(exe_path.clone(), 5600, "0.4.78", vec!["agent-a"]);
+        daemon.state.lock().expect("lock").post_swap_sha256 = Some("0".repeat(64));
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &MockSystemd::none())
+            .with_ready_timeout(Duration::from_secs(2));
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_ROLLED_BACK);
+        assert_eq!(outcome.status, "rolled_back");
+        assert!(outcome.message.contains("live daemon binary sha256 mismatch"));
+    }
+
+    #[test]
+    fn recovery_hold_written_when_rollback_stop_fails_or_pid_stays_stale() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("cccc");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        let daemon = MockDaemon::new(exe_path.clone(), 5700, "0.4.78", vec!["agent-a"]);
+        {
+            let mut st = daemon.state.lock().expect("lock");
+            st.post_swap_sha256 = Some("1".repeat(64));
+            st.fail_rollback_stop = true;
+        }
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade-1"));
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &MockSystemd::none())
+            .with_ready_timeout(Duration::from_secs(2));
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_FAIL);
+        assert!(outcome.message.contains("failed to stop unhealthy daemon"));
+        assert!(read_recovery_hold(&paths).expect("read").is_some());
+
+        let daemon2 = MockDaemon::new(exe_path.clone(), 5800, "0.4.78", vec!["agent-a"]);
+        {
+            let mut st = daemon2.state.lock().expect("lock");
+            st.post_swap_sha256 = Some("2".repeat(64));
+            st.keep_pid_on_rollback = true;
+        }
+        let paths2 = UpgradePaths::from_root(temp.path().join("upgrade-2"));
+        let engine2 = UpgradeEngine::new(paths2.clone(), &fetcher, &daemon2, &MockSystemd::none())
+            .with_ready_timeout(Duration::from_secs(2));
+        let outcome2 = engine2.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome2.exit_code, EXIT_FAIL);
+        assert!(outcome2.message.contains("PID did not change from failed pid"));
+        assert!(read_recovery_hold(&paths2).expect("read").is_some());
     }
 }
