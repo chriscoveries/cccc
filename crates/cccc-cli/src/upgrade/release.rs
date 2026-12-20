@@ -91,6 +91,23 @@ impl ReleaseFetcher for HttpReleaseFetcher {
     }
 }
 
+/// Orders a live version against a candidate release version. Both sides
+/// must parse as semver (a single leading `v`/`V` is tolerated); returns
+/// `candidate.cmp(live)` so `Less` means the candidate is a downgrade.
+pub fn compare_versions(live_version: &str, candidate_version: &str) -> Result<std::cmp::Ordering> {
+    let parse = |raw: &str, label: &str| -> Result<semver::Version> {
+        let trimmed = raw
+            .trim()
+            .strip_prefix('v')
+            .or_else(|| raw.trim().strip_prefix('V'))
+            .unwrap_or(raw.trim());
+        semver::Version::parse(trimmed).with_context(|| format!("invalid {label} semver `{raw}`"))
+    };
+    let live = parse(live_version, "live")?;
+    let candidate = parse(candidate_version, "target")?;
+    Ok(candidate.cmp(&live))
+}
+
 /// Resolves the newest matching release and expected platform asset name
 /// without downloading the binary archive.
 pub fn check_release(

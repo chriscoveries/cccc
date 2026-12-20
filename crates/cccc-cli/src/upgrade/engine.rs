@@ -20,7 +20,9 @@ use serde_json::{Value, json};
 
 use crate::commands::common::call;
 use crate::daemon_lifecycle::{self, Receipt, StopFailure, StopIntent};
-use crate::upgrade::release::{ReleaseFetcher, check_release, fetch_and_verify_release};
+use crate::upgrade::release::{
+    ReleaseFetcher, check_release, compare_versions, fetch_and_verify_release,
+};
 use crate::upgrade::systemd::{
     DetachedUnitSpec, SystemdControl, SystemdUnitInfo, cancel_queued_stop_or_restart_jobs,
 };
@@ -451,38 +453,78 @@ impl<'a> UpgradeEngine<'a> {
             &req.os,
             &req.arch,
         ) {
-            Ok(candidate) => {
-                let up_to_date = candidate.version == from_version;
-                let status = if up_to_date {
-                    "up_to_date"
-                } else {
-                    "available"
-                };
-                let message = if up_to_date {
-                    format!("cccc is already up to date ({from_version})")
-                } else {
-                    format!(
-                        "upgrade available: {from_version} -> {} (asset {})",
-                        candidate.version, candidate.asset_name
-                    )
-                };
-                UpgradeOutcome {
-                    exit_code: EXIT_OK,
+            Ok(candidate) => match compare_versions(&from_version, &candidate.version) {
+                // A channel or pin that resolves older than the live daemon
+                // is a downgrade apply would refuse — say so instead of
+                // reporting it as an available upgrade.
+                Ok(std::cmp::Ordering::Less) => UpgradeOutcome {
+                    exit_code: EXIT_FAIL,
                     attempt_id: attempt_id.to_owned(),
                     mode: req.mode.as_str().to_owned(),
-                    status: status.to_owned(),
-                    from_version,
-                    target_version: Some(candidate.version),
-                    asset_name: Some(candidate.asset_name),
+                    status: "failed".to_owned(),
+                    from_version: from_version.clone(),
+                    target_version: Some(candidate.version.clone()),
+                    asset_name: Some(candidate.asset_name.clone()),
                     asset_sha256: None,
                     pre_pid,
                     post_pid: None,
-                    preserved_agents: pre.running_agents.clone(),
-                    systemd_unit: self.systemd.detect_unit(pre.pid),
+                    preserved_agents: Vec::new(),
+                    systemd_unit: None,
                     cancelled_jobs: Vec::new(),
-                    message,
+                    message: format!(
+                        "refusing downgrade: target version {} is older than live version {from_version}",
+                        candidate.version
+                    ),
+                },
+                Ok(ordering) => {
+                    let up_to_date = ordering == std::cmp::Ordering::Equal;
+                    let status = if up_to_date {
+                        "up_to_date"
+                    } else {
+                        "available"
+                    };
+                    let message = if up_to_date {
+                        format!("cccc is already up to date ({from_version})")
+                    } else {
+                        format!(
+                            "upgrade available: {from_version} -> {} (asset {})",
+                            candidate.version, candidate.asset_name
+                        )
+                    };
+                    UpgradeOutcome {
+                        exit_code: EXIT_OK,
+                        attempt_id: attempt_id.to_owned(),
+                        mode: req.mode.as_str().to_owned(),
+                        status: status.to_owned(),
+                        from_version,
+                        target_version: Some(candidate.version.clone()),
+                        asset_name: Some(candidate.asset_name.clone()),
+                        asset_sha256: None,
+                        pre_pid,
+                        post_pid: None,
+                        preserved_agents: pre.running_agents.clone(),
+                        systemd_unit: self.systemd.detect_unit(pre.pid),
+                        cancelled_jobs: Vec::new(),
+                        message,
+                    }
                 }
-            }
+                Err(err) => UpgradeOutcome {
+                    exit_code: EXIT_FAIL,
+                    attempt_id: attempt_id.to_owned(),
+                    mode: req.mode.as_str().to_owned(),
+                    status: "failed".to_owned(),
+                    from_version,
+                    target_version: Some(candidate.version.clone()),
+                    asset_name: Some(candidate.asset_name.clone()),
+                    asset_sha256: None,
+                    pre_pid,
+                    post_pid: None,
+                    preserved_agents: Vec::new(),
+                    systemd_unit: None,
+                    cancelled_jobs: Vec::new(),
+                    message: format!("failed to compare versions: {err}"),
+                },
+            },
             Err(err) => UpgradeOutcome {
                 exit_code: EXIT_FAIL,
                 attempt_id: attempt_id.to_owned(),
@@ -3116,6 +3158,47 @@ mod tests {
         assert_eq!(outcome.exit_code, EXIT_FAIL);
         assert_eq!(outcome.status, "failed");
         assert!(outcome.message.contains("platform asset"));
+    }
+
+    #[test]
+    fn check_refuses_downgrade_and_fails_closed_on_unordered_versions() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.79").expect("write current");
+
+        // The channel's newest release is OLDER than the live daemon: check
+        // must refuse the downgrade exactly like apply would, not report an
+        // upgrade as available.
+        let old_bytes = b"cccc-binary-0.4.78";
+        let asset_name = "cccc-v0.4.78-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(old_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.78");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        let daemon = MockDaemon::new(exe_path.clone(), 8000, "0.4.79", vec![]);
+        let systemd = MockSystemd::none();
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &systemd);
+
+        let outcome = engine.run(&base_request(UpgradeMode::Check, None));
+        assert_eq!(outcome.exit_code, EXIT_FAIL);
+        assert_eq!(outcome.status, "failed");
+        assert!(outcome.message.contains("refusing downgrade"));
+
+        // A live version that cannot be ordered against the target fails
+        // closed rather than guessing at availability.
+        let daemon_bad = MockDaemon::new(exe_path, 8001, "not-a-version", vec![]);
+        let engine_bad = UpgradeEngine::new(
+            UpgradePaths::from_root(temp.path().join("u2")),
+            &fetcher,
+            &daemon_bad,
+            &systemd,
+        );
+        let outcome_bad = engine_bad.run(&base_request(UpgradeMode::Check, None));
+        assert_eq!(outcome_bad.exit_code, EXIT_FAIL);
+        assert!(outcome_bad.message.contains("failed to compare versions"));
     }
 
     struct RollbackCase<'a> {
