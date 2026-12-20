@@ -304,6 +304,7 @@ impl QuietReport {
             "group_id": group.group_id,
             "state": group.state,
             "running": group.running,
+            "intake_hold": group.intake_hold,
             "quiet": quiet,
             "busy_sources": self.busy_sources(),
             "unknown_sources": unknown_sources,
@@ -1001,5 +1002,43 @@ mod tests {
         assert!(!is_unresolved_web_model_status("submitted"));
         assert!(!is_unresolved_web_model_status("resolved"));
         assert!(!is_unresolved_web_model_status(""));
+    }
+
+    #[test]
+    fn intake_hold_is_reported_without_changing_quiet_state() {
+        let report = all_quiet_report();
+        let open_group: GroupDoc = serde_json::from_value(json!({
+            "v": 1,
+            "group_id": "g_test",
+            "title": "test",
+            "created_at": "2026-12-20T00:00:00Z",
+            "updated_at": "2026-12-20T00:00:00Z",
+        }))
+        .expect("open group");
+        let open_json = report.to_json(&open_group);
+        assert_eq!(open_json.get("intake_hold"), Some(&Value::Null));
+        assert_eq!(open_json.get("quiet"), Some(&json!(true)));
+        assert_eq!(open_json.get("busy_sources"), Some(&json!([])));
+        assert_eq!(open_json.get("unknown_sources"), Some(&json!([])));
+
+        let hold = json!({
+            "closed_by": "user",
+            "closed_at": "2026-12-20T01:00:00Z",
+            "reason": "maintenance",
+        });
+        let held_group: GroupDoc = serde_json::from_value(json!({
+            "v": 1,
+            "group_id": "g_test",
+            "title": "test",
+            "created_at": "2026-12-20T00:00:00Z",
+            "updated_at": "2026-12-20T01:00:00Z",
+            "intake_hold": hold,
+        }))
+        .expect("held group");
+        let held_json = report.to_json(&held_group);
+        assert_eq!(held_json.get("intake_hold"), Some(&hold));
+        assert_eq!(held_json.get("quiet"), Some(&json!(true)));
+        assert_eq!(held_json.get("busy_sources"), Some(&json!([])));
+        assert_eq!(held_json.get("unknown_sources"), Some(&json!([])));
     }
 }
