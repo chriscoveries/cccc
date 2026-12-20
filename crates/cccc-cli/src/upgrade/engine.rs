@@ -104,10 +104,7 @@ pub struct DaemonSnapshot {
 
 pub trait DaemonOps: Send + Sync {
     fn snapshot(&self) -> Result<DaemonSnapshot>;
-    fn stop_preserving_agents(
-        &self,
-        expected_pid: u32,
-    ) -> Result<ShutdownReport, StopFailure>;
+    fn stop_preserving_agents(&self, expected_pid: u32) -> Result<ShutdownReport, StopFailure>;
     fn start_daemon(&self, exe_path: &Path) -> Result<()>;
     fn wait_for_ready(&self, previous_pid: u32, timeout: Duration) -> Result<DaemonSnapshot>;
     fn broadcast_notice(&self, kind: &str, title: &str, message: &str) -> Result<()>;
@@ -255,10 +252,7 @@ impl DaemonOps for LiveDaemonOps {
         })
     }
 
-    fn stop_preserving_agents(
-        &self,
-        expected_pid: u32,
-    ) -> Result<ShutdownReport, StopFailure> {
+    fn stop_preserving_agents(&self, expected_pid: u32) -> Result<ShutdownReport, StopFailure> {
         let client = self.client();
         let home = self.home.clone();
         self.handle.block_on(async {
@@ -711,6 +705,37 @@ impl<'a> UpgradeEngine<'a> {
             );
         }
 
+        // Supported unit shape: the unit's MainPID must be the daemon
+        // itself. A supervising ExecStart that spawns the daemon leaves
+        // MainPID on the supervisor — the stop/swap/restart flow cannot
+        // manage that shape, so hold before touching anything instead of
+        // discovering it after the swap and rolling back.
+        if let Some(info) = unit_info.as_ref()
+            && info.main_pid != 0
+            && info.main_pid != pre.pid
+        {
+            return UpgradeOutcome {
+                exit_code: EXIT_DEFERRED_OR_HELD,
+                attempt_id: attempt_id.to_owned(),
+                mode: req.mode.as_str().to_owned(),
+                status: "held".to_owned(),
+                from_version: pre.version.clone(),
+                target_version: None,
+                asset_name: None,
+                asset_sha256: None,
+                pre_pid: Some(pre.pid),
+                post_pid: None,
+                preserved_agents: pre.running_agents.clone(),
+                systemd_unit,
+                cancelled_jobs: Vec::new(),
+                message: format!(
+                    "systemd unit {} MainPID {} is not the daemon pid {}; unsupported unit shape",
+                    info.unit, info.main_pid, pre.pid
+                ),
+            };
+        }
+        let pre_n_restarts = unit_info.as_ref().map(|info| info.n_restarts);
+
         // 5. Fetch & verify release BEFORE touching disk.
         let verified = match fetch_and_verify_release(
             self.fetcher,
@@ -766,11 +791,22 @@ impl<'a> UpgradeEngine<'a> {
 
         // Refuse any target below the live version: a stale pin or an
         // older published build must never replace a newer running daemon.
+        // When either version cannot be parsed the ordering is unknown —
+        // refuse rather than guess.
         let live_ver = semver::Version::parse(pre.version.trim_start_matches('v'));
         let target_ver = semver::Version::parse(verified.version.trim_start_matches('v'));
-        if let (Ok(live), Ok(target)) = (&live_ver, &target_ver)
-            && target < live
-        {
+        let refuse_reason = match (&live_ver, &target_ver) {
+            (Ok(live), Ok(target)) if target < live => Some(format!(
+                "refusing downgrade: live {} is newer than target {}",
+                pre.version, verified.version
+            )),
+            (Ok(_), Ok(_)) => None,
+            _ => Some(format!(
+                "refusing upgrade: cannot order live version {} against target {}",
+                pre.version, verified.version
+            )),
+        };
+        if let Some(reason) = refuse_reason {
             let mut outcome = UpgradeOutcome {
                 exit_code: EXIT_FAIL,
                 attempt_id: attempt_id.to_owned(),
@@ -785,10 +821,7 @@ impl<'a> UpgradeEngine<'a> {
                 preserved_agents: pre.running_agents.clone(),
                 systemd_unit,
                 cancelled_jobs: Vec::new(),
-                message: format!(
-                    "refusing downgrade: live {} is newer than target {}",
-                    pre.version, verified.version
-                ),
+                message: reason,
             };
             self.persist_record(&mut outcome);
             return outcome;
@@ -943,6 +976,7 @@ impl<'a> UpgradeEngine<'a> {
             &verified.version,
             sha256_hex(&verified.binary_bytes).as_str(),
             systemd_unit.as_deref(),
+            pre_n_restarts,
         );
         match health {
             Ok(post) => {
@@ -1079,10 +1113,13 @@ impl<'a> UpgradeEngine<'a> {
             argv,
         };
         let spawn_result = self.systemd.run_detached_unit(&spec);
-        if let Some(outcome) = fs::read_to_string(&outcome_path)
+        // `systemd-run --wait` returns only after the unit finished, so the
+        // outcome file is complete (or absent) here; consume it either way.
+        let recorded = fs::read_to_string(&outcome_path)
             .ok()
-            .and_then(|text| serde_json::from_str::<UpgradeOutcome>(&text).ok())
-        {
+            .and_then(|text| serde_json::from_str::<UpgradeOutcome>(&text).ok());
+        let _ = fs::remove_file(&outcome_path);
+        if let Some(outcome) = recorded {
             return outcome;
         }
         match spawn_result {
@@ -1219,6 +1256,7 @@ impl<'a> UpgradeEngine<'a> {
         target_version: &str,
         expected_binary_sha256: &str,
         systemd_unit: Option<&str>,
+        pre_n_restarts: Option<u32>,
     ) -> Result<DaemonSnapshot> {
         let post = self.daemon.wait_for_ready(pre.pid, self.ready_timeout)?;
         if post.pid == pre.pid {
@@ -1256,10 +1294,24 @@ impl<'a> UpgradeEngine<'a> {
         }
         if let Some(unit) = systemd_unit {
             let post_unit = self.systemd.inspect_unit(unit)?;
-            if post_unit.n_restarts != 0 {
+            // NRestarts counts automatic restarts and is cumulative for the
+            // unit's lifetime, so an absolute zero check fails on any unit
+            // that has ever restarted — and on Restart=always units the
+            // daemon's own exit legitimately produces one auto-restart.
+            // Compare against the pre-swap baseline instead: more than one
+            // additional restart inside the window means the unit is
+            // flapping. Without a baseline, keep the strict zero check.
+            let restarts_ok = match pre_n_restarts {
+                Some(pre_restarts) => post_unit.n_restarts <= pre_restarts.saturating_add(1),
+                None => post_unit.n_restarts == 0,
+            };
+            if !restarts_ok {
                 bail!(
-                    "post-swap health check failed: systemd unit {unit} reported NRestarts={}",
-                    post_unit.n_restarts
+                    "post-swap health check failed: systemd unit {unit} NRestarts={} (pre-swap {})",
+                    post_unit.n_restarts,
+                    pre_n_restarts
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "unknown".to_owned())
                 );
             }
             if post_unit.main_pid != 0 && post_unit.main_pid != post.pid {
@@ -1819,10 +1871,7 @@ mod tests {
             })
         }
 
-        fn stop_preserving_agents(
-            &self,
-            expected_pid: u32,
-        ) -> Result<ShutdownReport, StopFailure> {
+        fn stop_preserving_agents(&self, expected_pid: u32) -> Result<ShutdownReport, StopFailure> {
             let mut st = self.state.lock().expect("lock");
             st.stop_calls.push(expected_pid);
             if st.fail_stop {
@@ -2783,7 +2832,7 @@ mod tests {
             agent_keys: vec![],
         };
         let err = engine
-            .verify_post_swap_health(&pre, "0.4.79", &expected_sha, Some("cccc.service"))
+            .verify_post_swap_health(&pre, "0.4.79", &expected_sha, Some("cccc.service"), Some(0))
             .expect_err("MainPID mismatch must fail health");
         assert!(err.to_string().contains("MainPID"));
     }
@@ -2819,6 +2868,80 @@ mod tests {
             b"cccc-binary-0.4.80"
         );
         assert!(daemon.state.lock().expect("lock").stop_calls.is_empty());
+    }
+
+    #[test]
+    fn apply_refuses_when_versions_cannot_be_ordered() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-dev").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        // A live version that does not parse as semver cannot be ordered
+        // against the target — the downgrade check must fail closed.
+        let daemon = MockDaemon::new(exe_path.clone(), 6100, "not-a-version", vec![]);
+        let systemd = MockSystemd::none();
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &systemd)
+            .with_ready_timeout(Duration::from_secs(2));
+
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_FAIL);
+        assert_eq!(outcome.status, "failed");
+        assert!(outcome.message.contains("cannot order"));
+        assert_eq!(fs::read(&exe_path).expect("read exe"), b"cccc-binary-dev");
+        assert!(daemon.state.lock().expect("lock").stop_calls.is_empty());
+    }
+
+    #[test]
+    fn apply_holds_on_supervisor_unit_shape() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        // ExecStart supervises and spawns the daemon: MainPID is the
+        // supervisor, not the daemon. The stop/swap/restart flow cannot
+        // manage that shape — hold before touching anything.
+        let daemon = MockDaemon::new(exe_path.clone(), 3000, "0.4.78", vec!["agent-a"]);
+        let systemd = MockSystemd {
+            state: Mutex::new(MockSystemdState {
+                unit: Some("cccc.service".to_owned()),
+                unit_info: Some(SystemdUnitInfo {
+                    main_pid: 9999,
+                    ..cccc_unit_info("active", "control-group")
+                }),
+                ..Default::default()
+            }),
+            on_start_daemon: None,
+        };
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &systemd)
+            .with_ready_timeout(Duration::from_secs(2));
+
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_DEFERRED_OR_HELD);
+        assert_eq!(outcome.status, "held");
+        assert!(outcome.message.contains("unsupported unit shape"));
+        assert!(daemon.state.lock().expect("lock").stop_calls.is_empty());
+        assert_eq!(
+            fs::read(&exe_path).expect("read exe"),
+            b"cccc-binary-0.4.78"
+        );
     }
 
     #[test]
