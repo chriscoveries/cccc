@@ -1859,7 +1859,7 @@ mod tests {
                 return Ok(ShutdownReport::new(
                     expected_pid,
                     "req-invalid-mode".to_owned(),
-                    ShutdownMode::StopAll,
+                    ShutdownMode::Stop,
                 ));
             }
             let mut report = ShutdownReport::new(
@@ -2556,7 +2556,8 @@ mod tests {
         let daemon = MockDaemon::new(exe_path.clone(), 4100, "0.4.78", vec!["agent-a"]);
         daemon.state.lock().expect("lock").fail_stop_after_exit = true;
         let paths = UpgradePaths::from_root(temp.path().join("upgrade-1"));
-        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &MockSystemd::none());
+        let systemd_none = MockSystemd::none();
+        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &systemd_none);
         let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(outcome.exit_code, EXIT_FAIL);
         assert_eq!(
@@ -2572,7 +2573,8 @@ mod tests {
             st.fail_start = true;
         }
         let paths2 = UpgradePaths::from_root(temp.path().join("upgrade-2"));
-        let engine2 = UpgradeEngine::new(paths2.clone(), &fetcher, &daemon2, &MockSystemd::none());
+        let systemd_none = MockSystemd::none();
+        let engine2 = UpgradeEngine::new(paths2.clone(), &fetcher, &daemon2, &systemd_none);
         let outcome2 = engine2.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(outcome2.exit_code, EXIT_FAIL);
         assert!(outcome2.message.contains("restart failed"));
@@ -2599,7 +2601,8 @@ mod tests {
             st.fail_start = true;
         }
         let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
-        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &MockSystemd::none());
+        let systemd_none = MockSystemd::none();
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &systemd_none);
         let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(outcome.exit_code, EXIT_FAIL);
         assert!(
@@ -2669,7 +2672,8 @@ mod tests {
             owner_id: None,
         }]);
         let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
-        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &MockSystemd::none())
+        let systemd_none = MockSystemd::none();
+        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &systemd_none)
             .with_ready_timeout(Duration::from_secs(2));
         let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(outcome.exit_code, EXIT_ROLLED_BACK);
@@ -2693,7 +2697,8 @@ mod tests {
         let daemon = MockDaemon::new(exe_path.clone(), 5600, "0.4.78", vec!["agent-a"]);
         daemon.state.lock().expect("lock").post_swap_sha256 = Some("0".repeat(64));
         let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
-        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &MockSystemd::none())
+        let systemd_none = MockSystemd::none();
+        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &systemd_none)
             .with_ready_timeout(Duration::from_secs(2));
         let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(outcome.exit_code, EXIT_ROLLED_BACK);
@@ -2725,7 +2730,8 @@ mod tests {
             st.fail_rollback_stop = true;
         }
         let paths = UpgradePaths::from_root(temp.path().join("upgrade-1"));
-        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &MockSystemd::none())
+        let systemd_none = MockSystemd::none();
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &systemd_none)
             .with_ready_timeout(Duration::from_secs(2));
         let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(outcome.exit_code, EXIT_FAIL);
@@ -2739,7 +2745,8 @@ mod tests {
             st.keep_pid_on_rollback = true;
         }
         let paths2 = UpgradePaths::from_root(temp.path().join("upgrade-2"));
-        let engine2 = UpgradeEngine::new(paths2.clone(), &fetcher, &daemon2, &MockSystemd::none())
+        let systemd_none = MockSystemd::none();
+        let engine2 = UpgradeEngine::new(paths2.clone(), &fetcher, &daemon2, &systemd_none)
             .with_ready_timeout(Duration::from_secs(2));
         let outcome2 = engine2.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(outcome2.exit_code, EXIT_FAIL);
@@ -2787,7 +2794,8 @@ mod tests {
             new_pid: 7001,
         };
         let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
-        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &MockSystemd::none());
+        let systemd_none = MockSystemd::none();
+        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &systemd_none);
         let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(outcome.exit_code, EXIT_DEFERRED_OR_HELD);
         assert_eq!(outcome.status, "held");
@@ -2849,7 +2857,8 @@ mod tests {
 
         let daemon = MockDaemon::new(exe_path.clone(), 8000, "0.4.80", vec!["agent-a"]);
         let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
-        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &MockSystemd::none());
+        let systemd_none = MockSystemd::none();
+        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &systemd_none);
 
         let chk = engine.run(&base_request(UpgradeMode::Check, Some("v0.4.79")));
         assert_eq!(chk.exit_code, EXIT_FAIL);
@@ -2874,7 +2883,8 @@ mod tests {
         // No reachable daemon -> snapshot fails, must NOT report up_to_date.
         let bad_daemon = MockDaemon::new(missing_exe, 8100, "0.4.79", vec![]);
         let paths = UpgradePaths::from_root(temp.path().join("u1"));
-        let engine = UpgradeEngine::new(paths, &fetcher, &bad_daemon, &MockSystemd::none());
+        let systemd_none = MockSystemd::none();
+        let engine = UpgradeEngine::new(paths, &fetcher, &bad_daemon, &systemd_none);
         let chk = engine.run(&base_request(UpgradeMode::Check, None));
         assert_eq!(chk.exit_code, EXIT_FAIL);
         assert_ne!(chk.status, "up_to_date");
@@ -2887,7 +2897,8 @@ mod tests {
         let mut req = base_request(UpgradeMode::Check, None);
         req.arch = "aarch64".to_owned();
         let paths2 = UpgradePaths::from_root(temp.path().join("u2"));
-        let engine2 = UpgradeEngine::new(paths2, &fetcher, &daemon, &MockSystemd::none());
+        let systemd_none = MockSystemd::none();
+        let engine2 = UpgradeEngine::new(paths2, &fetcher, &daemon, &systemd_none);
         let chk2 = engine2.run(&req);
         assert_eq!(chk2.exit_code, EXIT_FAIL);
         assert!(
@@ -2913,7 +2924,8 @@ mod tests {
         let p_last = UpgradePaths::from_root(temp.path().join("u-last"));
         fs::create_dir_all(&p_last.last_record_file).expect("dir obstacle");
         let d_last = MockDaemon::new(exe_path.clone(), 9000, "0.4.78", vec!["agent-a"]);
-        let e_last = UpgradeEngine::new(p_last, &fetcher, &d_last, &MockSystemd::none())
+        let systemd_none = MockSystemd::none();
+        let e_last = UpgradeEngine::new(p_last, &fetcher, &d_last, &systemd_none)
             .with_ready_timeout(Duration::from_secs(2));
         let o_last = e_last.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(o_last.exit_code, EXIT_FAIL);
@@ -2925,7 +2937,8 @@ mod tests {
         fs::create_dir_all(&p_latch.rollback_latch_file).expect("dir obstacle");
         let d_latch = MockDaemon::new(exe_path.clone(), 9100, "0.4.78", vec!["agent-a"]);
         d_latch.state.lock().expect("lock").post_swap_pid = Some(9100);
-        let e_latch = UpgradeEngine::new(p_latch, &fetcher, &d_latch, &MockSystemd::none())
+        let systemd_none = MockSystemd::none();
+        let e_latch = UpgradeEngine::new(p_latch, &fetcher, &d_latch, &systemd_none)
             .with_ready_timeout(Duration::from_secs(2));
         let o_latch = e_latch.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(o_latch.exit_code, EXIT_FAIL);
@@ -2941,7 +2954,8 @@ mod tests {
             st.post_swap_pid = Some(9200);
             st.fail_restore_version = true;
         }
-        let e_hold = UpgradeEngine::new(p_hold, &fetcher, &d_hold, &MockSystemd::none())
+        let systemd_none = MockSystemd::none();
+        let e_hold = UpgradeEngine::new(p_hold, &fetcher, &d_hold, &systemd_none)
             .with_ready_timeout(Duration::from_secs(2));
         let o_hold = e_hold.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(o_hold.exit_code, EXIT_FAIL);
