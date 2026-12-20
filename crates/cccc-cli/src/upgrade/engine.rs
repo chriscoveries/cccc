@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::commands::common::call;
-use crate::daemon_lifecycle::{self, Receipt, StopIntent};
+use crate::daemon_lifecycle::{self, Receipt, StopFailure, StopIntent};
 use crate::upgrade::release::{ReleaseFetcher, check_release, fetch_and_verify_release};
 use crate::upgrade::systemd::{
     DetachedUnitSpec, SystemdControl, SystemdUnitInfo, cancel_queued_stop_or_restart_jobs,
@@ -104,7 +104,10 @@ pub struct DaemonSnapshot {
 
 pub trait DaemonOps: Send + Sync {
     fn snapshot(&self) -> Result<DaemonSnapshot>;
-    fn stop_preserving_agents(&self, expected_pid: u32) -> Result<ShutdownReport>;
+    fn stop_preserving_agents(
+        &self,
+        expected_pid: u32,
+    ) -> Result<ShutdownReport, StopFailure>;
     fn start_daemon(&self, exe_path: &Path) -> Result<()>;
     fn wait_for_ready(&self, previous_pid: u32, timeout: Duration) -> Result<DaemonSnapshot>;
     fn broadcast_notice(&self, kind: &str, title: &str, message: &str) -> Result<()>;
@@ -252,39 +255,60 @@ impl DaemonOps for LiveDaemonOps {
         })
     }
 
-    fn stop_preserving_agents(&self, expected_pid: u32) -> Result<ShutdownReport> {
+    fn stop_preserving_agents(
+        &self,
+        expected_pid: u32,
+    ) -> Result<ShutdownReport, StopFailure> {
         let client = self.client();
         let home = self.home.clone();
         self.handle.block_on(async {
             let (response, receipt) =
                 daemon_lifecycle::stop_for_user(&client, &home, StopIntent::KeepAgents).await?;
+            // `response.ok` is the delivery signal: an accepted request means
+            // the daemon is exiting and its pid may keep answering for a
+            // moment; a refusal means the old pid legitimately still runs.
+            let delivered = response.ok;
             if !response.ok {
                 let detail = response
                     .error
                     .as_ref()
                     .map(|e| format!("{}: {}", e.code, e.message))
                     .unwrap_or_else(|| "unknown daemon stop error".to_owned());
-                bail!("keep-agents daemon stop failed: {detail}");
+                return Err(StopFailure {
+                    delivered: false,
+                    detail: format!("keep-agents daemon stop failed: {detail}"),
+                });
             }
             match receipt {
                 Receipt::Confirmed(report) => {
                     if report.daemon_pid != expected_pid {
-                        bail!(
-                            "keep-agents receipt daemon_pid mismatch: expected {expected_pid}, got {}",
-                            report.daemon_pid
-                        );
+                        return Err(StopFailure {
+                            delivered,
+                            detail: format!(
+                                "keep-agents receipt daemon_pid mismatch: expected {expected_pid}, got {}",
+                                report.daemon_pid
+                            ),
+                        });
                     }
                     Ok(report)
                 }
-                Receipt::Missing => {
-                    bail!("keep-agents daemon stop did not produce a confirmed shutdown receipt")
-                }
-                Receipt::NotSupported => {
-                    bail!("running daemon does not support confirmed keep-agents shutdown receipts")
-                }
-                Receipt::WithoutDaemon(_) => {
-                    bail!("keep-agents daemon stop unexpectedly observed no running daemon")
-                }
+                Receipt::Missing => Err(StopFailure {
+                    delivered,
+                    detail:
+                        "keep-agents daemon stop did not produce a confirmed shutdown receipt"
+                            .to_owned(),
+                }),
+                Receipt::NotSupported => Err(StopFailure {
+                    delivered,
+                    detail:
+                        "running daemon does not support confirmed keep-agents shutdown receipts"
+                            .to_owned(),
+                }),
+                Receipt::WithoutDaemon(_) => Err(StopFailure {
+                    delivered: false,
+                    detail:
+                        "keep-agents daemon stop unexpectedly observed no running daemon".to_owned(),
+                }),
             }
         })
     }
@@ -849,6 +873,7 @@ impl<'a> UpgradeEngine<'a> {
         let stop_report = match self.daemon.stop_preserving_agents(pre.pid) {
             Ok(report) => report,
             Err(err) => {
+                let delivered = err.delivered;
                 return self.abort_apply(
                     attempt_id,
                     req,
@@ -856,6 +881,7 @@ impl<'a> UpgradeEngine<'a> {
                     &verified,
                     &backup_path,
                     systemd_unit,
+                    delivered,
                     format!("keep-agents daemon stop failed: {err}"),
                 );
             }
@@ -869,6 +895,7 @@ impl<'a> UpgradeEngine<'a> {
                 &verified,
                 &backup_path,
                 systemd_unit,
+                true,
                 format!("keep-agents shutdown validation failed: {err}"),
             );
         }
@@ -892,6 +919,7 @@ impl<'a> UpgradeEngine<'a> {
                 &verified,
                 &backup_path,
                 systemd_unit,
+                true,
                 format!("atomic binary swap failed: {err}"),
             );
         }
@@ -1073,7 +1101,10 @@ impl<'a> UpgradeEngine<'a> {
     /// opened (stop error/lost confirmation, invalid report, swap error).
     /// The daemon may already be down and the binary may be half-swapped:
     /// always attempt restore + restart, and never discard those errors —
-    /// a host left down is the worst outcome.
+    /// a host left down is the worst outcome. `stop_delivered` records
+    /// whether the pre-stop daemon may have accepted the shutdown request:
+    /// when it did, the old pid can still answer while exiting, so a
+    /// "recovered" daemon reporting that same pid is not a recovery.
     #[allow(clippy::too_many_arguments)]
     fn abort_apply(
         &self,
@@ -1083,6 +1114,7 @@ impl<'a> UpgradeEngine<'a> {
         verified: &crate::upgrade::release::VerifiedRelease,
         backup_path: &Path,
         systemd_unit: Option<String>,
+        stop_delivered: bool,
         failure_reason: String,
     ) -> UpgradeOutcome {
         let cancelled = self.cancel_systemd_jobs(systemd_unit.as_deref());
@@ -1090,9 +1122,14 @@ impl<'a> UpgradeEngine<'a> {
         let restart = self
             .restart_daemon_only(&pre.exe_path, systemd_unit.as_deref())
             .and_then(|()| {
-                self.daemon
-                    .wait_for_ready(0, self.ready_timeout)
-                    .map(|_| ())
+                let restored = self.daemon.wait_for_ready(0, self.ready_timeout)?;
+                if stop_delivered && restored.pid == pre.pid {
+                    bail!(
+                        "recovered daemon still reports the pre-stop pid {}",
+                        pre.pid
+                    );
+                }
+                Ok(())
             });
         let recovery = match (&restore, &restart) {
             (Ok(()), Ok(())) => None,
@@ -1726,6 +1763,8 @@ mod tests {
         start_calls: Vec<PathBuf>,
         notices: Vec<(String, String, String)>,
         fail_stop: bool,
+        stop_delivered: bool,
+        stale_pid_on_restart: bool,
         fail_restore_version: bool,
         bad_report: bool,
         fail_snapshot: bool,
@@ -1780,11 +1819,17 @@ mod tests {
             })
         }
 
-        fn stop_preserving_agents(&self, expected_pid: u32) -> Result<ShutdownReport> {
+        fn stop_preserving_agents(
+            &self,
+            expected_pid: u32,
+        ) -> Result<ShutdownReport, StopFailure> {
             let mut st = self.state.lock().expect("lock");
             st.stop_calls.push(expected_pid);
             if st.fail_stop {
-                bail!("simulated keep-agents stop failure");
+                return Err(StopFailure {
+                    delivered: st.stop_delivered,
+                    detail: "simulated keep-agents stop failure".to_owned(),
+                });
             }
             let mut report = ShutdownReport::new(
                 expected_pid,
@@ -1812,10 +1857,12 @@ mod tests {
             let disk = fs::read_to_string(exe_path).unwrap_or_default();
             if !st.swapped_once {
                 st.swapped_once = true;
-                if let Some(pid) = st.post_swap_pid {
-                    st.pid = pid;
-                } else {
-                    st.pid += 100;
+                if !st.stale_pid_on_restart {
+                    if let Some(pid) = st.post_swap_pid {
+                        st.pid = pid;
+                    } else {
+                        st.pid += 100;
+                    }
                 }
                 if let Some(ver) = st.post_swap_version.clone() {
                     st.version = ver;
@@ -1827,7 +1874,9 @@ mod tests {
                 }
             } else {
                 // Rollback restart
-                st.pid += 100;
+                if !st.stale_pid_on_restart {
+                    st.pid += 100;
+                }
                 if st.fail_restore_version {
                     st.version = "0.0.0-broken".to_owned();
                 } else if disk.contains("0.4.78") {
@@ -2338,19 +2387,29 @@ mod tests {
         let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
 
         // Simulates: daemon actually stopped, but the keep-agents
-        // confirmation was lost on the way back.
-        let daemon = MockDaemon::new(exe_path.clone(), 3000, "0.4.78", vec!["agent-a"]);
-        daemon.state.lock().expect("lock").fail_stop = true;
+        // confirmation was lost on the way back. The restart brings the
+        // daemon back on a NEW pid — the old one must not count as recovery.
+        let daemon = Arc::new(MockDaemon::new(
+            exe_path.clone(),
+            3000,
+            "0.4.78",
+            vec!["agent-a"],
+        ));
+        {
+            let mut st = daemon.state.lock().expect("lock");
+            st.fail_stop = true;
+            st.stop_delivered = true;
+        }
         let systemd = MockSystemd {
             state: Mutex::new(MockSystemdState {
                 unit: Some("cccc.service".to_owned()),
                 unit_info: Some(cccc_unit_info("inactive", "control-group")),
                 ..Default::default()
             }),
-            on_start_daemon: None,
+            on_start_daemon: Some(Arc::clone(&daemon)),
         };
         let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
-        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &systemd)
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, daemon.as_ref(), &systemd)
             .with_ready_timeout(Duration::from_secs(2));
 
         let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
@@ -2370,6 +2429,101 @@ mod tests {
         assert!(check_apply_blocked(&paths).is_none());
     }
 
+    /// The keep-agents stop was delivered (the daemon accepted it and is
+    /// exiting), the confirmation was lost, and the OLD pid still answers the
+    /// post-restart readiness probe. Reporting that as a clean recovery would
+    /// leave the host down silently once the old daemon finishes exiting —
+    /// abort must write a recovery hold instead.
+    #[test]
+    fn abort_after_delivered_stop_on_stale_pid_writes_recovery_hold() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        let daemon = MockDaemon::new(exe_path.clone(), 3000, "0.4.78", vec!["agent-a"]);
+        {
+            let mut st = daemon.state.lock().expect("lock");
+            st.fail_stop = true;
+            st.stop_delivered = true;
+            // The "restart" does not produce a new pid: the pre-stop daemon
+            // is still the one answering, mid-exit.
+            st.stale_pid_on_restart = true;
+        }
+        let systemd = MockSystemd::none();
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &systemd)
+            .with_ready_timeout(Duration::from_secs(2));
+
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_FAIL);
+        assert_eq!(outcome.status, "failed");
+        assert!(outcome.message.contains("keep-agents daemon stop failed"));
+        assert!(
+            outcome.message.contains("recovery incomplete"),
+            "{}",
+            outcome.message
+        );
+        assert!(outcome.message.contains("host may be down"));
+        assert!(
+            check_apply_blocked(&paths).is_some(),
+            "a delivered stop answered by the old pid must hold the host"
+        );
+        // The binary was restored untouched.
+        assert_eq!(
+            fs::read(&exe_path).expect("read exe"),
+            b"cccc-binary-0.4.78"
+        );
+    }
+
+    /// The mirror case: the stop was refused before the daemon saw it, so the
+    /// same pid answering after the abort is the still-running daemon — a
+    /// clean abort, no hold.
+    #[test]
+    fn abort_after_undelivered_stop_on_same_pid_is_clean() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        let daemon = MockDaemon::new(exe_path.clone(), 3000, "0.4.78", vec!["agent-a"]);
+        {
+            let mut st = daemon.state.lock().expect("lock");
+            st.fail_stop = true;
+            st.stop_delivered = false;
+            st.stale_pid_on_restart = true;
+        }
+        let systemd = MockSystemd::none();
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &systemd)
+            .with_ready_timeout(Duration::from_secs(2));
+
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_FAIL);
+        assert_eq!(outcome.status, "failed");
+        assert!(outcome.message.contains("keep-agents daemon stop failed"));
+        assert!(
+            !outcome.message.contains("recovery incomplete"),
+            "{}",
+            outcome.message
+        );
+        assert!(check_apply_blocked(&paths).is_none());
+    }
+
     #[test]
     fn invalid_shutdown_report_attempts_daemon_restart() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -2384,7 +2538,12 @@ mod tests {
         let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
         let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
 
-        let daemon = MockDaemon::new(exe_path.clone(), 3000, "0.4.78", vec!["agent-a"]);
+        let daemon = Arc::new(MockDaemon::new(
+            exe_path.clone(),
+            3000,
+            "0.4.78",
+            vec!["agent-a"],
+        ));
         daemon.state.lock().expect("lock").bad_report = true;
         let systemd = MockSystemd {
             state: Mutex::new(MockSystemdState {
@@ -2392,10 +2551,10 @@ mod tests {
                 unit_info: Some(cccc_unit_info("inactive", "control-group")),
                 ..Default::default()
             }),
-            on_start_daemon: None,
+            on_start_daemon: Some(Arc::clone(&daemon)),
         };
         let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
-        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &systemd)
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, daemon.as_ref(), &systemd)
             .with_ready_timeout(Duration::from_secs(2));
 
         let outcome = engine.run(&base_request(UpgradeMode::Apply, None));

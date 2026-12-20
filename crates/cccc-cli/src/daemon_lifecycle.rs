@@ -300,6 +300,24 @@ async fn stop_without_daemon(
     ))
 }
 
+/// A daemon stop request that failed. `delivered` records whether the daemon
+/// may have accepted the request: a refused or never-sent request leaves the
+/// old pid legitimately answering, while an accepted one may still be exiting
+/// — upgrade recovery uses the flag to tell those apart.
+#[derive(Debug)]
+pub(crate) struct StopFailure {
+    pub(crate) delivered: bool,
+    pub(crate) detail: String,
+}
+
+impl std::fmt::Display for StopFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for StopFailure {}
+
 /// Stop for the user command. The request ID ties the receipt to this request, so an
 /// earlier exit's receipt is never read as this one's. An old daemon ignores the ID on a
 /// plain stop; it answers `unknown_op` to the separate keep-agents operation, which is
@@ -308,7 +326,7 @@ pub(crate) async fn stop_for_user(
     client: &DaemonClient,
     home: &HomeLayout,
     intent: StopIntent,
-) -> Result<(cccc_contracts::DaemonResponse, Receipt)> {
+) -> Result<(cccc_contracts::DaemonResponse, Receipt), StopFailure> {
     let pid = daemon_pid(client).await;
     // Agents outlive their daemon only under a session owner.
     if cccc_daemon::session_owner::platform_supported()
@@ -318,7 +336,12 @@ pub(crate) async fn stop_for_user(
         // it; today's "not running" answer below stays the reply.
         && matches!(daemon_takeover::probe_lock(home), Ok(LockState::Free))
     {
-        return stop_without_daemon(client, home).await;
+        return stop_without_daemon(client, home)
+            .await
+            .map_err(|error| StopFailure {
+                delivered: false,
+                detail: format!("{error:#}"),
+            });
     }
     let request_id = uuid::Uuid::new_v4().to_string();
     let args = match (intent, pid) {
@@ -327,18 +350,37 @@ pub(crate) async fn stop_for_user(
         }
         _ => json!({"request_id": request_id}),
     };
-    let response = call(client, intent.operation(), args).await?;
+    // The daemon answered a ping moments ago, so a transport failure here is
+    // ambiguous — the request may have been written before the connection
+    // dropped. Report it as possibly delivered; callers that care treat an
+    // error after this point as "the daemon may be exiting".
+    let response = call(client, intent.operation(), args)
+        .await
+        .map_err(|error| StopFailure {
+            delivered: true,
+            detail: format!("{error:#}"),
+        })?;
     if !response.ok {
         if intent == StopIntent::KeepAgents {
             match response.error.as_ref().map(|error| error.code.as_str()) {
-                Some("unknown_op") => bail!(
-                    "the running CCCC daemon cannot keep agents across a restart; nothing was stopped. \
-                     Update CCCC first, or stop the daemon and its agents with `cccc daemon stop`"
-                ),
-                Some("unsupported_platform") => bail!(
-                    "CCCC cannot keep agents across a restart on this platform; nothing was stopped. \
-                     Stop the daemon and its agents with `cccc daemon stop`"
-                ),
+                Some("unknown_op") => {
+                    return Err(StopFailure {
+                        delivered: false,
+                        detail: "the running CCCC daemon cannot keep agents across a restart; \
+                                 nothing was stopped. Update CCCC first, or stop the daemon and \
+                                 its agents with `cccc daemon stop`"
+                            .to_owned(),
+                    });
+                }
+                Some("unsupported_platform") => {
+                    return Err(StopFailure {
+                        delivered: false,
+                        detail: "CCCC cannot keep agents across a restart on this platform; \
+                                 nothing was stopped. Stop the daemon and its agents with \
+                                 `cccc daemon stop`"
+                            .to_owned(),
+                    });
+                }
                 _ => {}
             }
         }
@@ -348,7 +390,12 @@ pub(crate) async fn stop_for_user(
     // a receipt would list none of the agents the daemon stopped itself.
     let writes_receipts =
         cccc_daemon::session_owner::platform_supported() && response.result.contains_key("mode");
-    daemon_takeover::wait_for_lock_release(home, DAEMON_SHUTDOWN_TIMEOUT).await?;
+    daemon_takeover::wait_for_lock_release(home, DAEMON_SHUTDOWN_TIMEOUT)
+        .await
+        .map_err(|error| StopFailure {
+            delivered: true,
+            detail: format!("{error:#}"),
+        })?;
     let receipt = match pid {
         _ if !writes_receipts => Receipt::NotSupported,
         None => Receipt::Missing,
