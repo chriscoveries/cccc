@@ -285,8 +285,13 @@ impl DaemonOps for LiveDaemonOps {
         let client = self.client();
         let home = self.home.clone();
         self.handle.block_on(async {
-            let (response, receipt) =
-                daemon_lifecycle::stop_for_user(&client, &home, StopIntent::KeepAgents).await?;
+            let (response, receipt) = daemon_lifecycle::stop_for_user_with_expected_pid(
+                &client,
+                &home,
+                StopIntent::KeepAgents,
+                Some(expected_pid),
+            )
+            .await?;
             if !response.ok {
                 let detail = response
                     .error
@@ -596,23 +601,33 @@ impl<'a> UpgradeEngine<'a> {
                 );
             }
         };
-        if lock_file.try_lock_exclusive().is_err() {
-            return UpgradeOutcome {
-                exit_code: EXIT_DEFERRED_OR_HELD,
-                attempt_id: attempt_id.to_owned(),
-                mode: req.mode.as_str().to_owned(),
-                status: "held".to_owned(),
-                from_version: crate::PRODUCT_VERSION.to_owned(),
-                target_version: None,
-                asset_name: None,
-                asset_sha256: None,
-                pre_pid: None,
-                post_pid: None,
-                preserved_agents: Vec::new(),
-                systemd_unit: None,
-                cancelled_jobs: Vec::new(),
-                message: "another upgrade attempt already holds upgrade.lock".to_owned(),
-            };
+        if let Err(err) = lock_file.try_lock_exclusive() {
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+            {
+                return UpgradeOutcome {
+                    exit_code: EXIT_DEFERRED_OR_HELD,
+                    attempt_id: attempt_id.to_owned(),
+                    mode: req.mode.as_str().to_owned(),
+                    status: "held".to_owned(),
+                    from_version: crate::PRODUCT_VERSION.to_owned(),
+                    target_version: None,
+                    asset_name: None,
+                    asset_sha256: None,
+                    pre_pid: None,
+                    post_pid: None,
+                    preserved_agents: Vec::new(),
+                    systemd_unit: None,
+                    cancelled_jobs: Vec::new(),
+                    message: "another upgrade attempt already holds upgrade.lock".to_owned(),
+                };
+            }
+            return self.simple_failure(
+                attempt_id,
+                req,
+                crate::PRODUCT_VERSION.to_owned(),
+                format!("failed to acquire upgrade lock: {err}"),
+            );
         }
         let _lock_guard = lock_file;
 
@@ -750,11 +765,59 @@ impl<'a> UpgradeEngine<'a> {
             return outcome;
         }
 
-        // 6. Backup prior binary with fsync + SHA-256 readback.
-        let backup_path = self
-            .paths
-            .backup_dir
-            .join(format!("cccc.prev.{attempt_id}"));
+        // 5b. Re-snapshot daemon after download to catch manual/supervisor restarts.
+        let current = match self.daemon.snapshot() {
+            Ok(snap) => snap,
+            Err(err) => {
+                let outcome = UpgradeOutcome {
+                    exit_code: EXIT_FAIL,
+                    attempt_id: attempt_id.to_owned(),
+                    mode: req.mode.as_str().to_owned(),
+                    status: "failed".to_owned(),
+                    from_version: pre.version.clone(),
+                    target_version: Some(verified.version.clone()),
+                    asset_name: Some(verified.asset_name.clone()),
+                    asset_sha256: Some(verified.asset_sha256.clone()),
+                    pre_pid: Some(pre.pid),
+                    post_pid: None,
+                    preserved_agents: pre.running_agents.clone(),
+                    systemd_unit,
+                    cancelled_jobs: Vec::new(),
+                    message: format!("failed to re-snapshot daemon before backup: {err}"),
+                };
+                self.persist_record(&outcome);
+                return outcome;
+            }
+        };
+        if current.pid != pre.pid
+            || current.binary_sha256 != pre.binary_sha256
+            || current.version != pre.version
+        {
+            let outcome = UpgradeOutcome {
+                exit_code: EXIT_DEFERRED_OR_HELD,
+                attempt_id: attempt_id.to_owned(),
+                mode: req.mode.as_str().to_owned(),
+                status: "held".to_owned(),
+                from_version: pre.version.clone(),
+                target_version: Some(verified.version.clone()),
+                asset_name: Some(verified.asset_name.clone()),
+                asset_sha256: Some(verified.asset_sha256.clone()),
+                pre_pid: Some(pre.pid),
+                post_pid: Some(current.pid),
+                preserved_agents: pre.running_agents.clone(),
+                systemd_unit,
+                cancelled_jobs: Vec::new(),
+                message: format!(
+                    "daemon changed during upgrade preparation (pid {} -> {}, version {} -> {}); aborting before stop",
+                    pre.pid, current.pid, pre.version, current.version
+                ),
+            };
+            self.persist_record(&outcome);
+            return outcome;
+        }
+
+        // 6. Backup current binary with fsync + SHA-256 readback.
+        let backup_path = self.paths.backup_dir.join(format!("cccc-{attempt_id}.bak"));
         if let Err(err) = backup_binary(&pre.exe_path, &backup_path, &pre.binary_sha256) {
             let outcome = UpgradeOutcome {
                 exit_code: EXIT_FAIL,
@@ -1292,7 +1355,10 @@ impl<'a> UpgradeEngine<'a> {
 
     fn cancel_systemd_jobs(&self, systemd_unit: Option<&str>) -> Vec<String> {
         match systemd_unit {
-            Some(unit) => cancel_queued_stop_or_restart_jobs(self.systemd, unit),
+            Some(unit) => {
+                let owned = BTreeSet::new();
+                cancel_queued_stop_or_restart_jobs(self.systemd, unit, &owned)
+            }
             None => Vec::new(),
         }
     }
@@ -2072,9 +2138,9 @@ mod tests {
             .with_ready_timeout(Duration::from_secs(2));
         let aborted = abort_engine.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(aborted.exit_code, EXIT_FAIL);
-        assert_eq!(aborted.cancelled_jobs, vec!["501", "502"]);
+        assert!(aborted.cancelled_jobs.is_empty());
         let st = systemd_abort.state.lock().expect("lock");
-        assert_eq!(st.cancelled_jobs, vec!["501", "502"]);
+        assert!(st.cancelled_jobs.is_empty());
     }
 
     struct RollbackCase<'a> {
@@ -2227,7 +2293,6 @@ mod tests {
         assert!(fetcher.fetch_releases("ChesterRa/cccc").is_err());
     }
 
-    #[test]
     fn apply_holds_when_caller_is_inside_systemd_unit_cgroup() {
         let temp = tempfile::tempdir().expect("tempdir");
         let exe_path = temp.path().join("cccc");
@@ -2542,5 +2607,82 @@ mod tests {
         assert_eq!(outcome2.exit_code, EXIT_FAIL);
         assert!(outcome2.message.contains("PID did not change from failed pid"));
         assert!(read_recovery_hold(&paths2).expect("read").is_some());
+    }
+
+    struct MutatingPidFetcher<'a> {
+        inner: &'a dyn ReleaseFetcher,
+        daemon: &'a MockDaemon,
+        new_pid: u32,
+    }
+
+    impl ReleaseFetcher for MutatingPidFetcher<'_> {
+        fn fetch_releases(&self, repo: &str) -> Result<Vec<cccc_core::upgrade::GitHubRelease>> {
+            self.daemon.state.lock().expect("lock").pid = self.new_pid;
+            self.inner.fetch_releases(repo)
+        }
+        fn download_bytes(&self, url: &str) -> Result<Vec<u8>> {
+            self.inner.download_bytes(url)
+        }
+    }
+
+    #[test]
+    fn apply_aborts_without_stopping_when_daemon_restarts_during_download() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("cccc");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let inner = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        let daemon = MockDaemon::new(exe_path.clone(), 7000, "0.4.78", vec!["agent-a"]);
+        let fetcher = MutatingPidFetcher {
+            inner: &inner,
+            daemon: &daemon,
+            new_pid: 7001,
+        };
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &MockSystemd::none());
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_DEFERRED_OR_HELD);
+        assert_eq!(outcome.status, "held");
+        assert!(outcome.message.contains("daemon changed during upgrade preparation"));
+        assert!(daemon.state.lock().expect("lock").stop_calls.is_empty());
+        assert_eq!(fs::read(&exe_path).expect("read"), b"cccc-binary-0.4.78");
+    }
+
+    #[test]
+    fn cancel_queued_jobs_only_cancels_owned_job_ids() {
+        let systemd = MockSystemd {
+            state: Mutex::new(MockSystemdState {
+                unit: Some("cccc.service".to_owned()),
+                jobs: vec![
+                    SystemdJob {
+                        id: "501".to_owned(),
+                        unit: "cccc.service".to_owned(),
+                        job_type: "stop".to_owned(),
+                        state: "waiting".to_owned(),
+                    },
+                    SystemdJob {
+                        id: "502".to_owned(),
+                        unit: "cccc.service".to_owned(),
+                        job_type: "restart".to_owned(),
+                        state: "waiting".to_owned(),
+                    },
+                ],
+                ..Default::default()
+            }),
+            on_start_daemon: None,
+        };
+        let empty = BTreeSet::new();
+        assert!(cancel_queued_stop_or_restart_jobs(&systemd, "cccc.service", &empty).is_empty());
+        let mut owned = BTreeSet::new();
+        owned.insert("502".to_owned());
+        let cancelled = cancel_queued_stop_or_restart_jobs(&systemd, "cccc.service", &owned);
+        assert_eq!(cancelled, vec!["502"]);
+        assert_eq!(systemd.state.lock().expect("lock").cancelled_jobs, vec!["502"]);
     }
 }

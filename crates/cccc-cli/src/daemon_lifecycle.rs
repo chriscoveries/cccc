@@ -309,7 +309,25 @@ pub(crate) async fn stop_for_user(
     home: &HomeLayout,
     intent: StopIntent,
 ) -> Result<(cccc_contracts::DaemonResponse, Receipt)> {
-    let pid = daemon_pid(client).await;
+    stop_for_user_with_expected_pid(client, home, intent, None).await
+}
+
+pub(crate) async fn stop_for_user_with_expected_pid(
+    client: &DaemonClient,
+    home: &HomeLayout,
+    intent: StopIntent,
+    expected_pid: Option<u32>,
+) -> Result<(cccc_contracts::DaemonResponse, Receipt)> {
+    let live_pid = daemon_pid(client).await;
+    if let Some(target_pid) = expected_pid
+        && live_pid != Some(target_pid)
+    {
+        bail!(
+            "daemon PID changed before stop: expected {target_pid}, observed {:?}",
+            live_pid
+        );
+    }
+    let pid = expected_pid.or(live_pid);
     // Agents outlive their daemon only under a session owner.
     if cccc_daemon::session_owner::platform_supported()
         && pid.is_none()

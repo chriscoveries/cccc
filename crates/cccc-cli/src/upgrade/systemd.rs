@@ -116,13 +116,21 @@ impl SystemdControl for SystemctlClient {
 
 /// Cancels any queued `stop` or `restart` jobs targeting `unit`.
 /// Returns the IDs of jobs successfully cancelled.
-pub fn cancel_queued_stop_or_restart_jobs(systemd: &dyn SystemdControl, unit: &str) -> Vec<String> {
+pub fn cancel_queued_stop_or_restart_jobs(
+    systemd: &dyn SystemdControl,
+    unit: &str,
+    owned_job_ids: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    if owned_job_ids.is_empty() {
+        return Vec::new();
+    }
     let Ok(jobs) = systemd.list_jobs() else {
         return Vec::new();
     };
     let mut cancelled = Vec::new();
     for job in jobs {
         if job.unit == unit
+            && owned_job_ids.contains(&job.id)
             && matches!(
                 job.job_type.as_str(),
                 "stop" | "restart" | "reload-or-restart" | "try-restart"
