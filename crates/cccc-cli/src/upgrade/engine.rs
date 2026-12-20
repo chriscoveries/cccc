@@ -771,7 +771,7 @@ impl<'a> UpgradeEngine<'a> {
             && info.main_pid != 0
             && info.main_pid != pre.pid
         {
-            return UpgradeOutcome {
+            let mut outcome = UpgradeOutcome {
                 exit_code: EXIT_DEFERRED_OR_HELD,
                 attempt_id: attempt_id.to_owned(),
                 mode: req.mode.as_str().to_owned(),
@@ -790,6 +790,8 @@ impl<'a> UpgradeEngine<'a> {
                     info.unit, info.main_pid, pre.pid
                 ),
             };
+            self.persist_record(&mut outcome);
+            return outcome;
         }
         let pre_n_restarts = unit_info.as_ref().map(|info| info.n_restarts);
 
@@ -3163,7 +3165,7 @@ mod tests {
             on_start_daemon: None,
         };
         let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
-        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &systemd)
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &systemd)
             .with_ready_timeout(Duration::from_secs(2));
 
         let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
@@ -3175,6 +3177,11 @@ mod tests {
             fs::read(&exe_path).expect("read exe"),
             b"cccc-binary-0.4.78"
         );
+        // The held outcome is still recorded: last.json is the audit trail.
+        let record = read_last_record(&paths)
+            .expect("read last")
+            .expect("record present");
+        assert_eq!(record.status, "held");
     }
 
     #[test]
