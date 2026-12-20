@@ -627,7 +627,10 @@ mod auto_upgrade_tick_tests {
 
         let (stable_rel, mut dl) = build_release_fixture("v0.4.79", false, b"stable-bin");
         let (rc_rel, rc_dl) = build_release_fixture("v0.4.80-rc.1", true, b"rc-bin");
-        let (pinned_rel, pinned_dl) = build_release_fixture("v0.4.77", false, b"pinned-bin");
+        // The pin must stay below v0.4.80-rc.1 so the rc channel still
+        // resolves the prerelease, and above the live v0.4.78 so the pin
+        // leg is not refused as a downgrade.
+        let (pinned_rel, pinned_dl) = build_release_fixture("v0.4.80-alpha.1", true, b"pinned-bin");
         dl.extend(rc_dl);
         dl.extend(pinned_dl);
 
@@ -656,12 +659,12 @@ mod auto_upgrade_tick_tests {
             AutoUpgradeTickResult::Notified { ref target_version, .. } if target_version == "0.4.80-rc.1"
         ));
 
-        // Explicit pin_tag overrides channel and selects v0.4.77.
+        // Explicit pin_tag overrides channel and selects v0.4.80-alpha.1.
         let pinned_settings = AutoUpgradeSettings {
             enabled: true,
             mode: AutoUpgradeMode::NotifyOnly,
             channel: "rc".to_owned(),
-            pin_tag: Some("v0.4.77".to_owned()),
+            pin_tag: Some("v0.4.80-alpha.1".to_owned()),
             ..AutoUpgradeSettings::default()
         };
         let pinned_res = run_auto_upgrade_tick(
@@ -675,7 +678,7 @@ mod auto_upgrade_tick_tests {
         );
         assert!(matches!(
             pinned_res,
-            AutoUpgradeTickResult::Notified { ref target_version, .. } if target_version == "0.4.77"
+            AutoUpgradeTickResult::Notified { ref target_version, .. } if target_version == "0.4.80-alpha.1"
         ));
     }
 }
