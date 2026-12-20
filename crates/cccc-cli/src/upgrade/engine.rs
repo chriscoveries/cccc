@@ -1345,7 +1345,11 @@ impl<'a> UpgradeEngine<'a> {
         let current = self.daemon.snapshot().ok();
         let stopped_pid = current.as_ref().map(|snap| snap.pid);
         let pre_stop = match &current {
-            Some(snap) => self.daemon.stop_preserving_agents(snap.pid).map(|_| ()),
+            Some(snap) => self
+                .daemon
+                .stop_preserving_agents(snap.pid)
+                .map(|_| ())
+                .map_err(anyhow::Error::new),
             None => Ok(()),
         };
 
