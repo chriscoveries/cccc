@@ -902,6 +902,44 @@ impl<'a> UpgradeEngine<'a> {
         pre.running_agents = fresh.running_agents;
         pre.agent_keys = fresh.agent_keys;
 
+        let expected_bin_sha = sha256_hex(&verified.binary_bytes);
+
+        // Under Restart=always the keep-agents exit makes systemd respawn the
+        // daemon immediately, exec'ing whatever binary is on disk at that
+        // moment. Swap BEFORE the stop so the respawn already runs the new
+        // binary; swapping afterwards races the respawn onto the old one and
+        // post-swap health rolls the upgrade back. Any abort path restores
+        // the backup, so a failed stop still returns to the old binary.
+        let mut swapped_before_stop = false;
+        if unit_info
+            .as_ref()
+            .is_some_and(|info| info.restart_policy == "always")
+        {
+            if let Err(err) =
+                swap_binary_atomic(&pre.exe_path, &verified.binary_bytes, &expected_bin_sha)
+            {
+                let mut outcome = UpgradeOutcome {
+                    exit_code: EXIT_FAIL,
+                    attempt_id: attempt_id.to_owned(),
+                    mode: req.mode.as_str().to_owned(),
+                    status: "failed".to_owned(),
+                    from_version: pre.version.clone(),
+                    target_version: Some(verified.version.clone()),
+                    asset_name: Some(verified.asset_name.clone()),
+                    asset_sha256: Some(verified.asset_sha256.clone()),
+                    pre_pid: Some(pre.pid),
+                    post_pid: None,
+                    preserved_agents: pre.running_agents.clone(),
+                    systemd_unit,
+                    cancelled_jobs: Vec::new(),
+                    message: format!("atomic binary swap before stop failed: {err}"),
+                };
+                self.persist_record(&mut outcome);
+                return outcome;
+            }
+            swapped_before_stop = true;
+        }
+
         // 7. Stop ONLY the daemon via keep-agents (ShutdownMode::PreserveAgents).
         let stop_report = match self.daemon.stop_preserving_agents(pre.pid) {
             Ok(report) => report,
@@ -941,9 +979,11 @@ impl<'a> UpgradeEngine<'a> {
         self.suppress_pending_unit_jobs(systemd_unit.as_deref());
 
         // 8. Atomic in-place binary swap with fsync + SHA-256 readback.
-        let expected_bin_sha = sha256_hex(&verified.binary_bytes);
-        if let Err(err) =
-            swap_binary_atomic(&pre.exe_path, &verified.binary_bytes, &expected_bin_sha)
+        // Under Restart=always this already happened before the stop so the
+        // systemd respawn execs the new binary.
+        if !swapped_before_stop
+            && let Err(err) =
+                swap_binary_atomic(&pre.exe_path, &verified.binary_bytes, &expected_bin_sha)
         {
             return self.abort_apply(
                 attempt_id,
@@ -974,7 +1014,7 @@ impl<'a> UpgradeEngine<'a> {
         let health = self.verify_post_swap_health(
             &pre,
             &verified.version,
-            sha256_hex(&verified.binary_bytes).as_str(),
+            &expected_bin_sha,
             systemd_unit.as_deref(),
             pre_n_restarts,
         );
@@ -1825,6 +1865,7 @@ mod tests {
         bad_report: bool,
         fail_snapshot: bool,
         swapped_once: bool,
+        auto_restart_on_stop: bool,
     }
 
     struct MockDaemon {
@@ -1901,6 +1942,17 @@ mod tests {
             if st.bad_report {
                 report.mode = ShutdownMode::Stop;
             }
+            if st.auto_restart_on_stop {
+                // Restart=always respawn: the new process execs whatever
+                // binary is on disk at this moment.
+                st.pid += 100;
+                let disk = fs::read_to_string(&st.exe_path).unwrap_or_default();
+                st.version = if disk.contains("0.4.79") {
+                    "0.4.79".to_owned()
+                } else {
+                    "0.4.78".to_owned()
+                };
+            }
             Ok(report)
         }
 
@@ -1964,6 +2016,8 @@ mod tests {
         detached_outcome: Option<UpgradeOutcome>,
         fail_detached: bool,
         stale_main_pid: bool,
+        track_main_pid: bool,
+        active_state_queue: Vec<String>,
     }
 
     struct MockSystemd {
@@ -1988,9 +2042,19 @@ mod tests {
         fn inspect_unit(&self, unit: &str) -> Result<SystemdUnitInfo> {
             let mut st = self.state.lock().expect("lock");
             st.commands_called.push(format!("show {unit}"));
-            st.unit_info
+            let mut info = st
+                .unit_info
                 .clone()
-                .ok_or_else(|| anyhow::anyhow!("unit {unit} not found"))
+                .ok_or_else(|| anyhow::anyhow!("unit {unit} not found"))?;
+            if st.track_main_pid
+                && let Some(daemon) = &self.on_start_daemon
+            {
+                info.main_pid = daemon.state.lock().expect("lock").pid;
+            }
+            if !st.active_state_queue.is_empty() {
+                info.active_state = st.active_state_queue.remove(0);
+            }
+            Ok(info)
         }
 
         fn caller_in_unit(&self, _unit: &str) -> bool {
@@ -2293,6 +2357,61 @@ mod tests {
         assert_eq!(aborted.cancelled_jobs, vec!["501", "502"]);
         let st = systemd_abort.state.lock().expect("lock");
         assert_eq!(st.cancelled_jobs, vec!["501", "502"]);
+    }
+
+    #[test]
+    fn apply_under_restart_always_respawn_gets_the_swapped_binary() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        // Restart=always: the keep-agents exit makes systemd respawn the
+        // daemon immediately, exec'ing whatever binary is on disk at that
+        // moment. The swap must land BEFORE the stop or the respawn comes
+        // up on the old binary and post-swap health rolls the upgrade back.
+        let daemon = Arc::new(MockDaemon::new(
+            exe_path.clone(),
+            3000,
+            "0.4.78",
+            vec!["agent-a"],
+        ));
+        daemon.state.lock().expect("lock").auto_restart_on_stop = true;
+        let systemd = MockSystemd {
+            state: Mutex::new(MockSystemdState {
+                unit: Some("cccc.service".to_owned()),
+                unit_info: Some(SystemdUnitInfo {
+                    unit: "cccc.service".to_owned(),
+                    active_state: "active".to_owned(),
+                    main_pid: 3000,
+                    n_restarts: 0,
+                    restart_policy: "always".to_owned(),
+                    kill_mode: "control-group".to_owned(),
+                    control_group: "/system.slice/cccc.service".to_owned(),
+                    user: String::new(),
+                }),
+                caller_in_unit: false,
+                track_main_pid: true,
+                ..Default::default()
+            }),
+            on_start_daemon: Some(Arc::clone(&daemon)),
+        };
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths, &fetcher, daemon.as_ref(), &systemd)
+            .with_ready_timeout(Duration::from_secs(2));
+
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_OK, "{}", outcome.message);
+        assert_eq!(outcome.status, "applied");
+        assert_eq!(outcome.target_version.as_deref(), Some("0.4.79"));
+        assert_eq!(fs::read(&exe_path).expect("read swapped"), new_bytes);
     }
 
     fn cccc_unit_info(active_state: &str, kill_mode: &str) -> SystemdUnitInfo {
