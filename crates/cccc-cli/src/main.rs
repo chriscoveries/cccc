@@ -4,7 +4,7 @@ mod commands;
 mod confirm;
 #[cfg(windows)]
 mod console_encoding;
-mod daemon_lifecycle;
+pub mod daemon_lifecycle;
 mod daemon_takeover;
 #[cfg(any(windows, test))]
 mod detached_daemon_owner;
