@@ -842,7 +842,7 @@ impl<'a> UpgradeEngine<'a> {
             }
             Ok(_) => {}
             Err(err) => {
-                let outcome = self.simple_failure(
+                let mut outcome = self.simple_failure(
                     attempt_id,
                     req,
                     pre.version.clone(),
@@ -851,26 +851,6 @@ impl<'a> UpgradeEngine<'a> {
                 self.persist_record(&mut outcome);
                 return outcome;
             }
-        }
-        if false {
-            let mut outcome = UpgradeOutcome {
-                exit_code: EXIT_OK,
-                attempt_id: attempt_id.to_owned(),
-                mode: req.mode.as_str().to_owned(),
-                status: "up_to_date".to_owned(),
-                from_version: pre.version.clone(),
-                target_version: Some(verified.version.clone()),
-                asset_name: Some(verified.asset_name.clone()),
-                asset_sha256: Some(verified.asset_sha256.clone()),
-                pre_pid: Some(pre.pid),
-                post_pid: Some(pre.pid),
-                preserved_agents: pre.running_agents.clone(),
-                systemd_unit,
-                cancelled_jobs: Vec::new(),
-                message: format!("cccc is already running target version {}", pre.version),
-            };
-            self.persist_record(&mut outcome);
-            return outcome;
         }
 
         // 5b. Re-snapshot daemon after download to catch manual/supervisor restarts.
@@ -1293,7 +1273,7 @@ impl<'a> UpgradeEngine<'a> {
         verified: &crate::upgrade::release::VerifiedRelease,
         backup_path: &Path,
         systemd_unit: Option<String>,
-        unit_info: Option<&SystemdUnitInfo>,
+        _unit_info: Option<&SystemdUnitInfo>,
         failure_reason: String,
     ) -> UpgradeOutcome {
         let cancelled = self.cancel_systemd_jobs(systemd_unit.as_deref());
@@ -1446,6 +1426,7 @@ impl<'a> UpgradeEngine<'a> {
                     message,
                 };
                 self.persist_record(&mut outcome);
+                outcome
             }
         }
     }
@@ -1466,6 +1447,7 @@ impl<'a> UpgradeEngine<'a> {
             created_at: Utc::now().to_rfc3339(),
             attempt_id: Some(attempt_id.to_owned()),
             failed_version: Some(target_version.to_owned()),
+            details: Some(recovery_errors.join("; ")),
         };
         if let Err(hold_err) = write_recovery_hold(&self.paths, &hold) {
             return format!("{combined}; failed to write recovery hold: {hold_err}");
@@ -1871,11 +1853,11 @@ mod tests {
                 bail!("simulated keep-agents stop failure");
             }
             if st.invalid_report_mode {
-                return Ok(ShutdownReport {
-                    mode: ShutdownMode::StopAll,
-                    retained: Vec::new(),
-                    unconfirmed: Vec::new(),
-                });
+                return Ok(ShutdownReport::new(
+                    expected_pid,
+                    "req-invalid-mode".to_owned(),
+                    ShutdownMode::StopAll,
+                ));
             }
             let mut report = ShutdownReport::new(
                 expected_pid,
@@ -2416,6 +2398,7 @@ mod tests {
         assert!(fetcher.fetch_releases("ChesterRa/cccc").is_err());
     }
 
+    #[test]
     fn apply_holds_when_caller_is_inside_systemd_unit_cgroup() {
         let temp = tempfile::tempdir().expect("tempdir");
         let exe_path = temp.path().join("cccc");

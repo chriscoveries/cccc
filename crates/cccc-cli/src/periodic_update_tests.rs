@@ -336,11 +336,11 @@ mod auto_upgrade_tick_tests {
                 pid,
                 exe_path: self.exe_path.clone(),
                 binary_sha256,
-                version: self.version.lock().expect("lock").clone(),
-                running_agents: vec!["g1/agent-a".to_owned()],
+                version,
+                running_agents: vec!["g_1/peer".to_owned()],
                 running_identities: vec![cccc_daemon::session_owner::AgentIdentity {
-                    group_id: "g1".to_owned(),
-                    actor_id: "agent-a".to_owned(),
+                    group_id: "g_1".to_owned(),
+                    actor_id: "peer".to_owned(),
                     actor_created_at: "2026-12-18T00:00:00Z".to_owned(),
                     generation: None,
                     owner_id: None,
@@ -708,9 +708,9 @@ mod auto_upgrade_tick_tests {
         let exe_path = temp.path().join("cccc");
         std::fs::write(&exe_path, b"old-bin").expect("write");
 
-        let (release, archive, sums) = build_release_fixture("v0.4.79", b"new-bin");
-        let fetcher = FakeFetcher::new(vec![release], archive, sums);
-        let daemon = FakeDaemon::new(exe_path.clone(), 4200, "0.4.78");
+        let (release, downloads) = build_release_fixture("v0.4.79", false, b"new-bin");
+        let fetcher = FakeFetcher::new(vec![release], downloads);
+        let daemon = FakeDaemon::new(exe_path.clone(), "0.4.78", "0.4.79");
         let settings = AutoUpgradeSettings {
             enabled: true,
             mode: AutoUpgradeMode::Apply,
