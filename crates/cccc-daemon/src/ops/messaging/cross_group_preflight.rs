@@ -57,6 +57,7 @@ fn check(home: &HomeLayout, request: &DaemonRequest, direct: bool) -> OpResult {
     let destination = store(home)?
         .load(&destination_id)
         .map_err(OpError::not_found)?;
+    super::require_intake_open(&destination)?;
     let mut data = super::upload_preflight_data(request);
     data.remove("dst_group_id");
     // The send's own step: a reply to this Group's own outbound record is

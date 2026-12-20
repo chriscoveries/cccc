@@ -186,7 +186,10 @@ pub async fn call(state: &AppState, op: &str, args: Map<String, Value>) -> ApiRe
         },
         |error| (error.code, error.message, error.details),
     );
-    let status = if error.0 == "process_recovery_unavailable" {
+    let status = if matches!(
+        error.0.as_str(),
+        "process_recovery_unavailable" | "group_intake_closed"
+    ) {
         StatusCode::SERVICE_UNAVAILABLE
     } else if matches!(error.0.as_str(), "foreman_not_found" | "foreman_not_unique") {
         StatusCode::BAD_REQUEST

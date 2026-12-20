@@ -72,6 +72,7 @@ mod tests {
             updated_at: String::new(),
             running: false,
             state: GroupState::Active,
+            intake_hold: None,
             active_scope_key: String::new(),
             scopes: Vec::new(),
             actors: vec![Actor::new("lead"), Actor::new("peer")],

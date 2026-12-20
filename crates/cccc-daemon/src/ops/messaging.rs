@@ -108,6 +108,7 @@ fn send_files(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     if string_arg(request, "dst_group_id").is_some_and(|value| !value.trim().is_empty()) {
         return cross_group_preflight::send_files(home, request, &group, paths);
     }
+    require_intake_open(&group)?;
     let authority_by = string_arg(request, "by").unwrap_or_else(|| "user".into());
     let by = effective_message_author(home, request, &authority_by)?;
     if let Some(event) =
@@ -331,6 +332,7 @@ fn send_cross_group_with_reply(
     let destination = store(home)?
         .load(&destination_id)
         .map_err(OpError::not_found)?;
+    require_intake_open(&destination)?;
     if let Some(source_event) = existing_source.as_ref()
         && let Some(event) =
             super::message_idempotency::find_relay(home, &destination.group_id, &source_event.id)
@@ -636,6 +638,7 @@ fn send_with_audience_policy(
 ) -> OpResult {
     reject_host_provenance(&request.args)?;
     let mut group = load(home, request)?;
+    require_intake_open(&group)?;
     let authority_by = string_arg(request, "by").unwrap_or_else(|| "user".into());
     let by = effective_message_author(home, request, &authority_by)?;
     // A question checks its client_id against the whole normalized request,
@@ -1033,6 +1036,7 @@ fn reply(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     }
     let reply_to = required_arg(request, "reply_to")?;
     let group = load(home, request)?;
+    require_intake_open(&group)?;
     let authority_by = string_arg(request, "by").unwrap_or_else(|| "user".into());
     let by = effective_message_author(home, request, &authority_by)?;
     if let Some(event) =
@@ -1368,6 +1372,7 @@ pub(super) fn append_local_reply_request_cancel(
 
 fn message_deliver(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     let mut group = load(home, request)?;
+    require_intake_open(&group)?;
     let source_event_id = required_arg(request, "source_event_id")?;
     let source = find_event(home, &group.group_id, &source_event_id)?;
     if source.kind != "chat.message" {
@@ -1747,6 +1752,30 @@ pub(super) fn load(home: &HomeLayout, request: &DaemonRequest) -> Result<GroupDo
     store(home)?
         .load(&group_id)
         .map_err(|_| OpError::new("group_not_found", format!("group not found: {group_id}")))
+}
+
+pub(super) fn require_intake_open(group: &GroupDoc) -> Result<(), OpError> {
+    let Some(hold) = &group.intake_hold else {
+        return Ok(());
+    };
+    let message = if hold.reason.is_empty() {
+        format!(
+            "group intake is closed by {} at {}",
+            hold.closed_by, hold.closed_at
+        )
+    } else {
+        format!(
+            "group intake is closed by {} at {}: {}",
+            hold.closed_by, hold.closed_at, hold.reason
+        )
+    };
+    let mut error = OpError::new("group_intake_closed", message);
+    error
+        .details
+        .insert("group_id".into(), json!(group.group_id));
+    error.details.insert("intake_hold".into(), json!(hold));
+    error.details.insert("retryable".into(), Value::Bool(true));
+    Err(error)
 }
 
 pub(super) fn find_event(

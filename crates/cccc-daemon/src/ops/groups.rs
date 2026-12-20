@@ -41,6 +41,8 @@ pub(super) fn resolve_operation(request: &DaemonRequest) -> Option<Operation> {
         "group_delete" => Operation::new(GlobalWrite, delete),
         "group_reset" => Operation::new(Write, super::group_reset::reset),
         "group_set_state" => Operation::new(Write, set_state),
+        "group_intake_close" => Operation::new(Write, intake_close),
+        "group_intake_open" => Operation::new(Write, intake_open),
         "group_set_foreman" => Operation::new(Write, set_foreman),
         "group_start" => Operation::new(Write, |home, request| running(home, request, true)),
         "group_stop" => Operation::new(Write, |home, request| running(home, request, false)),
@@ -641,6 +643,51 @@ fn set_state(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     if matches!(updated.state, GroupState::Active | GroupState::Idle) {
         actor_delivery::dispatch_group_unread(home, &updated);
     }
+    object(json!({"group": group_runtime::group(home, updated)}))
+}
+
+fn intake_close(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
+    let group = load(home, request)?;
+    authorize(&group, request)?;
+    let closed_by = string_arg(request, "by")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "user".into());
+    let reason = string_arg(request, "reason")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let hold = cccc_core::IntakeHold {
+        closed_by,
+        closed_at: cccc_contracts::utc_now(),
+        reason,
+    };
+    let updated = store(home)?
+        .mutate(&group.group_id, |doc| {
+            doc.intake_hold = Some(hold.clone());
+            Ok(doc.clone())
+        })
+        .map_err(OpError::io)?;
+    append_group_event(
+        home,
+        &updated,
+        "group.intake_close",
+        request,
+        json!({"intake_hold": hold}),
+    )?;
+    object(json!({"group": group_runtime::group(home, updated)}))
+}
+
+fn intake_open(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
+    let group = load(home, request)?;
+    authorize(&group, request)?;
+    let updated = store(home)?
+        .mutate(&group.group_id, |doc| {
+            doc.intake_hold = None;
+            Ok(doc.clone())
+        })
+        .map_err(OpError::io)?;
+    append_group_event(home, &updated, "group.intake_open", request, json!({}))?;
     object(json!({"group": group_runtime::group(home, updated)}))
 }
 

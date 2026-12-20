@@ -54,6 +54,7 @@ pub(super) fn handle(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     );
     let request = &normalized_request;
     let group = super::load(home, request)?;
+    super::require_intake_open(&group)?;
     let message_by = super::effective_message_author(home, request, &by)?;
     let key =
         first_non_blank_arg(request, &["idempotency_key", "client_request_id"]).unwrap_or_default();

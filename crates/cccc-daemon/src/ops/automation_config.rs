@@ -124,6 +124,7 @@ fn run_now(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
             "automation version changed; reload before running",
         ));
     }
+    super::messaging::require_intake_open(&group)?;
     match group.state {
         GroupState::Paused => {
             return Err(OpError::new(

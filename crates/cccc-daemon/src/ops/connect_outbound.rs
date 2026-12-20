@@ -430,6 +430,7 @@ fn recipient_snapshot(
         updated_at: String::new(),
         running: false,
         state: cccc_contracts::GroupState::Active,
+        intake_hold: None,
         active_scope_key: String::new(),
         scopes: vec![],
         automation: Default::default(),

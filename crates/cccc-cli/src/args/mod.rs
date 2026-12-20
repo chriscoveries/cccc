@@ -8,7 +8,7 @@ mod session_nodes;
 pub use session_nodes::SessionNodeAction;
 
 pub use actor::{ActorAction, ActorArgs, ActorTarget};
-pub use group::{GroupAction, GroupArgs};
+pub use group::{GroupAction, GroupArgs, GroupIntakeAction};
 pub use integrations::{
     ImAction, ImArgs, ImSetArgs, PromptArgs, SpaceAction, SpaceArgs, SpaceAuthAction,
     SpaceCredentialAction, SpaceJobsAction,

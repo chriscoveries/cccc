@@ -109,4 +109,32 @@ pub enum GroupAction {
         #[arg(long, default_value = "user")]
         by: String,
     },
+    /// Manage a Group's durable intake hold.
+    Intake {
+        #[command(subcommand)]
+        action: GroupIntakeAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GroupIntakeAction {
+    /// Close intake for a Group until explicitly reopened.
+    Close {
+        /// Target Group ID.
+        group_id: String,
+        /// Identity recorded as closing intake.
+        #[arg(long, default_value = "user")]
+        by: String,
+        /// Optional reason recorded on the hold.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Reopen intake for a Group.
+    Open {
+        /// Target Group ID.
+        group_id: String,
+        /// Author identity: user or an agent ID.
+        #[arg(long, default_value = "user")]
+        by: String,
+    },
 }

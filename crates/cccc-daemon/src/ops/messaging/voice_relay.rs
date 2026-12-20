@@ -74,6 +74,7 @@ pub(super) fn group(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
 
 pub(super) fn record(home: &HomeLayout, request: &DaemonRequest) -> OpResult {
     let group = super::load(home, request)?;
+    super::require_intake_open(&group)?;
     let proposal_id = required_arg(request, "proposal_id")?;
     if proposal_id.len() > 256 || request.args.contains_key("corrects") {
         return Err(OpError::new("invalid_args", "Invalid Voice relay proposal"));

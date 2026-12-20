@@ -111,6 +111,7 @@ pub(super) fn deliver(
     let group = GroupStore::new(home.clone())
         .and_then(|store| store.load(&message.target.group_id))
         .map_err(OpError::not_found)?;
+    super::messaging::require_intake_open(&group)?;
     for recipient in &message.recipients {
         if recipient.id == "user" {
             continue;

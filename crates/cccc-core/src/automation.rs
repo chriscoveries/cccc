@@ -360,7 +360,7 @@ pub fn notify_idle_mail(
     }
     let store = GroupStore::new(home.clone())?;
     let group = store.load(group_id)?;
-    if matches!(group.state, GroupState::Active | GroupState::Idle) {
+    if matches!(group.state, GroupState::Active | GroupState::Idle) && !group.intake_closed() {
         tick_unread(
             home,
             &store,
@@ -384,7 +384,7 @@ fn tick_group_inner(
     let store = GroupStore::new(home.clone())?;
     let mut result = TickResult::default();
     let group = store.load(group_id)?;
-    if matches!(group.state, GroupState::Paused | GroupState::Stopped) {
+    if matches!(group.state, GroupState::Paused | GroupState::Stopped) || group.intake_closed() {
         return Ok(result);
     }
     let mut state = state::load(&store, group_id)?;

@@ -22,6 +22,14 @@ pub struct Scope {
     pub git_remote: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntakeHold {
+    pub closed_by: String,
+    pub closed_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GroupDoc {
     pub v: u8,
@@ -38,6 +46,8 @@ pub struct GroupDoc {
     pub running: bool,
     #[serde(default)]
     pub state: GroupState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intake_hold: Option<IntakeHold>,
     #[serde(default)]
     pub active_scope_key: String,
     #[serde(default)]
@@ -48,6 +58,12 @@ pub struct GroupDoc {
     pub automation: Map<String, Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl GroupDoc {
+    pub fn intake_closed(&self) -> bool {
+        self.intake_hold.is_some()
+    }
 }
 
 /// Read automation timing from the canonical automation document, with a
@@ -99,6 +115,7 @@ impl GroupStore {
             updated_at: now,
             running: false,
             state: GroupState::Active,
+            intake_hold: None,
             active_scope_key: String::new(),
             scopes: Vec::new(),
             actors: Vec::new(),

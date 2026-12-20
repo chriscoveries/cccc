@@ -1,0 +1,275 @@
+use crate::dispatch::dispatch;
+use cccc_contracts::{Actor, DaemonRequest, Event, GroupState};
+use cccc_core::context::ContextStore;
+use cccc_core::{GroupStore, HomeLayout, IntakeHold, ledger};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+fn req(op: &str, args: Value) -> DaemonRequest {
+    DaemonRequest {
+        v: 1,
+        op: op.into(),
+        args: args.as_object().expect("args object").clone(),
+    }
+}
+
+fn setup_group() -> (tempfile::TempDir, HomeLayout, String) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+    let store = GroupStore::new(home.clone()).expect("store");
+    let group = store.create("intake test", "").expect("group");
+    store
+        .mutate(&group.group_id, |doc| {
+            let mut lead = Actor::new("lead");
+            lead.enabled = true;
+            let mut peer = Actor::new("peer");
+            peer.enabled = true;
+            doc.actors = vec![lead, peer];
+            doc.state = GroupState::Active;
+            doc.running = true;
+            Ok(())
+        })
+        .expect("actors");
+    (temp, home, group.group_id)
+}
+
+fn ledger_events(home: &HomeLayout, group_id: &str) -> Vec<Event> {
+    let path = GroupStore::new(home.clone())
+        .expect("store")
+        .ledger_path(group_id)
+        .expect("ledger path");
+    ledger::read_all(&path).expect("read ledger")
+}
+
+#[test]
+fn older_group_yaml_without_intake_hold_loads_open() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+    let store = GroupStore::new(home.clone()).expect("store");
+    let group = store.create("legacy group", "").expect("group");
+    let group_yaml = home.groups_dir().join(&group.group_id).join("group.yaml");
+    let content = std::fs::read_to_string(&group_yaml).expect("read group.yaml");
+    assert!(
+        !content.contains("intake_hold"),
+        "open group.yaml should omit intake_hold for backwards compatibility"
+    );
+
+    let reloaded = GroupStore::new(home)
+        .expect("fresh store")
+        .load(&group.group_id)
+        .expect("load");
+    assert_eq!(reloaded.v, 1);
+    assert_eq!(reloaded.intake_hold, None);
+    assert!(!reloaded.intake_closed());
+}
+
+#[test]
+fn close_persists_across_reload_reports_in_show_and_open_clears() {
+    let (_temp, home, group_id) = setup_group();
+
+    let open_show = dispatch(&home, &req("group_show", json!({"group_id": group_id})));
+    assert!(open_show.ok, "{open_show:?}");
+    assert_eq!(open_show.result["group"]["intake_hold"], Value::Null);
+
+    let closed = dispatch(
+        &home,
+        &req(
+            "group_intake_close",
+            json!({"group_id": group_id, "by": "user", "reason": "maintenance window"}),
+        ),
+    );
+    assert!(closed.ok, "{closed:?}");
+    let hold: IntakeHold =
+        serde_json::from_value(closed.result["group"]["intake_hold"].clone()).expect("intake_hold");
+    assert_eq!(hold.closed_by, "user");
+    assert_eq!(hold.reason, "maintenance window");
+    assert!(chrono::DateTime::parse_from_rfc3339(&hold.closed_at).is_ok());
+
+    let reloaded = GroupStore::new(home.clone())
+        .expect("fresh store")
+        .load(&group_id)
+        .expect("reload");
+    assert_eq!(reloaded.intake_hold.as_ref(), Some(&hold));
+    assert!(reloaded.intake_closed());
+
+    let closed_show = dispatch(&home, &req("group_show", json!({"group_id": group_id})));
+    assert!(closed_show.ok, "{closed_show:?}");
+    assert_eq!(
+        closed_show.result["group"]["intake_hold"]["closed_by"],
+        "user"
+    );
+    assert_eq!(
+        closed_show.result["group"]["intake_hold"]["reason"],
+        "maintenance window"
+    );
+
+    let opened = dispatch(
+        &home,
+        &req(
+            "group_intake_open",
+            json!({"group_id": group_id, "by": "user"}),
+        ),
+    );
+    assert!(opened.ok, "{opened:?}");
+    assert_eq!(opened.result["group"]["intake_hold"], Value::Null);
+
+    let reloaded_open = GroupStore::new(home)
+        .expect("fresh store")
+        .load(&group_id)
+        .expect("reload");
+    assert_eq!(reloaded_open.intake_hold, None);
+    assert!(!reloaded_open.intake_closed());
+}
+
+#[test]
+fn held_group_refuses_all_write_entry_points_without_ledger_or_wake() {
+    let (temp, home, group_id) = setup_group();
+    let src_store = GroupStore::new(home.clone()).expect("store");
+    let src_group = src_store.create("sender group", "").expect("sender group");
+
+    // Seed one message before closing intake so reply and message_deliver have a valid target.
+    let seeded = dispatch(
+        &home,
+        &req(
+            "send",
+            json!({"group_id": group_id, "by": "user", "to": ["lead"], "text": "seed", "message_mode": "send"}),
+        ),
+    );
+    assert!(seeded.ok, "{seeded:?}");
+    let seed_event_id = seeded.result["event"]["id"]
+        .as_str()
+        .expect("seed event id")
+        .to_owned();
+
+    // Pause the group and close intake so we can verify neither state nor running flips.
+    src_store
+        .mutate(&group_id, |doc| {
+            doc.state = GroupState::Paused;
+            doc.running = false;
+            for actor in &mut doc.actors {
+                actor.enabled = false;
+            }
+            doc.automation = json!({
+                "version": 1,
+                "rules": [{
+                    "id": "rule-1",
+                    "enabled": true,
+                    "trigger": {"kind": "interval", "seconds": 1},
+                    "action": {"kind": "notify", "to": ["lead"], "title": "ping", "message": "hi"}
+                }]
+            })
+            .as_object()
+            .expect("automation object")
+            .clone();
+            Ok(())
+        })
+        .expect("pause group");
+
+    let closed = dispatch(
+        &home,
+        &req(
+            "group_intake_close",
+            json!({"group_id": group_id, "by": "user", "reason": "freeze"}),
+        ),
+    );
+    assert!(closed.ok, "{closed:?}");
+
+    let before_target = ledger_events(&home, &group_id).len();
+    let before_source = ledger_events(&home, &src_group.group_id).len();
+
+    let file_path = temp.path().join("note.txt");
+    std::fs::write(&file_path, b"hello").expect("write note");
+
+    let cases = [
+        (
+            "send",
+            json!({"group_id": group_id, "by": "user", "to": ["lead"], "text": "hi", "message_mode": "send"}),
+        ),
+        (
+            "send_mail",
+            json!({"group_id": group_id, "by": "user", "to": ["lead"], "text": "hi mail", "message_mode": "mail"}),
+        ),
+        (
+            "reply",
+            json!({"group_id": group_id, "by": "user", "reply_to": seed_event_id, "text": "re", "message_mode": "send"}),
+        ),
+        (
+            "reply_mail",
+            json!({"group_id": group_id, "by": "user", "reply_to": seed_event_id, "text": "re mail", "message_mode": "mail"}),
+        ),
+        (
+            "send_files",
+            json!({"group_id": group_id, "by": "user", "to": ["lead"], "text": "file", "paths": [file_path.to_string_lossy()]}),
+        ),
+        (
+            "tracked_send",
+            json!({"group_id": group_id, "by": "user", "to": ["lead"], "text": "tracked", "title": "Task"}),
+        ),
+        (
+            "send_cross_group",
+            json!({"group_id": src_group.group_id, "dst_group_id": group_id, "by": "user", "to": ["lead"], "text": "relay"}),
+        ),
+        (
+            "message_deliver",
+            json!({"group_id": group_id, "by": "user", "source_event_id": seed_event_id, "actor_ids": ["lead"]}),
+        ),
+        (
+            "system_notify",
+            json!({"group_id": group_id, "by": "system", "to": ["lead"], "title": "t", "message": "m"}),
+        ),
+        (
+            "group_automation_run_now",
+            json!({"group_id": group_id, "by": "user", "rule_id": "rule-1"}),
+        ),
+    ];
+
+    for (label, args) in cases {
+        let op = match label {
+            "send_mail" => "send",
+            "reply_mail" => "reply",
+            other => other,
+        };
+        let response = dispatch(&home, &req(op, args));
+        assert!(!response.ok, "{label} should be refused: {response:?}");
+        let error = response.error.expect("error payload");
+        assert_eq!(
+            error.code, "group_intake_closed",
+            "{label} returned wrong error code: {error:?}"
+        );
+        assert_eq!(
+            error.details.get("retryable"),
+            Some(&Value::Bool(true)),
+            "{label} must mark retryable"
+        );
+    }
+
+    // Core automation tick and idle mail notice produce no notifications or actions when held.
+    let actors = HashSet::from(["lead".to_owned(), "peer".to_owned()]);
+    let tick = cccc_core::automation::tick_group_with_idle_actors(
+        &home, &group_id, true, &actors, &actors,
+    )
+    .expect("tick");
+    assert!(tick.notifications.is_empty());
+    assert!(tick.actions.is_empty());
+    let mail_notice =
+        cccc_core::automation::notify_idle_mail(&home, &group_id, &actors).expect("mail notice");
+    assert!(mail_notice.notifications.is_empty());
+
+    // Nothing appended to either ledger and no task created by tracked_send.
+    assert_eq!(ledger_events(&home, &group_id).len(), before_target);
+    assert_eq!(
+        ledger_events(&home, &src_group.group_id).len(),
+        before_source
+    );
+    let context = ContextStore::new(home.clone())
+        .expect("context store")
+        .load(&group_id)
+        .expect("load context");
+    assert!(context.tasks.is_empty());
+
+    // Group remains paused, stopped, and actors disabled.
+    let after = src_store.load(&group_id).expect("reload");
+    assert_eq!(after.state, GroupState::Paused);
+    assert!(!after.running);
+    assert!(after.actors.iter().all(|actor| !actor.enabled));
+}

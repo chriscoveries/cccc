@@ -50,6 +50,7 @@ fn group_snapshot(home: &cccc_core::HomeLayout, group: GroupDoc) -> Value {
         object.remove(actors::WEB_MODEL_BROWSER_TARGETS_KEY);
         object.insert("desired_running".into(), Value::Bool(desired_running));
         object.insert("runtime_status".into(), runtime_status.clone());
+        object.entry("intake_hold").or_insert(Value::Null);
         if available {
             object.insert("running".into(), runtime_status["runtime_running"].clone());
         } else {

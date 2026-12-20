@@ -10,6 +10,7 @@ pub(super) fn wake_message_targets(
     by: &str,
     data: &Map<String, Value>,
 ) -> Result<GroupDoc, OpError> {
+    super::require_intake_open(&group)?;
     if by == "user" {
         let mut event = Event::new("chat.message", &group.group_id);
         event.by = by.to_owned();
@@ -66,6 +67,7 @@ pub(super) fn activate_message_targets(
     group: GroupDoc,
     target_ids: &[String],
 ) -> Result<GroupDoc, OpError> {
+    super::require_intake_open(&group)?;
     if target_ids.is_empty() {
         return Ok(group);
     }
@@ -180,6 +182,39 @@ mod tests {
             let data = json!({"to":["@all"]}).as_object().expect("data").clone();
             let result = wake_message_targets(&home, group, "user", &data).expect("send");
             let persisted = store.load(&result.group_id).expect("load group");
+            assert_eq!(persisted.state, state);
+            assert!(!persisted.running);
+            assert!(!persisted.actors[0].enabled);
+        }
+    }
+
+    #[test]
+    fn intake_hold_blocks_user_wake_and_preserves_state() {
+        for state in [GroupState::Paused, GroupState::Stopped] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let home = HomeLayout::from_path(temp.path()).expect("home");
+            let store = GroupStore::new(home.clone()).expect("store");
+            let group = store.create("held group", "").expect("create group");
+            let group = store
+                .mutate(&group.group_id, |group| {
+                    group.state = state;
+                    group.running = false;
+                    group.intake_hold = Some(cccc_core::IntakeHold {
+                        closed_by: "user".into(),
+                        closed_at: "2026-12-20T00:00:00Z".into(),
+                        reason: "hold".into(),
+                    });
+                    let mut actor = Actor::new("lead");
+                    actor.enabled = false;
+                    group.actors = vec![actor];
+                    Ok(group.clone())
+                })
+                .expect("held group");
+            let data = json!({"to":["lead"]}).as_object().expect("data").clone();
+            let err = wake_message_targets(&home, group.clone(), "user", &data)
+                .expect_err("held group must refuse wake");
+            assert_eq!(err.code, "group_intake_closed");
+            let persisted = store.load(&group.group_id).expect("load group");
             assert_eq!(persisted.state, state);
             assert!(!persisted.running);
             assert!(!persisted.actors[0].enabled);

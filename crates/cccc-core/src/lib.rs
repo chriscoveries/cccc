@@ -94,7 +94,7 @@ pub use capability_builtin::{
     USER_CONTROL_TOOL_NAMES, VOICE_SECRETARY_TASK_TOOL_NAMES, actor_base_tool_names,
     is_builtin_capability_pack_tool, web_model_tool_names,
 };
-pub use group::{GroupDoc, GroupStore, Scope};
+pub use group::{GroupDoc, GroupStore, IntakeHold, Scope};
 pub use home::{HomeError, HomeLayout};
 pub use registry::{GroupMeta, Registry};
 #[cfg(test)]

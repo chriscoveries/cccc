@@ -104,6 +104,28 @@ pub async fn run(client: &DaemonClient, home: &HomeLayout, args: GroupArgs) -> R
             let (op, args) = group_state_request(&group(home, group_id)?, &state, &by)?;
             call(client, op, args).await?
         }
+        GroupAction::Intake { action } => match action {
+            crate::args::GroupIntakeAction::Close {
+                group_id,
+                by,
+                reason,
+            } => {
+                call(
+                    client,
+                    "group_intake_close",
+                    json!({"group_id": group_id, "by": by, "reason": reason}),
+                )
+                .await?
+            }
+            crate::args::GroupIntakeAction::Open { group_id, by } => {
+                call(
+                    client,
+                    "group_intake_open",
+                    json!({"group_id": group_id, "by": by}),
+                )
+                .await?
+            }
+        },
     };
     crate::commands::actor::note_session_replaced(&response);
     print(response)
