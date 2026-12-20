@@ -1,4 +1,4 @@
-//! End-to-end fixture proofs for `cccc upgrade` (T1980): a real daemon-side
+//! End-to-end fixture proofs for `cccc upgrade`: a real daemon-side
 //! stub speaks the cccc IPC protocol over a unix socket, a fixture HTTP
 //! server plays the release API, and the real `cccc` binary performs the
 //! apply. No live host, daemon, or agent is touched.

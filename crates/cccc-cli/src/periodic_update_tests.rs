@@ -342,7 +342,10 @@ mod auto_upgrade_tick_tests {
             })
         }
 
-        fn stop_preserving_agents(&self, expected_pid: u32) -> Result<ShutdownReport> {
+        fn stop_preserving_agents(
+            &self,
+            expected_pid: u32,
+        ) -> Result<ShutdownReport, crate::daemon_lifecycle::StopFailure> {
             self.stop_calls.fetch_add(1, Ordering::SeqCst);
             let mut report = ShutdownReport::new(
                 expected_pid,
