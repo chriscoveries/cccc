@@ -173,6 +173,42 @@ impl SystemdControl for SystemctlClient {
     }
 }
 
+/// Systemd surface for hosts without systemd (or test fixtures that must not
+/// touch the host's real units): no unit is ever detected, so every code path
+/// degrades to the direct-daemon behaviour.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopSystemd;
+
+impl SystemdControl for NoopSystemd {
+    fn detect_unit(&self, _daemon_pid: u32) -> Option<String> {
+        None
+    }
+
+    fn inspect_unit(&self, _unit: &str) -> Result<SystemdUnitInfo> {
+        bail!("systemd is not in use on this host")
+    }
+
+    fn caller_in_unit(&self, _unit: &str) -> bool {
+        false
+    }
+
+    fn list_jobs(&self) -> Result<Vec<SystemdJob>> {
+        Ok(Vec::new())
+    }
+
+    fn cancel_job(&self, _job_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn start_unit(&self, _unit: &str) -> Result<()> {
+        bail!("systemd is not in use on this host")
+    }
+
+    fn run_detached_unit(&self, _spec: &DetachedUnitSpec) -> Result<()> {
+        bail!("systemd is not in use on this host")
+    }
+}
+
 /// Cancels queued `stop`/`restart`-family jobs targeting `unit`.
 /// Only jobs still `waiting` are cancelled: a job already `running` belongs
 /// to an operation in flight (possibly an operator's) and is left alone —

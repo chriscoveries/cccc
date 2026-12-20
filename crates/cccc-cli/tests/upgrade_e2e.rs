@@ -128,7 +128,9 @@ fn handle_conn(stream: std::os::unix::net::UnixStream, home: String, pid: u32) {
         match op {
             "ping" => respond(
                 &mut writer,
-                &format!("{{\"pid\":{pid},\"version\":\"{VERSION}\"}}"),
+                &format!(
+                    "{{\"pid\":{pid},\"version\":\"{VERSION}\",\"implementation\":\"rust\",\"compatibility\":\"cccc-rust-daemon-v2\"}}"
+                ),
             ),
             "groups" => respond(&mut writer, "{\"groups\":[{\"group_id\":\"g_fixture\"}]}"),
             "actor_list" => {
@@ -448,6 +450,7 @@ impl Fixture {
             .args(args)
             .env("CCCC_HOME", &self.home)
             .env("CCCC_UPGRADE_API_BASE_URL", &self.server.addr)
+            .env("CCCC_UPGRADE_NO_SYSTEMD", "1")
             .output()
             .expect("spawn cccc upgrade");
         let stdout = String::from_utf8_lossy(&output.stdout);
