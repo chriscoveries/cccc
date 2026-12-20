@@ -668,23 +668,33 @@ impl<'a> UpgradeEngine<'a> {
                 );
             }
         };
-        if lock_file.try_lock_exclusive().is_err() {
-            return UpgradeOutcome {
-                exit_code: EXIT_DEFERRED_OR_HELD,
-                attempt_id: attempt_id.to_owned(),
-                mode: req.mode.as_str().to_owned(),
-                status: "held".to_owned(),
-                from_version: crate::PRODUCT_VERSION.to_owned(),
-                target_version: None,
-                asset_name: None,
-                asset_sha256: None,
-                pre_pid: None,
-                post_pid: None,
-                preserved_agents: Vec::new(),
-                systemd_unit: None,
-                cancelled_jobs: Vec::new(),
-                message: "another upgrade attempt already holds upgrade.lock".to_owned(),
-            };
+        if let Err(err) = lock_file.try_lock_exclusive() {
+            // Only genuine contention means another attempt holds the lock;
+            // any other I/O error is a real failure, not a busy signal.
+            if upgrade_lock_contended(&err) {
+                return UpgradeOutcome {
+                    exit_code: EXIT_DEFERRED_OR_HELD,
+                    attempt_id: attempt_id.to_owned(),
+                    mode: req.mode.as_str().to_owned(),
+                    status: "held".to_owned(),
+                    from_version: crate::PRODUCT_VERSION.to_owned(),
+                    target_version: None,
+                    asset_name: None,
+                    asset_sha256: None,
+                    pre_pid: None,
+                    post_pid: None,
+                    preserved_agents: Vec::new(),
+                    systemd_unit: None,
+                    cancelled_jobs: Vec::new(),
+                    message: "another upgrade attempt already holds upgrade.lock".to_owned(),
+                };
+            }
+            return self.simple_failure(
+                attempt_id,
+                req,
+                crate::PRODUCT_VERSION.to_owned(),
+                format!("failed to acquire upgrade lock: {err}"),
+            );
         }
         let _lock_guard = lock_file;
 
@@ -1726,6 +1736,15 @@ fn verify_restarted_unit(unit_info: &SystemdUnitInfo, unit: &str, daemon_pid: u3
         );
     }
     Ok(())
+}
+
+/// True only when `try_lock_exclusive` failed because another process holds
+/// the lock — `WouldBlock` or the platform's lock-contended errno. Any other
+/// error (permissions, filesystem without lock support, EMFILE) is a real
+/// failure and must not be reported as "another upgrade is running".
+fn upgrade_lock_contended(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::WouldBlock
+        || err.raw_os_error() == fs2::lock_contended_error().raw_os_error()
 }
 
 fn backup_binary(source: &Path, backup_path: &Path, expected_sha256: &str) -> Result<()> {
@@ -3579,5 +3598,51 @@ mod tests {
         let base = spawn_fake_github_server(HashMap::new());
         let fetcher = HttpReleaseFetcher::with_api_base(base).expect("fetcher");
         assert!(fetcher.fetch_releases("ChesterRa/cccc").is_err());
+    }
+
+    #[test]
+    fn upgrade_lock_contended_only_matches_contention_errors() {
+        use std::io::ErrorKind;
+        assert!(upgrade_lock_contended(&std::io::Error::from(
+            ErrorKind::WouldBlock
+        )));
+        assert!(upgrade_lock_contended(&fs2::lock_contended_error()));
+        // Real I/O failures are not "another upgrade holds the lock".
+        assert!(!upgrade_lock_contended(&std::io::Error::from(
+            ErrorKind::PermissionDenied
+        )));
+        assert!(!upgrade_lock_contended(&std::io::Error::from(
+            ErrorKind::StorageFull
+        )));
+        assert!(!upgrade_lock_contended(&std::io::Error::other("boom")));
+    }
+
+    #[test]
+    fn apply_reports_held_only_for_real_lock_contention() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        paths.ensure_dirs().expect("dirs");
+
+        // A second holder of upgrade.lock makes this run report held.
+        let holder = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&paths.lock_file)
+            .expect("open lock");
+        holder.try_lock_exclusive().expect("take lock");
+
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+        let daemon = MockDaemon::new(exe_path, 9000, "0.4.78", vec![]);
+        let fetcher = HttpReleaseFetcher::new().expect("fetcher");
+        let systemd = MockSystemd::none();
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &systemd);
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_DEFERRED_OR_HELD);
+        assert_eq!(outcome.status, "held");
+        assert!(outcome.message.contains("already holds upgrade.lock"));
     }
 }
