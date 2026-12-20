@@ -138,7 +138,7 @@ impl LiveDaemonOps {
             if let Some(stripped) = raw.strip_suffix(" (deleted)") {
                 return Ok(PathBuf::from(stripped));
             }
-            return Ok(path);
+            Ok(path)
         }
         #[cfg(not(target_os = "linux"))]
         {
