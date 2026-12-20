@@ -14,6 +14,7 @@ use crate::upgrade::release::HttpReleaseFetcher;
 use crate::upgrade::systemd::SystemctlClient;
 
 pub const ENV_UPGRADE_API_BASE_URL: &str = "CCCC_UPGRADE_API_BASE_URL";
+pub const ENV_UPGRADE_NO_SYSTEMD: &str = "CCCC_UPGRADE_NO_SYSTEMD";
 
 #[must_use]
 pub fn resolve_mode(args: &UpgradeArgs) -> UpgradeMode {
@@ -184,8 +185,14 @@ pub async fn run(home: &HomeLayout, args: UpgradeArgs) -> Result<i32> {
     let outcome = tokio::task::spawn_blocking(move || -> Result<UpgradeOutcome> {
         let fetcher = build_http_fetcher()?;
         let daemon = LiveDaemonOps::new(home_owned, handle);
-        let systemd = SystemctlClient;
-        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &systemd);
+        let systemctl = SystemctlClient;
+        let noop = crate::upgrade::systemd::NoopSystemd;
+        let no_systemd = std::env::var(ENV_UPGRADE_NO_SYSTEMD)
+            .map(|value| matches!(value.trim(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let systemd: &dyn crate::upgrade::systemd::SystemdControl =
+            if no_systemd { &noop } else { &systemctl };
+        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, systemd);
         Ok(engine.run(&req))
     })
     .await??;
