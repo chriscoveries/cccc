@@ -93,6 +93,21 @@ impl ReleaseFetcher for HttpReleaseFetcher {
 
 /// Resolves the newest matching release and expected platform asset name
 /// without downloading the binary archive.
+pub fn compare_versions(live_version: &str, candidate_version: &str) -> Result<std::cmp::Ordering> {
+    let parse = |raw: &str, label: &str| -> Result<semver::Version> {
+        let trimmed = raw
+            .trim()
+            .strip_prefix('v')
+            .or_else(|| raw.trim().strip_prefix('V'))
+            .unwrap_or(raw.trim());
+        semver::Version::parse(trimmed)
+            .with_context(|| format!("invalid {label} semver `{raw}`"))
+    };
+    let live = parse(live_version, "live")?;
+    let candidate = parse(candidate_version, "target")?;
+    Ok(candidate.cmp(&live))
+}
+
 pub fn check_release(
     fetcher: &dyn ReleaseFetcher,
     repo: &str,
@@ -103,21 +118,30 @@ pub fn check_release(
 ) -> Result<ReleaseCandidate> {
     let releases = fetcher.fetch_releases(repo)?;
     let selected = select_release(&releases, channel, requested_tag)?;
-    let version = selected.normalized_version().to_owned();
     let asset_name = platform_asset_name(&selected.tag_name, os, arch)?;
+    let _sums_asset = selected.find_asset(SHA256SUMS_ASSET_NAME).ok_or_else(|| {
+        anyhow::anyhow!(
+            "release {} is missing required `{}` asset",
+            selected.tag_name,
+            SHA256SUMS_ASSET_NAME
+        )
+    })?;
+    let _archive_asset = selected.find_asset(&asset_name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "release {} does not contain expected platform asset `{}`",
+            selected.tag_name,
+            asset_name
+        )
+    })?;
     Ok(ReleaseCandidate {
         tag_name: selected.tag_name.clone(),
-        version,
+        version: selected.normalized_version().to_owned(),
         asset_name,
         prerelease: selected.prerelease,
         html_url: selected.html_url.clone(),
     })
 }
 
-/// Fetches release metadata, downloads `SHA256SUMS` and the platform archive,
-/// verifies the archive bytes against `SHA256SUMS` BEFORE extracting or
-/// touching disk (failing closed on missing sum or mismatch), and returns the
-/// extracted binary bytes and metadata.
 pub fn fetch_and_verify_release(
     fetcher: &dyn ReleaseFetcher,
     repo: &str,
@@ -126,9 +150,29 @@ pub fn fetch_and_verify_release(
     os: &str,
     arch: &str,
 ) -> Result<VerifiedRelease> {
+    fetch_and_verify_release_with_min_version(fetcher, repo, channel, requested_tag, os, arch, None)
+}
+
+pub fn fetch_and_verify_release_with_min_version(
+    fetcher: &dyn ReleaseFetcher,
+    repo: &str,
+    channel: &str,
+    requested_tag: Option<&str>,
+    os: &str,
+    arch: &str,
+    min_version: Option<&str>,
+) -> Result<VerifiedRelease> {
     let releases = fetcher.fetch_releases(repo)?;
     let selected = select_release(&releases, channel, requested_tag)?;
     let version = selected.normalized_version().to_owned();
+    if let Some(live) = min_version
+        && compare_versions(live, &version)? == std::cmp::Ordering::Less
+    {
+        bail!(
+            "refusing downgrade: target release {} ({version}) is older than live version {live}",
+            selected.tag_name
+        );
+    }
     let asset_name = platform_asset_name(&selected.tag_name, os, arch)?;
 
     let sums_asset = selected.find_asset(SHA256SUMS_ASSET_NAME).ok_or_else(|| {
