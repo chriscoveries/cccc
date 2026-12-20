@@ -1466,6 +1466,17 @@ impl<'a> UpgradeEngine<'a> {
                         restored.version
                     );
                 }
+                if restored.binary_sha256 != pre.binary_sha256 {
+                    bail!(
+                        "restored live daemon binary sha256 mismatch: expected {}, got {}",
+                        pre.binary_sha256,
+                        restored.binary_sha256
+                    );
+                }
+                if let Some(unit) = systemd_unit.as_deref() {
+                    let post_unit = self.systemd.inspect_unit(unit)?;
+                    verify_restarted_unit(&post_unit, unit, restored.pid)?;
+                }
                 Ok(restored)
             });
 
@@ -1694,6 +1705,24 @@ fn validate_keep_agents_report(report: &ShutdownReport, pre: &DaemonSnapshot) ->
     Ok(())
 }
 
+/// Verifies the systemd unit is genuinely running the daemon we just
+/// restarted: active, with MainPID on the daemon process when the unit
+/// reports one (MainPID 0 means "no main process recorded" — nothing to
+/// contradict).
+fn verify_restarted_unit(unit_info: &SystemdUnitInfo, unit: &str, daemon_pid: u32) -> Result<()> {
+    if unit_info.active_state != "active" {
+        bail!("systemd unit {unit} ActiveState={}", unit_info.active_state);
+    }
+    if unit_info.main_pid != 0 && unit_info.main_pid != daemon_pid {
+        bail!(
+            "systemd unit {unit} MainPID {} does not match daemon PID {}",
+            unit_info.main_pid,
+            daemon_pid
+        );
+    }
+    Ok(())
+}
+
 fn backup_binary(source: &Path, backup_path: &Path, expected_sha256: &str) -> Result<()> {
     let bytes = fs::read(source)
         .with_context(|| format!("failed to read current binary {}", source.display()))?;
@@ -1913,6 +1942,7 @@ mod tests {
         fail_snapshot: bool,
         swapped_once: bool,
         auto_restart_on_stop: bool,
+        sticky_post_swap_sha256: bool,
     }
 
     struct MockDaemon {
@@ -2028,6 +2058,9 @@ mod tests {
                 // Rollback restart
                 if !st.stale_pid_on_restart {
                     st.pid += 100;
+                }
+                if !st.sticky_post_swap_sha256 {
+                    st.post_swap_sha256 = None;
                 }
                 if st.fail_restore_version {
                     st.version = "0.0.0-broken".to_owned();
@@ -3347,6 +3380,62 @@ mod tests {
         assert_eq!(outcome.status, "failed");
         assert!(read_recovery_hold(&paths).expect("read hold").is_some());
         assert!(check_apply_blocked(&paths).is_some());
+    }
+
+    #[test]
+    fn rollback_holds_when_restored_daemon_runs_a_different_binary() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        // Post-swap the live daemon reports a foreign binary sha (triggers
+        // rollback); after the restore it STILL reports that sha — the
+        // "restored" daemon is not running the backup, so recovery must
+        // hold instead of reporting a clean rollback.
+        let daemon = MockDaemon::new(exe_path.clone(), 6100, "0.4.78", vec!["agent-a"]);
+        {
+            let mut st = daemon.state.lock().expect("lock");
+            st.post_swap_sha256 = Some("f".repeat(64));
+            st.sticky_post_swap_sha256 = true;
+        }
+        let systemd = MockSystemd::none();
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &systemd)
+            .with_ready_timeout(Duration::from_secs(2));
+
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_FAIL);
+        assert!(outcome.message.contains("sha256"), "{}", outcome.message);
+        assert!(read_recovery_hold(&paths).expect("read hold").is_some());
+    }
+
+    #[test]
+    fn verify_restarted_unit_requires_active_state_and_matching_main_pid() {
+        let mut info = cccc_unit_info("active", "control-group");
+        info.main_pid = 0;
+        assert!(verify_restarted_unit(&info, "cccc.service", 4242).is_ok());
+
+        info.main_pid = 4242;
+        assert!(verify_restarted_unit(&info, "cccc.service", 4242).is_ok());
+
+        info.main_pid = 9999;
+        let err = verify_restarted_unit(&info, "cccc.service", 4242)
+            .expect_err("MainPID mismatch must fail");
+        assert!(err.to_string().contains("MainPID"), "{err}");
+
+        info.main_pid = 4242;
+        info.active_state = "activating".to_owned();
+        let err = verify_restarted_unit(&info, "cccc.service", 4242)
+            .expect_err("non-active unit must fail");
+        assert!(err.to_string().contains("ActiveState"), "{err}");
     }
 
     #[test]
