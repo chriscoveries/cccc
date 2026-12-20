@@ -100,8 +100,7 @@ pub fn compare_versions(live_version: &str, candidate_version: &str) -> Result<s
             .strip_prefix('v')
             .or_else(|| raw.trim().strip_prefix('V'))
             .unwrap_or(raw.trim());
-        semver::Version::parse(trimmed)
-            .with_context(|| format!("invalid {label} semver `{raw}`"))
+        semver::Version::parse(trimmed).with_context(|| format!("invalid {label} semver `{raw}`"))
     };
     let live = parse(live_version, "live")?;
     let candidate = parse(candidate_version, "target")?;

@@ -20,7 +20,10 @@ use serde_json::{Value, json};
 
 use crate::commands::common::call;
 use crate::daemon_lifecycle::{self, Receipt, StopIntent};
-use crate::upgrade::release::{ReleaseFetcher, check_release, compare_versions, fetch_and_verify_release, fetch_and_verify_release_with_min_version};
+use crate::upgrade::release::{
+    ReleaseFetcher, check_release, compare_versions, fetch_and_verify_release,
+    fetch_and_verify_release_with_min_version,
+};
 use crate::upgrade::systemd::{
     SystemdControl, SystemdUnitInfo, cancel_queued_stop_or_restart_jobs,
 };
@@ -210,12 +213,9 @@ impl LiveDaemonOps {
                 if !running {
                     continue;
                 }
-                let actor_id = actor
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("running actor in group {group_id} missing string `id`")
-                    })?;
+                let actor_id = actor.get("id").and_then(Value::as_str).ok_or_else(|| {
+                    anyhow::anyhow!("running actor in group {group_id} missing string `id`")
+                })?;
                 let actor_created_at = actor
                     .get("created_at")
                     .or_else(|| actor.get("actor_created_at"))
@@ -237,8 +237,11 @@ impl LiveDaemonOps {
             }
         }
         identities.sort_by(|a, b| {
-            (&a.group_id, &a.actor_id, &a.actor_created_at)
-                .cmp(&(&b.group_id, &b.actor_id, &b.actor_created_at))
+            (&a.group_id, &a.actor_id, &a.actor_created_at).cmp(&(
+                &b.group_id,
+                &b.actor_id,
+                &b.actor_created_at,
+            ))
         });
         Ok(identities)
     }
@@ -1032,7 +1035,8 @@ impl<'a> UpgradeEngine<'a> {
                     recovery_errors.push(format!("restart failed: {restart_err}"));
                 }
             } else {
-                recovery_errors.push("restart skipped: prior binary not verified on disk".to_owned());
+                recovery_errors
+                    .push("restart skipped: prior binary not verified on disk".to_owned());
             }
             let message = self.record_recovery_errors(
                 attempt_id,
@@ -1084,7 +1088,8 @@ impl<'a> UpgradeEngine<'a> {
                     recovery_errors.push(format!("restart failed: {restart_err}"));
                 }
             } else {
-                recovery_errors.push("restart skipped: prior binary not verified on disk".to_owned());
+                recovery_errors
+                    .push("restart skipped: prior binary not verified on disk".to_owned());
             }
             let message = self.record_recovery_errors(
                 attempt_id,
@@ -1127,7 +1132,12 @@ impl<'a> UpgradeEngine<'a> {
         }
 
         // 10. Post-swap health check.
-        let health = self.verify_post_swap_health(&pre, &verified.version, &expected_bin_sha, systemd_unit.as_deref());
+        let health = self.verify_post_swap_health(
+            &pre,
+            &verified.version,
+            &expected_bin_sha,
+            systemd_unit.as_deref(),
+        );
         match health {
             Ok(post) => {
                 let mut outcome = UpgradeOutcome {
@@ -1174,11 +1184,7 @@ impl<'a> UpgradeEngine<'a> {
         }
     }
 
-    fn restart_daemon_only(
-        &self,
-        exe_path: &Path,
-        systemd_unit: Option<&str>,
-    ) -> Result<()> {
+    fn restart_daemon_only(&self, exe_path: &Path, systemd_unit: Option<&str>) -> Result<()> {
         if let Some(unit) = systemd_unit {
             // Under systemd (especially Restart=always + KillMode=control-group),
             // never call `systemctl stop`. Always inspect live state; if reinspection
@@ -1403,10 +1409,7 @@ impl<'a> UpgradeEngine<'a> {
                 };
                 let message = match write_recovery_hold(&self.paths, &hold) {
                     Ok(()) => hold.reason.clone(),
-                    Err(err) => format!(
-                        "{}; failed to persist recovery hold: {err}",
-                        hold.reason
-                    ),
+                    Err(err) => format!("{}; failed to persist recovery hold: {err}", hold.reason),
                 };
 
                 let mut outcome = UpgradeOutcome {
@@ -2453,7 +2456,12 @@ mod tests {
         let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
         let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
 
-        let daemon = Arc::new(MockDaemon::new(exe_path.clone(), 3200, "0.4.78", vec!["agent-a"]));
+        let daemon = Arc::new(MockDaemon::new(
+            exe_path.clone(),
+            3200,
+            "0.4.78",
+            vec!["agent-a"],
+        ));
         let systemd = MockSystemd {
             state: Mutex::new(MockSystemdState {
                 unit: Some("cccc.service".to_owned()),
@@ -2478,7 +2486,10 @@ mod tests {
         let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(outcome.exit_code, EXIT_OK);
         let st = daemon.state.lock().expect("lock");
-        assert_eq!(st.bytes_on_disk_at_stop.first().map(Vec::as_slice), Some(new_bytes.as_slice()));
+        assert_eq!(
+            st.bytes_on_disk_at_stop.first().map(Vec::as_slice),
+            Some(new_bytes.as_slice())
+        );
     }
 
     #[test]
@@ -2494,7 +2505,12 @@ mod tests {
         let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
         let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
 
-        let daemon = Arc::new(MockDaemon::new(exe_path.clone(), 3300, "0.4.78", vec!["agent-a"]));
+        let daemon = Arc::new(MockDaemon::new(
+            exe_path.clone(),
+            3300,
+            "0.4.78",
+            vec!["agent-a"],
+        ));
         let systemd = MockSystemd {
             state: Mutex::new(MockSystemdState {
                 unit: Some("cccc.service".to_owned()),
@@ -2518,7 +2534,10 @@ mod tests {
         let engine = UpgradeEngine::new(paths, &fetcher, daemon.as_ref(), &systemd)
             .with_ready_timeout(Duration::from_secs(2));
         let _ = engine.run(&base_request(UpgradeMode::Apply, None));
-        assert_eq!(systemd.state.lock().expect("lock").started_units, vec!["cccc.service"]);
+        assert_eq!(
+            systemd.state.lock().expect("lock").started_units,
+            vec!["cccc.service"]
+        );
     }
 
     #[test]
@@ -2540,7 +2559,10 @@ mod tests {
         let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &MockSystemd::none());
         let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(outcome.exit_code, EXIT_FAIL);
-        assert_eq!(daemon.state.lock().expect("lock").start_calls, vec![exe_path.clone()]);
+        assert_eq!(
+            daemon.state.lock().expect("lock").start_calls,
+            vec![exe_path.clone()]
+        );
         assert!(!daemon.state.lock().expect("lock").daemon_down);
 
         let daemon2 = MockDaemon::new(exe_path.clone(), 4101, "0.4.78", vec!["agent-a"]);
@@ -2580,7 +2602,11 @@ mod tests {
         let engine = UpgradeEngine::new(paths.clone(), &fetcher, &daemon, &MockSystemd::none());
         let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(outcome.exit_code, EXIT_FAIL);
-        assert!(outcome.message.contains("keep-agents shutdown validation failed"));
+        assert!(
+            outcome
+                .message
+                .contains("keep-agents shutdown validation failed")
+        );
         assert!(outcome.message.contains("restart failed"));
         assert!(read_recovery_hold(&paths).expect("read").is_some());
     }
@@ -2602,13 +2628,15 @@ mod tests {
             owner_id: None,
         };
 
-        let mut partial = ShutdownReport::new(100, "req-1".to_owned(), ShutdownMode::PreserveAgents);
+        let mut partial =
+            ShutdownReport::new(100, "req-1".to_owned(), ShutdownMode::PreserveAgents);
         partial.retained.push(a.clone());
         let err = validate_keep_agents_report(&partial, &[a.clone(), b.clone()])
             .expect_err("partial retention must fail");
         assert!(err.to_string().contains("g1/agent-b"));
 
-        let mut recreated = ShutdownReport::new(100, "req-2".to_owned(), ShutdownMode::PreserveAgents);
+        let mut recreated =
+            ShutdownReport::new(100, "req-2".to_owned(), ShutdownMode::PreserveAgents);
         recreated.retained.push(a.clone());
         recreated.retained.push(AgentIdentity {
             actor_created_at: "2026-12-19T00:00:00Z".to_owned(),
@@ -2670,7 +2698,11 @@ mod tests {
         let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(outcome.exit_code, EXIT_ROLLED_BACK);
         assert_eq!(outcome.status, "rolled_back");
-        assert!(outcome.message.contains("live daemon binary sha256 mismatch"));
+        assert!(
+            outcome
+                .message
+                .contains("live daemon binary sha256 mismatch")
+        );
     }
 
     #[test]
@@ -2711,7 +2743,11 @@ mod tests {
             .with_ready_timeout(Duration::from_secs(2));
         let outcome2 = engine2.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(outcome2.exit_code, EXIT_FAIL);
-        assert!(outcome2.message.contains("PID did not change from failed pid"));
+        assert!(
+            outcome2
+                .message
+                .contains("PID did not change from failed pid")
+        );
         assert!(read_recovery_hold(&paths2).expect("read").is_some());
     }
 
@@ -2755,7 +2791,11 @@ mod tests {
         let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(outcome.exit_code, EXIT_DEFERRED_OR_HELD);
         assert_eq!(outcome.status, "held");
-        assert!(outcome.message.contains("daemon changed during upgrade preparation"));
+        assert!(
+            outcome
+                .message
+                .contains("daemon changed during upgrade preparation")
+        );
         assert!(daemon.state.lock().expect("lock").stop_calls.is_empty());
         assert_eq!(fs::read(&exe_path).expect("read"), b"cccc-binary-0.4.78");
     }
@@ -2789,7 +2829,10 @@ mod tests {
         owned.insert("502".to_owned());
         let cancelled = cancel_queued_stop_or_restart_jobs(&systemd, "cccc.service", &owned);
         assert_eq!(cancelled, vec!["502"]);
-        assert_eq!(systemd.state.lock().expect("lock").cancelled_jobs, vec!["502"]);
+        assert_eq!(
+            systemd.state.lock().expect("lock").cancelled_jobs,
+            vec!["502"]
+        );
     }
 
     #[test]
@@ -2847,7 +2890,10 @@ mod tests {
         let engine2 = UpgradeEngine::new(paths2, &fetcher, &daemon, &MockSystemd::none());
         let chk2 = engine2.run(&req);
         assert_eq!(chk2.exit_code, EXIT_FAIL);
-        assert!(chk2.message.contains("does not contain expected platform asset"));
+        assert!(
+            chk2.message
+                .contains("does not contain expected platform asset")
+        );
     }
 
     #[test]
@@ -3039,14 +3085,29 @@ mod tests {
         let paths_c = UpgradePaths::from_root(temp.path().join("home-c"));
 
         // Tick 1 across the 3-host fleet.
-        let a1 = UpgradeEngine::new(paths_a.clone(), &good_fetcher, &daemon_a, &MockSystemd::none())
-            .with_ready_timeout(Duration::from_secs(2))
-            .run(&base_request(UpgradeMode::Apply, None));
-        let b1 = UpgradeEngine::new(paths_b.clone(), &transient_fetcher, &daemon_b, &MockSystemd::none())
-            .run(&base_request(UpgradeMode::Apply, None));
-        let c1 = UpgradeEngine::new(paths_c.clone(), &good_fetcher, &daemon_c, &MockSystemd::none())
-            .with_ready_timeout(Duration::from_secs(2))
-            .run(&base_request(UpgradeMode::Apply, None));
+        let a1 = UpgradeEngine::new(
+            paths_a.clone(),
+            &good_fetcher,
+            &daemon_a,
+            &MockSystemd::none(),
+        )
+        .with_ready_timeout(Duration::from_secs(2))
+        .run(&base_request(UpgradeMode::Apply, None));
+        let b1 = UpgradeEngine::new(
+            paths_b.clone(),
+            &transient_fetcher,
+            &daemon_b,
+            &MockSystemd::none(),
+        )
+        .run(&base_request(UpgradeMode::Apply, None));
+        let c1 = UpgradeEngine::new(
+            paths_c.clone(),
+            &good_fetcher,
+            &daemon_c,
+            &MockSystemd::none(),
+        )
+        .with_ready_timeout(Duration::from_secs(2))
+        .run(&base_request(UpgradeMode::Apply, None));
         assert_eq!(a1.status, "applied");
         assert_eq!(b1.exit_code, EXIT_FAIL);
         assert_eq!(c1.exit_code, EXIT_ROLLED_BACK);
@@ -3062,9 +3123,15 @@ mod tests {
             .run(&base_request(UpgradeMode::Apply, None));
 
         assert_eq!(a2.status, "up_to_date");
-        assert_eq!(daemon_a.state.lock().expect("lock").stop_calls.len(), stops_a_before);
+        assert_eq!(
+            daemon_a.state.lock().expect("lock").stop_calls.len(),
+            stops_a_before
+        );
         assert_eq!(b2.status, "applied");
-        assert_eq!(daemon_b.snapshot().expect("b").running_agents, vec!["agent-b"]);
+        assert_eq!(
+            daemon_b.snapshot().expect("b").running_agents,
+            vec!["agent-b"]
+        );
         assert_eq!(c2.exit_code, EXIT_DEFERRED_OR_HELD);
         assert_eq!(c2.status, "held");
         assert_eq!(daemon_c.snapshot().expect("c").version, "0.4.78");
