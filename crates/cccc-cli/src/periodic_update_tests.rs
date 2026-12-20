@@ -336,8 +336,15 @@ mod auto_upgrade_tick_tests {
                 pid,
                 exe_path: self.exe_path.clone(),
                 binary_sha256,
-                version,
-                running_agents: vec!["g_1/peer".to_owned()],
+                version: self.version.lock().expect("lock").clone(),
+                running_agents: vec!["g1/agent-a".to_owned()],
+                running_identities: vec![cccc_daemon::session_owner::AgentIdentity {
+                    group_id: "g1".to_owned(),
+                    actor_id: "agent-a".to_owned(),
+                    actor_created_at: "2026-12-18T00:00:00Z".to_owned(),
+                    generation: None,
+                    owner_id: None,
+                }],
             })
         }
 

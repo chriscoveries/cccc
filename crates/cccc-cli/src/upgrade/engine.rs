@@ -12,7 +12,7 @@ use cccc_core::upgrade::{
     write_recovery_hold, write_rollback_latch,
 };
 use cccc_daemon::DetachedDaemon;
-use cccc_daemon::session_owner::{ShutdownMode, ShutdownReport};
+use cccc_daemon::session_owner::{AgentIdentity, ShutdownMode, ShutdownReport};
 use chrono::Utc;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -95,6 +95,11 @@ pub struct DaemonSnapshot {
     pub binary_sha256: String,
     pub version: String,
     pub running_agents: Vec<String>,
+    pub running_identities: Vec<AgentIdentity>,
+}
+
+fn agent_label(id: &AgentIdentity) -> String {
+    format!("{}/{}", id.group_id, id.actor_id)
 }
 
 pub trait DaemonOps: Send + Sync {
@@ -135,48 +140,85 @@ impl LiveDaemonOps {
         std::env::current_exe().context("failed to resolve current cccc executable path")
     }
 
-    async fn list_running_agents_async(client: &DaemonClient) -> Vec<String> {
-        let Ok(groups_resp) = call(client, "groups", json!({})).await else {
-            return Vec::new();
-        };
+    async fn list_running_identities_async(client: &DaemonClient) -> Result<Vec<AgentIdentity>> {
+        let groups_resp = call(client, "groups", json!({}))
+            .await
+            .context("failed to query groups for actor inventory")?;
         if !groups_resp.ok {
-            return Vec::new();
+            bail!("groups RPC returned ok=false during actor inventory");
         }
-        let mut agents = Vec::new();
-        let Some(groups) = groups_resp.result.get("groups").and_then(Value::as_array) else {
-            return agents;
-        };
+        let groups = groups_resp
+            .result
+            .get("groups")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("groups RPC response missing `groups` array"))?;
+
+        let mut identities = Vec::new();
         for group in groups {
-            let Some(group_id) = group.get("group_id").and_then(Value::as_str) else {
-                continue;
-            };
-            let Ok(actors_resp) = call(
+            let group_id = group
+                .get("group_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("group entry missing string `group_id`"))?;
+            let actors_resp = call(
                 client,
                 "actor_list",
                 json!({ "group_id": group_id, "include_unread": false }),
             )
             .await
-            else {
-                continue;
-            };
+            .with_context(|| format!("failed to query actor_list for group {group_id}"))?;
             if !actors_resp.ok {
-                continue;
+                bail!("actor_list RPC returned ok=false for group {group_id}");
             }
-            let Some(actors) = actors_resp.result.get("actors").and_then(Value::as_array) else {
-                continue;
-            };
+            let actors = actors_resp
+                .result
+                .get("actors")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "actor_list response for group {group_id} missing `actors` array"
+                    )
+                })?;
             for actor in actors {
                 let running = actor
                     .get("running")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if running && let Some(actor_id) = actor.get("id").and_then(Value::as_str) {
-                    agents.push(format!("{group_id}/{actor_id}"));
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("actor entry in group {group_id} missing bool `running`")
+                    })?;
+                if !running {
+                    continue;
                 }
+                let actor_id = actor
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("running actor in group {group_id} missing string `id`")
+                    })?;
+                let actor_created_at = actor
+                    .get("created_at")
+                    .or_else(|| actor.get("actor_created_at"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "running actor {group_id}/{actor_id} missing `created_at` identity field"
+                        )
+                    })?;
+                identities.push(AgentIdentity {
+                    group_id: group_id.to_owned(),
+                    actor_id: actor_id.to_owned(),
+                    actor_created_at: actor_created_at.to_owned(),
+                    generation: None,
+                    owner_id: None,
+                });
             }
         }
-        agents.sort();
-        agents
+        identities.sort_by(|a, b| {
+            (&a.group_id, &a.actor_id, &a.actor_created_at)
+                .cmp(&(&b.group_id, &b.actor_id, &b.actor_created_at))
+        });
+        Ok(identities)
     }
 }
 
@@ -205,13 +247,15 @@ impl DaemonOps for LiveDaemonOps {
             let exe_path = Self::resolve_daemon_exe(pid)?;
             let binary_sha256 = sha256_file(&exe_path)
                 .with_context(|| format!("failed to hash daemon binary {}", exe_path.display()))?;
-            let running_agents = Self::list_running_agents_async(&client).await;
+            let running_identities = Self::list_running_identities_async(&client).await?;
+            let running_agents = running_identities.iter().map(agent_label).collect();
             Ok(DaemonSnapshot {
                 pid,
                 exe_path,
                 binary_sha256,
                 version,
                 running_agents,
+                running_identities,
             })
         })
     }
@@ -793,7 +837,7 @@ impl<'a> UpgradeEngine<'a> {
             }
         };
 
-        if let Err(err) = validate_keep_agents_report(&stop_report, &pre.running_agents) {
+        if let Err(err) = validate_keep_agents_report(&stop_report, &pre.running_identities) {
             let cancelled = self.cancel_systemd_jobs(systemd_unit.as_deref());
             let mut recovery_errors = Vec::new();
             let restored_ok = if swapped_before_stop {
@@ -1002,17 +1046,12 @@ impl<'a> UpgradeEngine<'a> {
                 post.version
             );
         }
-        let post_agents: BTreeSet<&str> = post.running_agents.iter().map(String::as_str).collect();
-        let missing: Vec<&str> = pre
-            .running_agents
-            .iter()
-            .map(String::as_str)
-            .filter(|agent| !post_agents.contains(agent))
-            .collect();
+        let missing = missing_identities(&pre.running_identities, &post.running_identities);
         if !missing.is_empty() {
+            let names: Vec<String> = missing.into_iter().map(agent_label).collect();
             bail!(
-                "post-swap health check failed: preserved agents missing after restart: {}",
-                missing.join(", ")
+                "post-swap health check failed: preserved agents missing or identity changed after restart: {}",
+                names.join(", ")
             );
         }
         if let Some(unit) = systemd_unit {
@@ -1226,7 +1265,28 @@ impl<'a> UpgradeEngine<'a> {
     }
 }
 
-fn validate_keep_agents_report(report: &ShutdownReport, running_agents: &[String]) -> Result<()> {
+fn missing_identities<'a>(
+    expected: &'a [AgentIdentity],
+    actual: &[AgentIdentity],
+) -> Vec<&'a AgentIdentity> {
+    expected
+        .iter()
+        .filter(|want| {
+            !actual.iter().any(|got| {
+                got.group_id == want.group_id
+                    && got.actor_id == want.actor_id
+                    && got.actor_created_at == want.actor_created_at
+                    && got.generation == want.generation
+                    && got.owner_id == want.owner_id
+            })
+        })
+        .collect()
+}
+
+fn validate_keep_agents_report(
+    report: &ShutdownReport,
+    expected_identities: &[AgentIdentity],
+) -> Result<()> {
     if report.mode != ShutdownMode::PreserveAgents {
         bail!(
             "expected ShutdownMode::PreserveAgents, got {:?}",
@@ -1239,10 +1299,13 @@ fn validate_keep_agents_report(report: &ShutdownReport, running_agents: &[String
             report.unconfirmed_count()
         );
     }
-    if !running_agents.is_empty() && report.retained.is_empty() {
+    let missing = missing_identities(expected_identities, &report.retained);
+    if !missing.is_empty() {
+        let names: Vec<String> = missing.into_iter().map(agent_label).collect();
         bail!(
-            "expected retained agents in keep-agents receipt for {} running agents, but retained list was empty",
-            running_agents.len()
+            "expected all {} running agents to be retained in keep-agents receipt; missing or identity-mismatched: {}",
+            expected_identities.len(),
+            names.join(", ")
         );
     }
     Ok(())
@@ -1307,7 +1370,6 @@ mod tests {
     use cccc_core::upgrade::{
         read_last_record, read_recovery_hold, read_rollback_latch, write_hold_file,
     };
-    use cccc_daemon::session_owner::AgentIdentity;
     use flate2::Compression;
     use flate2::write::GzEncoder;
 
@@ -1450,9 +1512,11 @@ mod tests {
         exe_path: PathBuf,
         version: String,
         running_agents: Vec<String>,
+        running_identities: Vec<AgentIdentity>,
         post_swap_pid: Option<u32>,
         post_swap_version: Option<String>,
         post_swap_agents: Option<Vec<String>>,
+        post_swap_identities: Option<Vec<AgentIdentity>>,
         stop_calls: Vec<u32>,
         start_calls: Vec<PathBuf>,
         notices: Vec<(String, String, String)>,
@@ -1472,12 +1536,24 @@ mod tests {
 
     impl MockDaemon {
         fn new(exe_path: PathBuf, pid: u32, version: &str, agents: Vec<&str>) -> Self {
+            let running_agents: Vec<String> = agents.into_iter().map(str::to_owned).collect();
+            let running_identities: Vec<AgentIdentity> = running_agents
+                .iter()
+                .map(|agent| AgentIdentity {
+                    group_id: "g1".to_owned(),
+                    actor_id: agent.clone(),
+                    actor_created_at: "2026-12-18T00:00:00Z".to_owned(),
+                    generation: None,
+                    owner_id: None,
+                })
+                .collect();
             Self {
                 state: Mutex::new(MockDaemonState {
                     pid,
                     exe_path,
                     version: version.to_owned(),
-                    running_agents: agents.into_iter().map(str::to_owned).collect(),
+                    running_agents,
+                    running_identities,
                     ..Default::default()
                 }),
             }
@@ -1497,6 +1573,7 @@ mod tests {
                 binary_sha256: sha,
                 version: st.version.clone(),
                 running_agents: st.running_agents.clone(),
+                running_identities: st.running_identities.clone(),
             })
         }
 
@@ -1525,15 +1602,7 @@ mod tests {
                 "req-test".to_owned(),
                 ShutdownMode::PreserveAgents,
             );
-            for agent in &st.running_agents {
-                report.retained.push(AgentIdentity {
-                    group_id: "g1".to_owned(),
-                    actor_id: agent.clone(),
-                    actor_created_at: "2026-12-18T00:00:00Z".to_owned(),
-                    generation: None,
-                    owner_id: None,
-                });
-            }
+            report.retained.extend(st.running_identities.clone());
             Ok(report)
         }
 
@@ -1557,7 +1626,20 @@ mod tests {
                 } else if disk.contains("0.4.79") {
                     st.version = "0.4.79".to_owned();
                 }
-                if let Some(agents) = st.post_swap_agents.clone() {
+                if let Some(identities) = st.post_swap_identities.clone() {
+                    st.running_agents = identities.iter().map(agent_label).collect();
+                    st.running_identities = identities;
+                } else if let Some(agents) = st.post_swap_agents.clone() {
+                    st.running_identities = agents
+                        .iter()
+                        .map(|agent| AgentIdentity {
+                            group_id: "g1".to_owned(),
+                            actor_id: agent.clone(),
+                            actor_created_at: "2026-12-18T00:00:00Z".to_owned(),
+                            generation: None,
+                            owner_id: None,
+                        })
+                        .collect();
                     st.running_agents = agents;
                 }
             } else {
@@ -2232,5 +2314,69 @@ mod tests {
         assert!(outcome.message.contains("keep-agents shutdown validation failed"));
         assert!(outcome.message.contains("restart failed"));
         assert!(read_recovery_hold(&paths).expect("read").is_some());
+    }
+
+    #[test]
+    fn keep_agents_receipt_rejects_partial_retention_and_identity_mismatch() {
+        let a = AgentIdentity {
+            group_id: "g1".to_owned(),
+            actor_id: "agent-a".to_owned(),
+            actor_created_at: "2026-12-18T00:00:00Z".to_owned(),
+            generation: None,
+            owner_id: None,
+        };
+        let b = AgentIdentity {
+            group_id: "g1".to_owned(),
+            actor_id: "agent-b".to_owned(),
+            actor_created_at: "2026-12-18T00:00:00Z".to_owned(),
+            generation: None,
+            owner_id: None,
+        };
+
+        let mut partial = ShutdownReport::new(100, "req-1".to_owned(), ShutdownMode::PreserveAgents);
+        partial.retained.push(a.clone());
+        let err = validate_keep_agents_report(&partial, &[a.clone(), b.clone()])
+            .expect_err("partial retention must fail");
+        assert!(err.to_string().contains("g1/agent-b"));
+
+        let mut recreated = ShutdownReport::new(100, "req-2".to_owned(), ShutdownMode::PreserveAgents);
+        recreated.retained.push(a.clone());
+        recreated.retained.push(AgentIdentity {
+            actor_created_at: "2026-12-19T00:00:00Z".to_owned(),
+            ..b.clone()
+        });
+        let err2 = validate_keep_agents_report(&recreated, &[a, b])
+            .expect_err("changed actor_created_at must fail");
+        assert!(err2.to_string().contains("identity-mismatched"));
+    }
+
+    #[test]
+    fn rollback_triggers_when_actor_name_matches_but_identity_changes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("cccc");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        let daemon = MockDaemon::new(exe_path.clone(), 5500, "0.4.78", vec!["agent-a"]);
+        daemon.state.lock().expect("lock").post_swap_identities = Some(vec![AgentIdentity {
+            group_id: "g1".to_owned(),
+            actor_id: "agent-a".to_owned(),
+            actor_created_at: "2026-12-19T00:00:00Z".to_owned(),
+            generation: None,
+            owner_id: None,
+        }]);
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths, &fetcher, &daemon, &MockSystemd::none())
+            .with_ready_timeout(Duration::from_secs(2));
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_ROLLED_BACK);
+        assert_eq!(outcome.status, "rolled_back");
+        assert!(outcome.message.contains("identity changed"));
     }
 }
