@@ -327,7 +327,31 @@ pub(crate) async fn stop_for_user(
     home: &HomeLayout,
     intent: StopIntent,
 ) -> Result<(cccc_contracts::DaemonResponse, Receipt), StopFailure> {
-    let pid = daemon_pid(client).await;
+    stop_for_user_with_expected_pid(client, home, intent, None).await
+}
+
+/// `expected_pid` pins the stop to the daemon snapshot the caller validated:
+/// if the live daemon answers with a different pid (or none), the request is
+/// refused BEFORE anything is sent — a keep-agents stop must never land on a
+/// daemon the caller did not baseline.
+pub(crate) async fn stop_for_user_with_expected_pid(
+    client: &DaemonClient,
+    home: &HomeLayout,
+    intent: StopIntent,
+    expected_pid: Option<u32>,
+) -> Result<(cccc_contracts::DaemonResponse, Receipt), StopFailure> {
+    let live_pid = daemon_pid(client).await;
+    if let Some(target_pid) = expected_pid
+        && live_pid != Some(target_pid)
+    {
+        return Err(StopFailure {
+            delivered: false,
+            detail: format!(
+                "daemon PID changed before stop: expected {target_pid}, observed {live_pid:?}"
+            ),
+        });
+    }
+    let pid = expected_pid.or(live_pid);
     // Agents outlive their daemon only under a session owner.
     if cccc_daemon::session_owner::platform_supported()
         && pid.is_none()
