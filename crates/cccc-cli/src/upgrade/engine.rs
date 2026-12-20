@@ -258,8 +258,13 @@ impl DaemonOps for LiveDaemonOps {
         let client = self.client();
         let home = self.home.clone();
         self.handle.block_on(async {
-            let (response, receipt) =
-                daemon_lifecycle::stop_for_user(&client, &home, StopIntent::KeepAgents).await?;
+            let (response, receipt) = daemon_lifecycle::stop_for_user_with_expected_pid(
+                &client,
+                &home,
+                StopIntent::KeepAgents,
+                Some(expected_pid),
+            )
+            .await?;
             // `response.ok` is the delivery signal: an accepted request means
             // the daemon is exiting and its pid may keep answering for a
             // moment; a refusal means the old pid legitimately still runs.
