@@ -1265,6 +1265,21 @@ impl<'a> UpgradeEngine<'a> {
                         pre.pid
                     );
                 }
+                // A Restart=always respawn may have exec'd the NEW binary
+                // before the restore rewrote the old one: the live daemon
+                // must run the restored bytes or the next restart silently
+                // downgrades over an unverified process.
+                if restored.binary_sha256 != pre.binary_sha256 {
+                    bail!(
+                        "restored live daemon binary sha256 mismatch: expected {}, got {}",
+                        pre.binary_sha256,
+                        restored.binary_sha256
+                    );
+                }
+                if let Some(unit) = systemd_unit.as_deref() {
+                    let unit_info = self.systemd.inspect_unit(unit)?;
+                    verify_restarted_unit(&unit_info, unit, restored.pid)?;
+                }
                 Ok(())
             });
         let recovery = match (&restore, &restart) {
@@ -1970,6 +1985,7 @@ mod tests {
         auto_restart_on_stop: bool,
         sticky_post_swap_sha256: bool,
         create_dir_on_stop: Option<PathBuf>,
+        live_sha256: Option<String>,
     }
 
     struct MockDaemon {
@@ -2001,9 +2017,15 @@ mod tests {
                 st.pid += 1000;
                 st.bump_pid_once = false;
             }
-            let sha = match (&st.post_swap_sha256, st.swapped_once) {
-                (Some(fake), true) => fake.clone(),
-                _ => sha256_file(&st.exe_path)?,
+            // live_sha256 simulates /proc/<pid>/exe: a respawned process
+            // keeps reporting the bytes it exec'd even after the on-disk
+            // binary is restored underneath it.
+            let sha = match &st.live_sha256 {
+                Some(live) => live.clone(),
+                None => match (&st.post_swap_sha256, st.swapped_once) {
+                    (Some(fake), true) => fake.clone(),
+                    _ => sha256_file(&st.exe_path)?,
+                },
             };
             Ok(DaemonSnapshot {
                 pid: st.pid,
@@ -2056,6 +2078,7 @@ mod tests {
                 } else {
                     "0.4.78".to_owned()
                 };
+                st.live_sha256 = sha256_file(&st.exe_path).ok();
             }
             if let Some(dir) = st.create_dir_on_stop.clone() {
                 // A filesystem obstacle appearing mid-run (after the
@@ -2099,6 +2122,11 @@ mod tests {
                 } else if disk.contains("0.4.78") {
                     st.version = "0.4.78".to_owned();
                 }
+            }
+            // An explicit (re)start execs the current on-disk binary: the
+            // live inode now matches the pathname again.
+            if st.live_sha256.is_some() {
+                st.live_sha256 = sha256_file(exe_path).ok();
             }
             Ok(())
         }
@@ -2806,6 +2834,82 @@ mod tests {
             outcome.message
         );
         assert!(check_apply_blocked(&paths).is_none());
+    }
+
+    /// Under Restart=always the swap lands before the keep-agents stop, so
+    /// systemd's respawn execs the NEW binary. If the stop then fails (or
+    /// its receipt fails validation) abort_apply restores the OLD binary —
+    /// but the respawned daemon is still running the new one. Reporting a
+    /// clean abort would leave an unverified daemon over the old on-disk
+    /// binary and a silent downgrade at the next restart: abort must treat
+    /// the live-sha mismatch as recovery incomplete and hold the host.
+    #[test]
+    fn abort_after_respawned_new_binary_writes_recovery_hold() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe_path = temp.path().join("bin/cccc");
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&exe_path, b"cccc-binary-0.4.78").expect("write old");
+
+        let new_bytes = b"cccc-binary-0.4.79";
+        let asset_name = "cccc-v0.4.79-x86_64-unknown-linux-gnu.tar.gz";
+        let archive = make_tar_gz_binary(new_bytes);
+        let sums = format!("{}  {asset_name}\n", sha256_hex(&archive));
+        let base_url = build_fake_server(asset_name, archive, sums, "v0.4.79");
+        let fetcher = HttpReleaseFetcher::with_api_base(base_url).expect("fetcher");
+
+        let daemon = Arc::new(MockDaemon::new(
+            exe_path.clone(),
+            3000,
+            "0.4.78",
+            vec!["agent-a"],
+        ));
+        {
+            let mut st = daemon.state.lock().expect("lock");
+            st.auto_restart_on_stop = true;
+            st.fail_stop = true;
+            st.stop_delivered = true;
+        }
+        let systemd = MockSystemd {
+            state: Mutex::new(MockSystemdState {
+                unit: Some("cccc.service".to_owned()),
+                // The respawned unit is already active: abort's restart
+                // must not start it again, it must verify what is running.
+                unit_info: Some(cccc_unit_info("active", "control-group")),
+                track_main_pid: true,
+                ..Default::default()
+            }),
+            on_start_daemon: Some(Arc::clone(&daemon)),
+        };
+        let paths = UpgradePaths::from_root(temp.path().join("upgrade"));
+        let engine = UpgradeEngine::new(paths.clone(), &fetcher, daemon.as_ref(), &systemd)
+            .with_ready_timeout(Duration::from_secs(2));
+
+        let outcome = engine.run(&base_request(UpgradeMode::Apply, None));
+        assert_eq!(outcome.exit_code, EXIT_FAIL);
+        assert_eq!(outcome.status, "failed");
+        assert!(outcome.message.contains("keep-agents daemon stop failed"));
+        assert!(
+            outcome.message.contains("recovery incomplete"),
+            "{}",
+            outcome.message
+        );
+        assert!(outcome.message.contains("host may be down"));
+        assert!(
+            check_apply_blocked(&paths).is_some(),
+            "a respawned new binary over the restored old one must hold the host"
+        );
+        // The on-disk binary was still restored to the old bytes.
+        assert_eq!(
+            fs::read(&exe_path).expect("read exe"),
+            b"cccc-binary-0.4.78"
+        );
+        {
+            let st = systemd.state.lock().expect("lock");
+            assert!(
+                st.started_units.is_empty(),
+                "the already-active respawned unit must not be started again"
+            );
+        }
     }
 
     #[test]
