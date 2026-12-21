@@ -109,7 +109,8 @@ impl PositionIndex {
 
     fn heap_bytes(&self) -> u64 {
         let bytes_cap = self.bytes.capacity() as u64;
-        let ends_cap = (self.ends.capacity() as u64).saturating_mul(std::mem::size_of::<u32>() as u64);
+        let ends_cap =
+            (self.ends.capacity() as u64).saturating_mul(std::mem::size_of::<u32>() as u64);
         // HashBrown allocates ~capacity * 8/7 slots of (K, V) plus 1 control
         // byte per slot; 24 bytes per capacity slot is a conservative bound for
         // (u64, u32) entries.
@@ -720,6 +721,16 @@ fn event_positions_full_index(
     Ok(resolved)
 }
 
+/// A sealed archive can change under a snapshot: a compaction shifts it (Interrupted)
+/// or renames/compresses it away (NotFound). Both are retried like a short read,
+/// and the caller falls back to the full index when retries run out.
+fn retryable_archive_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::Interrupted | io::ErrorKind::NotFound
+    )
+}
+
 pub(super) fn find_event(path: &Path, event_id: &str) -> io::Result<Option<Event>> {
     for _ in 0..MAX_SNAPSHOT_RETRIES {
         let Some((location, snapshot)) = resolve_with_snapshot(path, |projection| {
@@ -742,7 +753,7 @@ pub(super) fn find_event(path: &Path, event_id: &str) -> io::Result<Option<Event
                 Some(event) if event.id == event_id => return Ok(Some(event)),
                 _ => continue,
             },
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => continue,
+            Err(err) if retryable_archive_error(&err) => continue,
             Err(err) => return Err(err),
         }
     }
@@ -785,7 +796,7 @@ pub(super) fn find_idempotent(
                         break;
                     }
                 },
-                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                Err(err) if retryable_archive_error(&err) => {
                     retry = true;
                     break;
                 }
@@ -830,7 +841,7 @@ pub(super) fn find_relay(path: &Path, source_event_id: &str) -> io::Result<Optio
                 }
                 _ => continue,
             },
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => continue,
+            Err(err) if retryable_archive_error(&err) => continue,
             Err(err) => return Err(err),
         }
     }
@@ -1171,6 +1182,167 @@ mod tests {
         let snapshot = Snapshot::open(path).expect("open snapshot");
         let projection = LookupProjection::rebuild(&snapshot).expect("rebuild projection");
         (projection, last.expect("non-empty synthetic"))
+    }
+
+    /// Rotate the active ledger into a gzipped sealed segment, leaving no
+    /// active file. Returns the bytes that moved into the archive.
+    fn seal_active_into_archive(path: &Path) -> Vec<u8> {
+        let raw_bytes = std::fs::read(path).expect("read active");
+        let segments_dir = path
+            .parent()
+            .expect("parent")
+            .parent()
+            .expect("state dir")
+            .join("ledger/segments");
+        std::fs::create_dir_all(&segments_dir).expect("segments dir");
+        let gz_path = segments_dir.join("ledger.0001.jsonl.gz");
+        let mut encoder = GzEncoder::new(
+            std::fs::File::create(&gz_path).expect("create gz"),
+            Compression::default(),
+        );
+        encoder.write_all(&raw_bytes).expect("write gz");
+        encoder.finish().expect("finish gz");
+        std::fs::remove_file(path).expect("remove old active");
+        raw_bytes
+    }
+
+    struct ArchiveHookGuard;
+    impl Drop for ArchiveHookGuard {
+        fn drop(&mut self) {
+            BEFORE_EVENT_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// Install a one-shot hook that reshapes the sealed archive between the
+    /// snapshot's source check and the event read.
+    fn install_archive_reshape_hook(path: &Path, replace: bool) {
+        let hook_path = path.to_path_buf();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_clone = Arc::clone(&fired);
+        BEFORE_EVENT_READ_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                if fired_clone.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let segments_dir = hook_path
+                    .parent()
+                    .expect("parent")
+                    .parent()
+                    .expect("state dir")
+                    .join("ledger/segments");
+                let gz_path = segments_dir.join("ledger.0001.jsonl.gz");
+                if replace {
+                    // Same name, different bytes: the sealed archive changed
+                    // since the snapshot, which reads as Interrupted.
+                    let raw = std::fs::read(&gz_path).expect("read gz");
+                    let mut decoder = GzDecoder::new(std::io::Cursor::new(raw));
+                    let mut plain = Vec::new();
+                    std::io::Read::read_to_end(&mut decoder, &mut plain).expect("gunzip");
+                    let mut extra = Event::new("chat.message", "g_archive");
+                    extra
+                        .data
+                        .insert("text".into(), serde_json::json!("extra-sealed-event"));
+                    plain.extend_from_slice(
+                        format!("{}\n", serde_json::to_string(&extra).expect("extra json"))
+                            .as_bytes(),
+                    );
+                    let mut encoder = GzEncoder::new(
+                        std::fs::File::create(&gz_path).expect("rewrite gz"),
+                        Compression::default(),
+                    );
+                    encoder.write_all(&plain).expect("rewrite plain");
+                    encoder.finish().expect("finish rewrite");
+                } else {
+                    // Renamed away: the snapshot's archive path is NotFound.
+                    std::fs::rename(&gz_path, segments_dir.join("ledger.0001.jsonl.gz.gone"))
+                        .expect("move gz away");
+                }
+            }));
+        });
+    }
+
+    #[test]
+    fn find_event_retries_when_a_sealed_archive_changes_before_the_read() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("state/ledger/ledger.jsonl");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        let mut target = Event::new("chat.message", "g_arch");
+        target
+            .data
+            .insert("text".into(), serde_json::json!("archived-target"));
+        crate::ledger::append(&path, &target).expect("append target");
+        assert_eq!(
+            crate::ledger::find_event(&path, &target.id)
+                .expect("warm")
+                .map(|e| e.id),
+            Some(target.id.clone())
+        );
+        seal_active_into_archive(&path);
+
+        let _guard = ArchiveHookGuard;
+        install_archive_reshape_hook(&path, true);
+        let found = find_event(&path, &target.id)
+            .expect("find_event across archive change")
+            .expect("target must be found");
+        assert_eq!(found.id, target.id);
+        assert_eq!(found.data["text"], "archived-target");
+    }
+
+    #[test]
+    fn find_idempotent_retries_when_a_sealed_archive_is_replaced_before_the_read() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("state/ledger/ledger.jsonl");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        let mut target = Event::new("chat.message", "g_arch");
+        target.by = "peer-a".into();
+        target
+            .data
+            .insert("client_id".into(), serde_json::json!("cid-arch"));
+        crate::ledger::append(&path, &target).expect("append target");
+        assert_eq!(
+            crate::ledger::find_idempotent(&path, "chat.message", "peer-a", "cid-arch")
+                .expect("warm")
+                .map(|e| e.id),
+            Some(target.id.clone())
+        );
+        seal_active_into_archive(&path);
+
+        let _guard = ArchiveHookGuard;
+        install_archive_reshape_hook(&path, false);
+        let found = find_idempotent(&path, "chat.message", "peer-a", "cid-arch")
+            .expect("find_idempotent across archive change")
+            .expect("target must be found");
+        assert_eq!(found.id, target.id);
+    }
+
+    #[test]
+    fn find_relay_retries_when_a_sealed_archive_changes_before_the_read() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("state/ledger/ledger.jsonl");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        let mut relay = Event::new("chat.message", "g_arch");
+        relay.by = "g_src::carol".into();
+        relay
+            .data
+            .insert("src_group_id".into(), serde_json::json!("g_src"));
+        relay
+            .data
+            .insert("src_event_id".into(), serde_json::json!("src-arch"));
+        crate::ledger::append(&path, &relay).expect("append relay");
+        assert_eq!(
+            crate::ledger::find_relay(&path, "src-arch")
+                .expect("warm")
+                .map(|e| e.id),
+            Some(relay.id.clone())
+        );
+        seal_active_into_archive(&path);
+
+        let _guard = ArchiveHookGuard;
+        install_archive_reshape_hook(&path, true);
+        let found = find_relay(&path, "src-arch")
+            .expect("find_relay across archive change")
+            .expect("relay must be found");
+        assert_eq!(found.id, relay.id);
     }
 
     #[test]
