@@ -41,6 +41,16 @@ fn ledger_events(home: &HomeLayout, group_id: &str) -> Vec<Event> {
     ledger::read_all(&path).expect("read ledger")
 }
 
+/// Events that a held Group must not gain. Runtime events (delivery attempts
+/// and their outcomes) are written by the daemon for work accepted before the
+/// hold and may still land while it is closed, so they are not counted.
+fn intake_events(home: &HomeLayout, group_id: &str) -> usize {
+    ledger_events(home, group_id)
+        .iter()
+        .filter(|event| !event.kind.starts_with("runtime."))
+        .count()
+}
+
 #[test]
 fn older_group_yaml_without_intake_hold_loads_open() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -174,8 +184,8 @@ fn held_group_refuses_all_write_entry_points_without_ledger_or_wake() {
     );
     assert!(closed.ok, "{closed:?}");
 
-    let before_target = ledger_events(&home, &group_id).len();
-    let before_source = ledger_events(&home, &src_group.group_id).len();
+    let before_target = intake_events(&home, &group_id);
+    let before_source = intake_events(&home, &src_group.group_id);
 
     let file_path = temp.path().join("note.txt");
     std::fs::write(&file_path, b"hello").expect("write note");
@@ -256,11 +266,8 @@ fn held_group_refuses_all_write_entry_points_without_ledger_or_wake() {
     assert!(mail_notice.notifications.is_empty());
 
     // Nothing appended to either ledger and no task created by tracked_send.
-    assert_eq!(ledger_events(&home, &group_id).len(), before_target);
-    assert_eq!(
-        ledger_events(&home, &src_group.group_id).len(),
-        before_source
-    );
+    assert_eq!(intake_events(&home, &group_id), before_target);
+    assert_eq!(intake_events(&home, &src_group.group_id), before_source);
     let context = ContextStore::new(home.clone())
         .expect("context store")
         .load(&group_id)
@@ -298,7 +305,7 @@ async fn held_group_refuses_connect_inbound_without_ledger() {
         ),
     );
     assert!(closed.ok, "{closed:?}");
-    let before = ledger_events(&state.target, &target.group_id).len();
+    let before = intake_events(&state.target, &target.group_id);
 
     let binding = cccc_core::connect_peer::binding(&state.source, &peer).expect("binding");
     let now = chrono::Utc::now();
@@ -366,7 +373,7 @@ async fn held_group_refuses_connect_inbound_without_ledger() {
         Some(&Value::Bool(true)),
         "connect inbound refusal must mark retryable"
     );
-    assert_eq!(ledger_events(&state.target, &target.group_id).len(), before);
+    assert_eq!(intake_events(&state.target, &target.group_id), before);
 }
 
 #[test]
@@ -404,7 +411,7 @@ fn held_group_refuses_voice_relay_record_without_ledger() {
         ),
     );
     assert!(closed.ok, "{closed:?}");
-    let before = ledger_events(&home, &group_id).len();
+    let before = intake_events(&home, &group_id);
 
     let response = dispatch(
         &home,
@@ -433,5 +440,5 @@ fn held_group_refuses_voice_relay_record_without_ledger() {
         Some(&Value::Bool(true)),
         "voice_relay_record refusal must mark retryable"
     );
-    assert_eq!(ledger_events(&home, &group_id).len(), before);
+    assert_eq!(intake_events(&home, &group_id), before);
 }
