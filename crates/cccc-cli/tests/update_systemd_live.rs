@@ -47,11 +47,30 @@ fn real_systemd_transient_unit_runs_outside_caller_cgroup() {
         ])
         .output()
         .expect("execute systemd-run");
-    assert!(
-        run_out.status.success(),
-        "systemd-run ({manager_flag}, manager={state}) failed: {}",
-        String::from_utf8_lossy(&run_out.stderr)
-    );
+    if !run_out.status.success() {
+        let err = String::from_utf8_lossy(&run_out.stderr).into_owned();
+        // A manager can report running yet refuse transient units to this
+        // caller (polkit interactive auth, container without delegation).
+        // That is an unusable systemd for this test, not a product bug.
+        let unusable = [
+            "interactive authentication",
+            "authentication required",
+            "permission",
+            "access denied",
+            "not authorized",
+            "operation not permitted",
+        ]
+        .iter()
+        .any(|p| err.to_lowercase().contains(p));
+        assert!(
+            unusable,
+            "systemd-run ({manager_flag}, manager={state}) failed: {err}"
+        );
+        eprintln!(
+            "skipping live systemd test: manager '{state}' cannot start transient units here: {err}"
+        );
+        return;
+    }
 
     let mut show = Command::new("systemctl");
     if manager_flag == "--user" {
