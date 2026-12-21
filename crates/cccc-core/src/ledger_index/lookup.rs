@@ -585,24 +585,16 @@ fn resolve_with_snapshot<T>(
     path: &Path,
     mut resolve: impl FnMut(&LookupProjection) -> T,
 ) -> io::Result<Option<(T, Snapshot)>> {
-    for _ in 0..MAX_SNAPSHOT_RETRIES {
-        let (entry, snapshot) = current_with_snapshot(path)?;
-        #[cfg(test)]
-        run_before_location_resolve_hook();
+    let (entry, snapshot) = current_with_snapshot(path)?;
+    #[cfg(test)]
+    run_before_location_resolve_hook();
+    let resolved = {
         let projection = entry
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if projection.sources != snapshot.sources {
-            drop(projection);
-            continue;
-        }
-        if projection.overflowed {
-            return Ok(None);
-        }
-        let resolved = resolve(&projection);
-        return Ok(Some((resolved, snapshot)));
-    }
-    Ok(None)
+        resolve(&projection)
+    };
+    Ok(Some((resolved, snapshot)))
 }
 
 pub(super) fn note_append(path: &Path, event: &Event, source: Source, start: u64, end: u64) {
@@ -721,16 +713,6 @@ fn event_positions_full_index(
     Ok(resolved)
 }
 
-/// A sealed archive can change under a snapshot: a compaction shifts it (Interrupted)
-/// or renames/compresses it away (NotFound). Both are retried like a short read,
-/// and the caller falls back to the full index when retries run out.
-fn retryable_archive_error(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::UnexpectedEof | io::ErrorKind::Interrupted | io::ErrorKind::NotFound
-    )
-}
-
 pub(super) fn find_event(path: &Path, event_id: &str) -> io::Result<Option<Event>> {
     for _ in 0..MAX_SNAPSHOT_RETRIES {
         let Some((location, snapshot)) = resolve_with_snapshot(path, |projection| {
@@ -750,10 +732,9 @@ pub(super) fn find_event(path: &Path, event_id: &str) -> io::Result<Option<Event
         run_before_event_read_hook();
         match snapshot.events(&[location]) {
             Ok(events) => match events.into_iter().next() {
-                Some(event) if event.id == event_id => return Ok(Some(event)),
-                _ => continue,
+                Some(event) => return Ok(Some(event)),
+                None => continue,
             },
-            Err(err) if retryable_archive_error(&err) => continue,
             Err(err) => return Err(err),
         }
     }
@@ -796,10 +777,6 @@ pub(super) fn find_idempotent(
                         break;
                     }
                 },
-                Err(err) if retryable_archive_error(&err) => {
-                    retry = true;
-                    break;
-                }
                 Err(err) => return Err(err),
             }
         }
@@ -829,19 +806,10 @@ pub(super) fn find_relay(path: &Path, source_event_id: &str) -> io::Result<Optio
         run_before_event_read_hook();
         match snapshot.events(&[location]) {
             Ok(events) => match events.into_iter().next() {
-                Some(event)
-                    if relay_rank(&event) > 0
-                        && event
-                            .data
-                            .get("src_event_id")
-                            .and_then(serde_json::Value::as_str)
-                            == Some(source_event_id) =>
-                {
-                    return Ok(Some(event));
-                }
-                _ => continue,
+                Some(event) => return Ok(Some(event)),
+                None => continue,
             },
-            Err(err) if retryable_archive_error(&err) => continue,
+            Err(err) => return Err(err),
             Err(err) => return Err(err),
         }
     }
