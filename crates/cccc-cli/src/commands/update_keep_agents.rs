@@ -11,6 +11,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::args::{ReleaseChannelArg, UpdateArgs};
+use crate::daemon_lifecycle::DAEMON_SHUTDOWN_TIMEOUT;
+use crate::daemon_takeover;
+use crate::update_host::SelfCheck;
 use anyhow::{Context, Result, bail};
 use cccc_client::DaemonClient;
 use cccc_client::attended_update::PreservationStopReply;
@@ -23,10 +27,6 @@ use cccc_core::update_hold::{
     write_atomic_fsync_preserving_mode, write_recovery_hold,
 };
 use cccc_daemon::DetachedDaemon;
-use crate::args::{ReleaseChannelArg, UpdateArgs};
-use crate::daemon_lifecycle::DAEMON_SHUTDOWN_TIMEOUT;
-use crate::daemon_takeover;
-use crate::update_host::SelfCheck;
 use serde_json::{Value, json};
 
 use super::common::call;
