@@ -23,8 +23,13 @@ use cccc_core::update_hold::{
     write_atomic_fsync_preserving_mode, write_recovery_hold,
 };
 use cccc_daemon::DetachedDaemon;
+use crate::args::{ReleaseChannelArg, UpdateArgs};
+use crate::daemon_lifecycle::DAEMON_SHUTDOWN_TIMEOUT;
+use crate::daemon_takeover;
+use crate::update_host::SelfCheck;
 use serde_json::{Value, json};
 
+use super::common::call;
 use super::systemd::{
     DetachedUnitSpec, SystemctlClient, SystemdControl, SystemdUnitInfo,
     cancel_queued_stop_or_restart_jobs,
@@ -373,6 +378,19 @@ impl<'a> KeepAgentsUpdater<'a> {
         }
     }
 
+    #[cfg(test)]
+    fn with_test_timings(
+        mut self,
+        probe_backoffs_ms: &'a [u64],
+        ready_timeout: Duration,
+        poll_interval: Duration,
+    ) -> Self {
+        self.probe_backoffs_ms = probe_backoffs_ms;
+        self.ready_timeout = ready_timeout;
+        self.poll_interval = poll_interval;
+        self
+    }
+
     fn snapshot(&self, expected_pid: Option<u32>) -> Result<DaemonSnapshot> {
         let identity = probe_identity_with_retry(expected_pid, self.probe_backoffs_ms, || {
             self.daemon.probe_identity()
@@ -390,7 +408,7 @@ impl<'a> KeepAgentsUpdater<'a> {
 
     fn wait_for_daemon(&self, exclude_pid: Option<u32>) -> Result<DaemonSnapshot> {
         let deadline = Instant::now() + self.ready_timeout;
-        let mut last_error = String::from("daemon did not become ready");
+        let mut last_error: String;
         loop {
             match probe_identity_with_retry(None, self.probe_backoffs_ms, || {
                 self.daemon.probe_identity()

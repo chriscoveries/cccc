@@ -9,6 +9,8 @@ fn args(offline: bool) -> UpdateArgs {
         installer_check: false,
         resume: None,
         recover: None,
+        keep_agents: false,
+        detached_keep_agents: false,
     }
 }
 
