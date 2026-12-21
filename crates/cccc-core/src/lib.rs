@@ -75,6 +75,7 @@ pub mod unattended;
 #[cfg(unix)]
 pub mod unix_socket_path;
 pub mod update_capabilities;
+pub mod update_hold;
 pub mod update_image;
 pub mod user_requests;
 pub mod voice_notifications;
