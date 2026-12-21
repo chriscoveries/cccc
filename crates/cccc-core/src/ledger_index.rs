@@ -162,7 +162,7 @@ fn current(path: &Path) -> io::Result<Arc<RwLock<LedgerIndex>>> {
             index.catch_up(&snapshot)?;
         } else {
             *index = LedgerIndex::rebuild(&snapshot)?;
-            cache::note_rebuild();
+            cache::note_rebuild(path);
         }
     }
     let weight = index
