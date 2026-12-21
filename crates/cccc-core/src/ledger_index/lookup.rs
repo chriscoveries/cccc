@@ -10,7 +10,7 @@ use crate::ledger::snapshot::{Location, Snapshot, Source};
 
 use super::relay_rank;
 
-const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_MAX_ENTRIES: usize = 64;
 const MAX_BYTES_ENV: &str = "CCCC_LEDGER_LOOKUP_CACHE_BYTES";
 const MAX_ENTRIES_ENV: &str = "CCCC_LEDGER_LOOKUP_MAX_ENTRIES";
