@@ -697,6 +697,15 @@ pub fn find_relay(path: &Path, source_event_id: &str) -> io::Result<Option<Event
     crate::ledger_index::find_relay(path, source_event_id)
 }
 
+#[track_caller]
+pub fn event_positions(
+    path: &Path,
+    event_ids: &[&str],
+) -> io::Result<std::collections::HashMap<String, usize>> {
+    note_index_query("event_positions");
+    crate::ledger_index::event_positions(path, event_ids)
+}
+
 /// The first event `wanted` accepts, read without the shared index. A stored
 /// record before a match that is not one complete, valid event fails the read
 /// instead of being skipped; only a scan that reaches the end rules a match out.

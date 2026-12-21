@@ -8,8 +8,11 @@ use std::sync::{Arc, RwLock};
 use crate::ledger::snapshot::{Snapshot, Source};
 
 mod cache;
+mod lookup;
 mod queries;
-pub(crate) use queries::{find_event, find_idempotent, find_relay, inspect, inspect_status};
+pub(crate) use queries::{
+    event_positions, find_event, find_idempotent, find_relay, inspect, inspect_status,
+};
 
 type ClientKey = (String, String, String);
 
@@ -177,6 +180,7 @@ fn current(path: &Path) -> io::Result<Arc<RwLock<LedgerIndex>>> {
 }
 
 pub(crate) fn note_append(path: &Path, event: &Event, source: Source, start: u64, end: u64) {
+    lookup::note_append(path, event, source.clone(), start, end);
     let Some(cached) = cache::get(path) else {
         return;
     };
@@ -214,6 +218,7 @@ pub fn stats() -> Stats {
 
 pub(crate) fn invalidate_path(path: &Path) {
     cache::invalidate(path);
+    lookup::invalidate(path);
 }
 
 /// How surely a message is the copy the local cross-group transport delivered,
@@ -602,7 +607,7 @@ mod tests {
         // Indexing each append and a cold rebuild must agree.
         for cold in [false, true] {
             if cold {
-                cache::invalidate(&path);
+                invalidate_path(&path);
             }
             for (source, expected) in [
                 ("current", Some(&delivered)),
