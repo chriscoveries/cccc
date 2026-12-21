@@ -597,7 +597,14 @@ impl<'a> KeepAgentsUpdater<'a> {
             && self.systemd.caller_in_unit(&info.unit)
         {
             let spec = build_detached_unit_spec(info, &pre.exe_path, self.home, channel);
-            self.systemd.run_detached_unit(&spec)?;
+            self.systemd.run_detached_unit(&spec).with_context(|| {
+                format!(
+                    "cannot start the detached update unit while running inside \
+                         {}; run `cccc update --keep-agents` from a shell outside the \
+                         service (for example over SSH or at the console)",
+                    info.unit
+                )
+            })?;
             return self.snapshot(None);
         }
 
@@ -1059,6 +1066,7 @@ mod tests {
         jobs: Mutex<Vec<SystemdJob>>,
         cancelled: Mutex<Vec<String>>,
         detached: Mutex<Vec<DetachedUnitSpec>>,
+        detach_error: Option<String>,
         starts: Mutex<usize>,
     }
 
@@ -1082,6 +1090,7 @@ mod tests {
                 jobs: Mutex::new(Vec::new()),
                 cancelled: Mutex::new(Vec::new()),
                 detached: Mutex::new(Vec::new()),
+                detach_error: None,
                 starts: Mutex::new(0),
             }
         }
@@ -1110,6 +1119,9 @@ mod tests {
         }
         fn run_detached_unit(&self, spec: &DetachedUnitSpec) -> Result<()> {
             self.detached.lock().expect("lock").push(spec.clone());
+            if let Some(err) = &self.detach_error {
+                return Err(anyhow::anyhow!("{err}"));
+            }
             Ok(())
         }
     }
@@ -1172,6 +1184,45 @@ mod tests {
         let specs = systemd.detached.lock().expect("lock");
         assert_eq!(specs.len(), 1);
         assert!(specs[0].argv.contains(&"--detached-keep-agents".to_owned()));
+    }
+
+    #[test]
+    fn detached_unit_denied_stops_before_write_or_stop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = HomeLayout::from_path(dir.path().join("home")).expect("home");
+        let exe = dir.path().join("cccc");
+        std::fs::write(&exe, b"old-binary").expect("write");
+        let daemon = fake_daemon(
+            exe.clone(),
+            sha256_hex(b"old-binary"),
+            vec![ok_reply(100, "0.4.82")],
+        );
+        let mut systemd = FakeSystemd::restart_always(100);
+        systemd.caller_inside = true;
+        systemd.detach_error = Some(
+            "`systemd-run --system --wait --collect --quiet --unit=cccc-update-detached \
+             -- /path/cccc update --keep-agents --detached-keep-agents` failed \
+             (status exit status: 1): Failed to start transient service unit: \
+             Interactive authentication required."
+                .to_owned(),
+        );
+        let err = test_updater(&home, &daemon, &systemd)
+            .apply(
+                &staged_release("0.4.83", b"new-binary"),
+                Some(ReleaseChannelArg::Stable),
+                false,
+            )
+            .expect_err("polkit-denied detach must fail the apply");
+        let message = format!("{err:#}");
+        assert!(message.contains("outside the service"), "{message}");
+        assert!(message.contains("cccc.service"), "{message}");
+        assert_eq!(*systemd.detached.lock().expect("lock").len(), 1);
+        assert_eq!(std::fs::read(&exe).expect("read"), b"old-binary");
+        assert!(
+            daemon.stop_result.lock().expect("lock").is_some(),
+            "no shutdown may be requested"
+        );
+        assert!(read_recovery_hold(&home).expect("hold").is_none());
     }
 
     fn kill_mode_systemd(kill_mode: &str, caller_inside: bool) -> FakeSystemd {
