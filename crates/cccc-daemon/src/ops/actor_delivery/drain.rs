@@ -582,8 +582,7 @@ mod tests {
             // A catch-up paused after a refused resume must stay quiet when a slot frees.
             let _ = take_drain_pending();
             pause_after_resume_refusal(&group.group_id, &actor);
-            let paused = drain_notified();
-            tokio::pin!(paused);
+            let mut paused = Box::pin(drain_notified());
             paused.as_mut().enable();
             release_in_flight(&job(2));
             assert!(
@@ -591,11 +590,15 @@ mod tests {
                 "a freed slot must not set drain pending while catch-up is paused after refusal"
             );
             assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(50), paused)
+                tokio::time::timeout(std::time::Duration::from_millis(50), paused.as_mut())
                     .await
                     .is_err(),
                 "a paused catch-up must not wake the drain when a slot frees"
             );
+            // Drop the still-registered notifier: a pinned future dropped
+            // only by timeout would otherwise remain first in the Notify
+            // queue and steal the next segment's wake.
+            drop(paused);
 
             // A group-paused catch-up must stay quiet when a slot frees too.
             // Enable the notifier before re-recording, as above: relying on
