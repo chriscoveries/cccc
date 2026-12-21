@@ -567,9 +567,33 @@ impl<'a> KeepAgentsUpdater<'a> {
             None => None,
         };
 
+        // KillMode=control-group takes every process in the unit's cgroup
+        // down with the daemon — retained agents included — and detaching
+        // only this updater cannot save them. Refuse before any binary
+        // write or shutdown. An empty KillMode is unreadable and refuses
+        // the same way (is_control_group_kill_mode treats it as such).
+        if let Some(info) = unit_info.as_ref()
+            && info.kill_mode.is_empty()
+        {
+            bail!(
+                "refusing update: KillMode of {} is unreadable (empty); \
+                 set KillMode=process and run: systemctl daemon-reload",
+                info.unit
+            );
+        }
+        if let Some(info) = unit_info.as_ref()
+            && info.is_control_group_kill_mode()
+        {
+            bail!(
+                "refusing update: {} uses KillMode=control-group, which kills \
+                 retained agents when the daemon exits; set KillMode=process \
+                 and run: systemctl daemon-reload",
+                info.unit
+            );
+        }
+
         if let Some(info) = unit_info.as_ref()
             && !detached_already
-            && info.is_control_group_kill_mode()
             && self.systemd.caller_in_unit(&info.unit)
         {
             let spec = build_detached_unit_spec(info, &pre.exe_path, self.home, channel);
@@ -1043,7 +1067,9 @@ mod tests {
                 active_state: "active".into(),
                 main_pid,
                 restart_policy: "always".into(),
-                kill_mode: "control-group".into(),
+                // Restart policy is orthogonal to KillMode; the apply()
+                // refusal for control-group has its own tests below.
+                kill_mode: "process".into(),
                 control_group: "/system.slice/cccc.service".into(),
                 user: "cccc".into(),
                 ..Default::default()
@@ -1144,6 +1170,69 @@ mod tests {
         let specs = systemd.detached.lock().expect("lock");
         assert_eq!(specs.len(), 1);
         assert!(specs[0].argv.contains(&"--detached-keep-agents".to_owned()));
+    }
+
+    fn kill_mode_systemd(kill_mode: &str, caller_inside: bool) -> FakeSystemd {
+        let mut systemd = FakeSystemd::restart_always(100);
+        systemd.unit_info.lock().expect("lock").kill_mode = kill_mode.to_owned();
+        systemd.caller_inside = caller_inside;
+        systemd
+    }
+
+    #[test]
+    fn control_group_kill_mode_refuses_before_write_or_stop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = HomeLayout::from_path(dir.path().join("home")).expect("home");
+        let exe = dir.path().join("cccc");
+        std::fs::write(&exe, b"old-binary").expect("write");
+        let daemon = fake_daemon(
+            exe.clone(),
+            sha256_hex(b"old-binary"),
+            vec![ok_reply(100, "0.4.82")],
+        );
+        // Caller outside the unit.
+        let systemd = kill_mode_systemd("control-group", false);
+        let err = test_updater(&home, &daemon, &systemd)
+            .apply(&staged_release("0.4.83", b"new-binary"), None, false)
+            .expect_err("control-group must refuse");
+        let message = format!("{err:#}");
+        assert!(message.contains("KillMode=process"), "{message}");
+        assert!(message.contains("daemon-reload"), "{message}");
+        // Mixed case: caller inside the unit must refuse too, not detach.
+        let mixed_systemd = kill_mode_systemd("control-group", true);
+        let err = test_updater(&home, &daemon, &mixed_systemd)
+            .apply(&staged_release("0.4.83", b"new-binary"), None, false)
+            .expect_err("control-group with caller inside must refuse");
+        assert!(format!("{err:#}").contains("KillMode=process"), "{err:#}");
+        assert!(mixed_systemd.detached.lock().expect("lock").is_empty());
+        assert!(systemd.detached.lock().expect("lock").is_empty());
+        assert_eq!(std::fs::read(&exe).expect("read"), b"old-binary");
+        assert!(
+            daemon.stop_result.lock().expect("lock").is_some(),
+            "no shutdown may be requested"
+        );
+    }
+
+    #[test]
+    fn empty_kill_mode_refuses_as_unreadable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = HomeLayout::from_path(dir.path().join("home")).expect("home");
+        let exe = dir.path().join("cccc");
+        std::fs::write(&exe, b"old-binary").expect("write");
+        let daemon = fake_daemon(
+            exe.clone(),
+            sha256_hex(b"old-binary"),
+            vec![ok_reply(100, "0.4.82")],
+        );
+        let systemd = kill_mode_systemd("", false);
+        let err = test_updater(&home, &daemon, &systemd)
+            .apply(&staged_release("0.4.83", b"new-binary"), None, false)
+            .expect_err("empty KillMode must refuse");
+        let message = format!("{err:#}");
+        assert!(message.contains("unreadable"), "{message}");
+        assert!(message.contains("KillMode=process"), "{message}");
+        assert!(systemd.detached.lock().expect("lock").is_empty());
+        assert_eq!(std::fs::read(&exe).expect("read"), b"old-binary");
     }
 
     #[test]
