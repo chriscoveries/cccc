@@ -508,25 +508,98 @@ mod tests {
                 .expect("cold read")
                 .is_some()
         );
-        let before = crate::ledger_index::stats().index_rebuilds;
+        let before = crate::ledger_index::stats();
 
         compact(&home, &group.group_id, "test")
             .expect("compact")
             .expect("segment");
-        assert!(
-            crate::ledger_index::find_event(&path, &event.id)
-                .expect("read after compaction")
-                .is_some()
-        );
-        assert!(
-            crate::ledger_index::find_event(&path, &event.id)
-                .expect("second read")
-                .is_some()
-        );
+        let first_after = crate::ledger_index::find_event(&path, &event.id)
+            .expect("read after compaction")
+            .expect("event present after compaction");
+        assert_eq!(first_after.id, event.id);
+        let second_after = crate::ledger_index::find_event(&path, &event.id)
+            .expect("second read")
+            .expect("event present on second read");
+        assert_eq!(second_after.id, event.id);
 
         // Counters are process-wide and other tests may add to them, so this
-        // checks that compaction made the next read rebuild at least once.
-        assert!(crate::ledger_index::stats().index_rebuilds > before);
+        // checks that compaction invalidated cached positions and triggered at
+        // least one rebuild or lookup projection reset on the next read.
+        let after = crate::ledger_index::stats();
+        assert!(
+            after.index_rebuilds > before.index_rebuilds
+                || after.lookup_resets > before.lookup_resets
+        );
+        assert!(after.lookup_resets > before.lookup_resets);
+    }
+
+    #[test]
+    fn compaction_moving_event_invalidates_stale_lookup_offset() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = HomeLayout::from_path(temp.path()).expect("home");
+        let store = GroupStore::new(home.clone()).expect("store");
+        let group = store.create("compact stale offset", "").expect("group");
+        let path = store.ledger_path(&group.group_id).expect("ledger");
+
+        let mut first = Event::new("chat.message", &group.group_id);
+        first
+            .data
+            .insert("text".into(), json!("first-before-compact"));
+        ledger::append(&path, &first).expect("append first");
+
+        let mut target = Event::new("chat.message", &group.group_id);
+        target
+            .data
+            .insert("text".into(), json!("target-before-compact"));
+        ledger::append(&path, &target).expect("append target");
+
+        // Warm the lookup projection so `target` is cached at its active-file offset.
+        let before_compact = crate::ledger_index::find_event(&path, &target.id)
+            .expect("warm read")
+            .expect("target present");
+        assert_eq!(before_compact.id, target.id);
+        assert_eq!(before_compact.data["text"], json!("target-before-compact"));
+        let before = crate::ledger_index::stats();
+
+        // Compact moves `first` and `target` into an archived segment and
+        // replaces the active ledger with a fresh file.
+        compact(&home, &group.group_id, "test")
+            .expect("compact")
+            .expect("segment");
+
+        // Append decoy events to the new active ledger across the old byte range
+        // so a stale active-file offset would return the wrong event or fail.
+        let mut decoy_one = Event::new("chat.message", &group.group_id);
+        decoy_one
+            .data
+            .insert("text".into(), json!("decoy-one-occupying-old-offset"));
+        ledger::append(&path, &decoy_one).expect("append decoy one");
+
+        let mut decoy_two = Event::new("chat.message", &group.group_id);
+        decoy_two
+            .data
+            .insert("text".into(), json!("decoy-two-occupying-old-offset"));
+        ledger::append(&path, &decoy_two).expect("append decoy two");
+
+        let resolved_target = crate::ledger_index::find_event(&path, &target.id)
+            .expect("read target after compaction")
+            .expect("target present after compaction");
+        assert_eq!(resolved_target.id, target.id);
+        assert_eq!(resolved_target.data["text"], json!("target-before-compact"));
+
+        let resolved_first = crate::ledger_index::find_event(&path, &first.id)
+            .expect("read first after compaction")
+            .expect("first present after compaction");
+        assert_eq!(resolved_first.id, first.id);
+        assert_eq!(resolved_first.data["text"], json!("first-before-compact"));
+
+        let resolved_decoy = crate::ledger_index::find_event(&path, &decoy_two.id)
+            .expect("read decoy after compaction")
+            .expect("decoy present after compaction");
+        assert_eq!(resolved_decoy.id, decoy_two.id);
+
+        let after = crate::ledger_index::stats();
+        assert!(after.lookup_resets > before.lookup_resets);
     }
 
     #[test]

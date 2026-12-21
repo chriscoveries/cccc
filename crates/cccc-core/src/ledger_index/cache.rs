@@ -53,6 +53,7 @@ pub struct Stats {
     pub index_rebuilds: u64,
     pub evictions: u64,
     pub invalidations: u64,
+    pub lookup_resets: u64,
 }
 
 fn parse_env_u64(key: &str, default: u64) -> u64 {
@@ -89,7 +90,7 @@ fn emit_probe(event: &str, path: &Path, stats: Stats) {
         return;
     }
     eprintln!(
-        "CCCC_LEDGER_INDEX_PROBE event={} path={} entries={} budget_bytes={} budget_limit_bytes={} largest_budget_bytes={} pinned={} hits={} entries_created={} index_rebuilds={} evictions={} invalidations={}",
+        "CCCC_LEDGER_INDEX_PROBE event={} path={} entries={} budget_bytes={} budget_limit_bytes={} largest_budget_bytes={} pinned={} hits={} entries_created={} index_rebuilds={} evictions={} invalidations={} lookup_resets={}",
         event,
         path.display(),
         stats.entries,
@@ -102,6 +103,7 @@ fn emit_probe(event: &str, path: &Path, stats: Stats) {
         stats.index_rebuilds,
         stats.evictions,
         stats.invalidations,
+        stats.lookup_resets,
     );
 }
 
@@ -145,6 +147,7 @@ impl IndexCache {
             index_rebuilds: INDEX_REBUILDS.load(Ordering::Relaxed),
             evictions: self.counters.evictions,
             invalidations: self.counters.invalidations,
+            lookup_resets: super::lookup::resets(),
         }
     }
 

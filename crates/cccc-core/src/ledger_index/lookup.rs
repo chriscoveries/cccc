@@ -336,6 +336,7 @@ impl LookupCache {
     fn invalidate(&mut self, path: &Path) {
         if let Some(removed) = self.entries.remove(path) {
             self.total_bytes = self.total_bytes.saturating_sub(removed.weight);
+            LOOKUP_RESETS.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -369,6 +370,11 @@ impl LookupCache {
 
 static LOOKUP_CACHE: OnceLock<Mutex<LookupCache>> = OnceLock::new();
 static LOOKUP_REBUILDS: AtomicU64 = AtomicU64::new(0);
+static LOOKUP_RESETS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn resets() -> u64 {
+    LOOKUP_RESETS.load(Ordering::Relaxed)
+}
 
 fn configured_max_bytes() -> u64 {
     std::env::var(MAX_BYTES_ENV)
@@ -409,13 +415,20 @@ fn current_with_snapshot(path: &Path) -> io::Result<(Arc<RwLock<LookupProjection
         if !projection.sources.is_empty() && snapshot.extends(&projection.sources) {
             projection.catch_up(&snapshot)?;
         } else {
+            let was_populated = !projection.sources.is_empty();
             *projection = LookupProjection::rebuild(&snapshot)?;
             let rebuilds = LOOKUP_REBUILDS.fetch_add(1, Ordering::Relaxed) + 1;
+            let resets = if was_populated {
+                LOOKUP_RESETS.fetch_add(1, Ordering::Relaxed) + 1
+            } else {
+                LOOKUP_RESETS.load(Ordering::Relaxed)
+            };
             if std::env::var_os("CCCC_LEDGER_INDEX_PROBE").is_some_and(|v| v == "1") {
                 cccc_runtime::diagnostic(format_args!(
                     "CCCC_LEDGER_LOOKUP_REBUILD {}",
                     serde_json::json!({
                         "rebuilds": rebuilds,
+                        "resets": resets,
                         "estimated_bytes": projection.estimated_bytes,
                         "entries": projection.locations.len(),
                     })
@@ -792,5 +805,72 @@ mod tests {
         assert!(!cache.entries.contains_key(&p2));
         assert!(cache.entries.contains_key(&p3));
         assert!(cache.total_bytes <= 100);
+    }
+
+    #[test]
+    fn lookup_projection_rederives_offset_when_compaction_shifts_event_bytes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("ledger.jsonl");
+
+        let mut dropped = Event::new("chat.message", "g_shift");
+        dropped
+            .data
+            .insert("text".into(), serde_json::json!("p".repeat(256)));
+        crate::ledger::append(&path, &dropped).expect("append dropped");
+
+        let mut target = Event::new("chat.message", "g_shift");
+        target
+            .data
+            .insert("text".into(), serde_json::json!("moved-target"));
+        crate::ledger::append(&path, &target).expect("append target");
+
+        // Warm the projection so `target` is cached at a non-zero byte offset.
+        let initial = crate::ledger::find_event(&path, &target.id)
+            .expect("warm read")
+            .expect("target present");
+        assert_eq!(initial.data["text"], serde_json::json!("moved-target"));
+
+        let resets_before = super::super::stats().lookup_resets;
+
+        // Rewrite the active ledger so `target` moves to offset 0 and a decoy
+        // event occupies the old byte range where `target` used to live.
+        let mut decoy = Event::new("chat.message", "g_shift");
+        decoy
+            .data
+            .insert("text".into(), serde_json::json!("d".repeat(512)));
+        let rewritten = temp.path().join("ledger.jsonl.rewritten");
+        {
+            let mut file = std::fs::File::create(&rewritten).expect("create rewritten");
+            writeln!(
+                file,
+                "{}",
+                serde_json::to_string(&target).expect("target json")
+            )
+            .expect("write target");
+            writeln!(
+                file,
+                "{}",
+                serde_json::to_string(&decoy).expect("decoy json")
+            )
+            .expect("write decoy");
+            file.sync_all().expect("sync rewritten");
+        }
+        std::fs::rename(&rewritten, &path).expect("replace ledger");
+
+        let after = crate::ledger::find_event(&path, &target.id)
+            .expect("read after rewrite")
+            .expect("target still present");
+        assert_eq!(after.id, target.id);
+        assert_eq!(after.data["text"], serde_json::json!("moved-target"));
+        assert!(
+            crate::ledger::find_event(&path, &dropped.id)
+                .expect("read dropped")
+                .is_none()
+        );
+        let found_decoy = crate::ledger::find_event(&path, &decoy.id)
+            .expect("read decoy")
+            .expect("decoy present");
+        assert_eq!(found_decoy.id, decoy.id);
+        assert!(super::super::stats().lookup_resets > resets_before);
     }
 }
