@@ -13,6 +13,7 @@ use super::relay_rank;
 const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_MAX_ENTRIES: usize = 64;
 const MAX_BYTES_ENV: &str = "CCCC_LEDGER_LOOKUP_CACHE_BYTES";
+const MAX_ENTRIES_ENV: &str = "CCCC_LEDGER_LOOKUP_MAX_ENTRIES";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CompactLocation {
@@ -80,7 +81,7 @@ struct PositionIndex {
 }
 
 impl PositionIndex {
-    fn push(&mut self, id: &str, position: usize) -> u64 {
+    fn push(&mut self, id: &str, position: usize) {
         let pos = position as u32;
         self.bytes.extend_from_slice(id.as_bytes());
         self.ends.push(self.bytes.len() as u32);
@@ -100,7 +101,21 @@ impl PositionIndex {
         } else {
             self.buckets.insert(hash, pos);
         }
-        (id.len() as u64).saturating_add(24)
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        let bytes_cap = self.bytes.capacity() as u64;
+        let ends_cap = (self.ends.capacity() * std::mem::size_of::<u32>()) as u64;
+        // HashBrown allocates ~capacity * 8/7 slots of (K, V) plus 1 control
+        // byte per slot; 24 bytes per capacity slot is a conservative bound for
+        // (u64, u32) entries.
+        let buckets_cap = (self.buckets.capacity() as u64).saturating_mul(24);
+        let collisions_cap =
+            (self.collisions.capacity() * std::mem::size_of::<(u64, u32)>()) as u64;
+        bytes_cap
+            .saturating_add(ends_cap)
+            .saturating_add(buckets_cap)
+            .saturating_add(collisions_cap)
     }
 
     fn id_at(&self, position: usize) -> &str {
@@ -174,7 +189,7 @@ struct LookupProjection {
     client_ids: HashMap<u64, u32>,
     client_collisions: Vec<(u64, u32)>,
     relays: HashMap<String, (u32, u8)>,
-    estimated_bytes: u64,
+    relay_key_bytes: u64,
 }
 
 impl LookupProjection {
@@ -210,15 +225,11 @@ impl LookupProjection {
         let position = self.locations.len();
         let pos_u32 = position as u32;
         self.locations.push(delta.location);
-        let mut bytes = std::mem::size_of::<CompactLocation>() as u64;
-        bytes = bytes.saturating_add(self.positions.push(&delta.id, position));
-        if let Some(hash) = delta.client_hash {
-            if let Some(previous) = self.client_ids.insert(hash, pos_u32) {
-                self.client_collisions.push((hash, previous));
-                bytes = bytes.saturating_add(16);
-            } else {
-                bytes = bytes.saturating_add(24);
-            }
+        self.positions.push(&delta.id, position);
+        if let Some(hash) = delta.client_hash
+            && let Some(previous) = self.client_ids.insert(hash, pos_u32)
+        {
+            self.client_collisions.push((hash, previous));
         }
         if let Some((source_id, rank)) = delta.relay {
             let keep_existing = self
@@ -226,16 +237,47 @@ impl LookupProjection {
                 .get(&source_id)
                 .is_some_and(|&(_, held_rank)| held_rank >= rank);
             if !keep_existing {
-                let extra = if self.relays.contains_key(&source_id) {
-                    0
-                } else {
-                    (source_id.len() as u64).saturating_add(32)
-                };
+                if !self.relays.contains_key(&source_id) {
+                    self.relay_key_bytes = self
+                        .relay_key_bytes
+                        .saturating_add(source_id.capacity() as u64);
+                }
                 self.relays.insert(source_id, (pos_u32, rank));
-                bytes = bytes.saturating_add(extra);
             }
         }
-        self.estimated_bytes = self.estimated_bytes.saturating_add(bytes);
+    }
+
+    /// Conservative heap-byte accounting for this projection, covering compact
+    /// locations, position index buffers/buckets/collisions, client and relay
+    /// maps, and per-source metadata.
+    fn heap_bytes(&self) -> u64 {
+        let sources_bytes = (self.sources.capacity() * std::mem::size_of::<Source>()) as u64
+            + self
+                .sources
+                .iter()
+                .map(|source| source.path.as_os_str().len() as u64)
+                .sum::<u64>();
+        let offsets_bytes = (self.offsets.capacity() * std::mem::size_of::<u64>()) as u64;
+        let locations_bytes =
+            (self.locations.capacity() * std::mem::size_of::<CompactLocation>()) as u64;
+        let positions_bytes = self.positions.heap_bytes();
+        // HashMap<u64, u32>: ~24 B per capacity slot (entry + control byte + load headroom).
+        let client_ids_bytes = (self.client_ids.capacity() as u64).saturating_mul(24);
+        let client_collisions_bytes =
+            (self.client_collisions.capacity() * std::mem::size_of::<(u64, u32)>()) as u64;
+        // HashMap<String, (u32, u8)>: ~48 B per capacity slot + owned key heap bytes.
+        let relays_bytes = (self.relays.capacity() as u64)
+            .saturating_mul(48)
+            .saturating_add(self.relay_key_bytes);
+
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add(sources_bytes)
+            .saturating_add(offsets_bytes)
+            .saturating_add(locations_bytes)
+            .saturating_add(positions_bytes)
+            .saturating_add(client_ids_bytes)
+            .saturating_add(client_collisions_bytes)
+            .saturating_add(relays_bytes)
     }
 
     fn client_candidates(&self, hash: u64) -> Vec<Location> {
@@ -320,9 +362,23 @@ impl LookupCache {
         projection: &Arc<RwLock<LookupProjection>>,
     ) {
         let stamp = self.next_tick();
-        if let Some(existing) = self.entries.get_mut(path)
-            && Arc::ptr_eq(&existing.projection, projection)
-        {
+        let matches = self
+            .entries
+            .get(path)
+            .is_some_and(|existing| Arc::ptr_eq(&existing.projection, projection));
+        if !matches {
+            return;
+        }
+        // A single projection larger than the whole byte budget is still served
+        // through the caller's `Arc` for the current request, but is not
+        // retained in the cache so `total_bytes <= max_bytes` always holds.
+        if weight > self.max_bytes {
+            if let Some(removed) = self.entries.remove(path) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.weight);
+            }
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(path) {
             self.total_bytes = self
                 .total_bytes
                 .saturating_sub(existing.weight)
@@ -384,11 +440,19 @@ fn configured_max_bytes() -> u64 {
         .unwrap_or(DEFAULT_MAX_BYTES)
 }
 
+fn configured_max_entries() -> usize {
+    std::env::var(MAX_ENTRIES_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&entries| entries > 0)
+        .unwrap_or(DEFAULT_MAX_ENTRIES)
+}
+
 fn cache() -> &'static Mutex<LookupCache> {
     LOOKUP_CACHE.get_or_init(|| {
         Mutex::new(LookupCache::new(
             configured_max_bytes(),
-            DEFAULT_MAX_ENTRIES,
+            configured_max_entries(),
         ))
     })
 }
@@ -429,14 +493,14 @@ fn current_with_snapshot(path: &Path) -> io::Result<(Arc<RwLock<LookupProjection
                     serde_json::json!({
                         "rebuilds": rebuilds,
                         "resets": resets,
-                        "estimated_bytes": projection.estimated_bytes,
+                        "estimated_bytes": projection.heap_bytes(),
                         "entries": projection.locations.len(),
                     })
                 ));
             }
         }
     }
-    let weight = projection.estimated_bytes;
+    let weight = projection.heap_bytes();
     drop(projection);
     cache()
         .lock()
@@ -479,7 +543,7 @@ pub(super) fn note_append(path: &Path, event: &Event, source: Source, start: u64
     projection.push_delta(LookupDelta::from_event(event, location));
     projection.sources[active_idx] = source;
     projection.offsets[active_idx] = end;
-    let weight = projection.estimated_bytes;
+    let weight = projection.heap_bytes();
     drop(projection);
     cache()
         .lock()
@@ -872,5 +936,134 @@ mod tests {
             .expect("decoy present");
         assert_eq!(found_decoy.id, decoy.id);
         assert!(super::super::stats().lookup_resets > resets_before);
+    }
+
+    fn build_synthetic_projection(path: &Path, event_count: usize) -> (LookupProjection, Event) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create ledger dir");
+        }
+        let mut last = None;
+        for i in 0..event_count {
+            let mut ev = Event::new("chat.message", "g_budget");
+            ev.by = "peer-a".into();
+            ev.data
+                .insert("client_id".into(), serde_json::json!(format!("cid-{i}")));
+            ev.data
+                .insert("text".into(), serde_json::json!(format!("msg-{i}")));
+            crate::ledger::append(path, &ev).expect("append synthetic");
+            last = Some(ev);
+        }
+        let snapshot = Snapshot::open(path).expect("open snapshot");
+        let projection = LookupProjection::rebuild(&snapshot).expect("rebuild projection");
+        (projection, last.expect("non-empty synthetic"))
+    }
+
+    #[test]
+    fn lookup_projection_cache_evicts_mid_size_projections_by_bytes_not_count() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let p1 = temp.path().join("g1/ledger.jsonl");
+        let p2 = temp.path().join("g2/ledger.jsonl");
+        let p3 = temp.path().join("g3/ledger.jsonl");
+
+        let (proj1, _) = build_synthetic_projection(&p1, 40);
+        let (proj2, _) = build_synthetic_projection(&p2, 40);
+        let (proj3, _) = build_synthetic_projection(&p3, 40);
+        let w1 = proj1.heap_bytes();
+        let w2 = proj2.heap_bytes();
+        let w3 = proj3.heap_bytes();
+        assert!(w1 > 0 && w2 > 0 && w3 > 0);
+
+        // Allow up to 64 entries by count, but set byte budget to hold only two
+        // of the three mid-size projections so eviction is driven by bytes.
+        let budget = w1 + w2 + (w3 / 2).max(1);
+        assert!(w1 + w2 <= budget);
+        assert!(w1 + w2 + w3 > budget);
+        let mut cache = LookupCache::new(budget, 64);
+
+        let e1 = cache.entry(&p1);
+        *e1.write().expect("w1") = proj1;
+        cache.update_weight(&p1, w1, &e1);
+        drop(e1);
+
+        let e2 = cache.entry(&p2);
+        *e2.write().expect("w2") = proj2;
+        cache.update_weight(&p2, w2, &e2);
+        drop(e2);
+
+        // Touch p1 so p2 becomes least-recently used.
+        assert!(cache.get(&p1).is_some());
+
+        let e3 = cache.entry(&p3);
+        *e3.write().expect("w3") = proj3;
+        cache.update_weight(&p3, w3, &e3);
+        drop(e3);
+
+        assert!(cache.entries.len() < 64);
+        assert!(cache.entries.contains_key(&p1));
+        assert!(!cache.entries.contains_key(&p2));
+        assert!(cache.entries.contains_key(&p3));
+        assert!(cache.total_bytes <= budget);
+    }
+
+    #[test]
+    fn lookup_projection_cache_serves_but_does_not_retain_oversized_projection() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let p_small = temp.path().join("small/ledger.jsonl");
+        let p_big = temp.path().join("big/ledger.jsonl");
+
+        let (small_proj, _) = build_synthetic_projection(&p_small, 2);
+        let (big_proj, big_last) = build_synthetic_projection(&p_big, 80);
+        let small_weight = small_proj.heap_bytes();
+        let big_weight = big_proj.heap_bytes();
+        assert!(big_weight > small_weight * 2);
+
+        let budget = small_weight + (big_weight - small_weight) / 2;
+        assert!(small_weight <= budget);
+        assert!(big_weight > budget);
+        let mut cache = LookupCache::new(budget, 64);
+
+        // A small fitting projection is retained.
+        let e_small = cache.entry(&p_small);
+        *e_small.write().expect("write small") = small_proj;
+        cache.update_weight(&p_small, small_weight, &e_small);
+        drop(e_small);
+
+        // An oversized projection is served via the caller's Arc but not retained,
+        // keeping `total_bytes <= max_bytes` and preserving the fitting entry.
+        let e_big = cache.entry(&p_big);
+        *e_big.write().expect("write big") = big_proj;
+        cache.update_weight(&p_big, big_weight, &e_big);
+
+        assert!(
+            e_big
+                .read()
+                .expect("read big")
+                .positions
+                .get(&big_last.id)
+                .is_some()
+        );
+        assert!(!cache.entries.contains_key(&p_big));
+        assert!(cache.entries.contains_key(&p_small));
+        assert!(cache.total_bytes <= budget);
+        drop(e_big);
+
+        // Even in an otherwise empty cache, an oversized projection is not retained.
+        let mut empty_cache = LookupCache::new(big_weight / 2, 64);
+        let (big_proj_2, big_last_2) = build_synthetic_projection(&p_big, 1);
+        let big_weight_2 = big_proj_2.heap_bytes();
+        assert!(big_weight_2 > big_weight / 2);
+        let e_big_2 = empty_cache.entry(&p_big);
+        *e_big_2.write().expect("write big 2") = big_proj_2;
+        empty_cache.update_weight(&p_big, big_weight_2, &e_big_2);
+        assert!(
+            e_big_2
+                .read()
+                .expect("read big 2")
+                .positions
+                .get(&big_last_2.id)
+                .is_some()
+        );
+        assert!(empty_cache.entries.is_empty());
+        assert_eq!(empty_cache.total_bytes, 0);
     }
 }
