@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::args::{ReleaseChannelArg, UpdateArgs};
+use crate::commands::common::call;
 use crate::daemon_lifecycle::DAEMON_SHUTDOWN_TIMEOUT;
 use crate::daemon_takeover;
 use crate::update_host::SelfCheck;
@@ -29,7 +30,6 @@ use cccc_core::update_hold::{
 use cccc_daemon::DetachedDaemon;
 use serde_json::{Value, json};
 
-use super::common::call;
 use super::systemd::{
     DetachedUnitSpec, SystemctlClient, SystemdControl, SystemdUnitInfo,
     cancel_queued_stop_or_restart_jobs,
