@@ -556,10 +556,10 @@ mod tests {
 
             // A managed member's full-page catch-up records a gap; consume the
             // initial wake, then freeing one slot must wake the drain again.
-            record_member_catchup(&group, &actor);
             let requested = drain_notified();
             tokio::pin!(requested);
             requested.as_mut().enable();
+            record_member_catchup(&group, &actor);
             assert!(
                 tokio::time::timeout(std::time::Duration::from_millis(100), requested.as_mut())
                     .await
@@ -598,10 +598,14 @@ mod tests {
             );
 
             // A group-paused catch-up must stay quiet when a slot frees too.
-            record_member_catchup(&group, &actor);
+            // Enable the notifier before re-recording, as above: relying on
+            // a stored permit after the previous notifier was dropped on
+            // timeout does not wake this future.
             let resumed = drain_notified();
             tokio::pin!(resumed);
             resumed.as_mut().enable();
+            record_member_catchup(&group, &actor);
+            assert!(has_drain_pending(), "re-recording sets the drain flag");
             assert!(
                 tokio::time::timeout(std::time::Duration::from_millis(100), resumed.as_mut())
                     .await
