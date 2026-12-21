@@ -630,22 +630,21 @@ impl<'a> KeepAgentsUpdater<'a> {
             StopOutcome::Stopped => {}
         }
 
-        if !restart_always {
-            if let Err(err) =
+        if !restart_always
+            && let Err(err) =
                 write_verified_binary(&pre.exe_path, &release.binary_bytes, &release.binary_sha256)
                     .and_then(|()| self.restart_daemon_only(&pre.exe_path, systemd_unit.as_deref()))
-            {
-                return Err(self.rollback_or_hold(
-                    &attempt_id,
-                    &pre,
-                    &release.version,
-                    &backup_path,
-                    systemd_unit.as_deref(),
-                    true,
-                    &release.candidate,
-                    &format!("{err:#}"),
-                ));
-            }
+        {
+            return Err(self.rollback_or_hold(
+                &attempt_id,
+                &pre,
+                &release.version,
+                &backup_path,
+                systemd_unit.as_deref(),
+                true,
+                &release.candidate,
+                &format!("{err:#}"),
+            ));
         }
 
         match self.verify_post_swap(&pre, release, systemd_unit.as_deref(), pre_n_restarts) {
