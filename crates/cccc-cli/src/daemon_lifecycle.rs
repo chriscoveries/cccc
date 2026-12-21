@@ -38,6 +38,9 @@ pub(crate) enum DaemonSlot {
 }
 
 pub(crate) async fn resolve_slot(home: &HomeLayout, client: &DaemonClient) -> Result<DaemonSlot> {
+    if let Some(msg) = cccc_core::update_hold::check_recovery_hold_message(home) {
+        bail!("{msg}");
+    }
     if daemon_takeover::probe_lock(home)? == LockState::Free {
         return Ok(DaemonSlot::Vacant);
     }

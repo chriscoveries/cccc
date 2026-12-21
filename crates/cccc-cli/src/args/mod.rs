@@ -69,6 +69,12 @@ pub struct UpdateArgs {
     /// Show local installation details without requesting release metadata.
     #[arg(long, requires = "check")]
     pub offline: bool,
+    /// Keep running agents alive across the update (non-interactive; refuses if preservation is unsupported).
+    #[arg(long, conflicts_with_all = ["check", "self_check", "installer_check", "resume", "recover"])]
+    pub keep_agents: bool,
+    /// Internal: marks a keep-agents update already running in a detached transient systemd unit.
+    #[arg(long, hide = true, requires = "keep_agents")]
+    pub detached_keep_agents: bool,
     /// Internal: print this program's update constants as JSON and exit.
     #[arg(long, hide = true, conflicts_with_all = ["check", "channel", "resume", "recover"])]
     pub self_check: bool,

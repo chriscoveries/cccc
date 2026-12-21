@@ -11,6 +11,10 @@ use crate::args::{ReleaseChannelArg, UpdateArgs};
 
 #[path = "update_check.rs"]
 mod check;
+#[path = "update_keep_agents.rs"]
+mod keep_agents;
+#[path = "update_systemd.rs"]
+mod systemd;
 
 #[cfg(test)]
 pub(crate) use check::Installation;
@@ -39,7 +43,10 @@ const WINDOWS_INSTALL_COMMAND: &str = concat!(
     "Invoke-RestMethod -Uri $env:CCCC_INSTALLER_URL | Invoke-Expression",
 );
 
-pub async fn run(args: UpdateArgs) -> Result<()> {
+pub async fn run(home: &cccc_core::HomeLayout, args: UpdateArgs) -> Result<()> {
+    if args.keep_agents {
+        return keep_agents::run(home, args).await;
+    }
     let executable = std::env::current_exe().context("could not resolve the CCCC executable")?;
     let channel = effective_channel(args.channel);
 
