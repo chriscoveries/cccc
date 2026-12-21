@@ -1006,12 +1006,14 @@ mod tests {
         }
     }
 
+    type StopHook = Box<dyn Fn(&FakeDaemon) + Send + Sync>;
+
     struct FakeDaemon {
         probes: Mutex<VecDeque<Result<IdentityProbeReply>>>,
         exe_path: PathBuf,
         live_sha: Mutex<String>,
         stop_result: Mutex<Option<StopOutcome>>,
-        on_stop: Option<Box<dyn Fn(&FakeDaemon) + Send + Sync>>,
+        on_stop: Option<StopHook>,
     }
 
     impl DaemonOps for FakeDaemon {
