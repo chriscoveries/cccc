@@ -273,3 +273,165 @@ fn held_group_refuses_all_write_entry_points_without_ledger_or_wake() {
     assert!(!after.running);
     assert!(after.actors.iter().all(|actor| !actor.enabled));
 }
+
+#[tokio::test]
+async fn held_group_refuses_connect_inbound_without_ledger() {
+    use cccc_contracts::connect::{ConnectActor, ConnectPeerOperation};
+    use cccc_contracts::connect_message::{ConnectGroupAddress, ConnectMessage};
+    use cccc_core::connect_peer::PeerScope;
+
+    let (_temp, state, peer, _server) = crate::connect_transport::tests::setup().await;
+    let source = GroupStore::new(state.source.clone())
+        .expect("store")
+        .create("Source", "")
+        .expect("source group");
+    let target_store = GroupStore::new(state.target.clone()).expect("store");
+    let target = target_store
+        .create("Held target", "")
+        .expect("target group");
+
+    let closed = dispatch(
+        &state.target,
+        &req(
+            "group_intake_close",
+            json!({"group_id": target.group_id, "by": "user", "reason": "freeze"}),
+        ),
+    );
+    assert!(closed.ok, "{closed:?}");
+    let before = ledger_events(&state.target, &target.group_id).len();
+
+    let binding = cccc_core::connect_peer::binding(&state.source, &peer).expect("binding");
+    let now = chrono::Utc::now();
+    let user = ConnectActor {
+        id: "user".into(),
+        title: "User".into(),
+        generation: String::new(),
+        enabled: true,
+        role: None,
+    };
+    let message = ConnectMessage {
+        connection_id: None,
+        delivery_id: uuid::Uuid::new_v4().to_string(),
+        source_event_id: uuid::Uuid::new_v4().to_string(),
+        account_origin: binding.account_origin,
+        account_id: binding.account_id,
+        source: ConnectGroupAddress {
+            instance_id: binding.local.instance_id,
+            device_id: binding.local.device_id,
+            group_id: source.group_id.clone(),
+            title: source.title,
+        },
+        target: ConnectGroupAddress {
+            instance_id: peer.clone(),
+            device_id: binding.remote.device_id,
+            group_id: target.group_id.clone(),
+            title: target.title,
+        },
+        sender: user.clone(),
+        recipients: vec![user],
+        text: "blocked inbound message".into(),
+        format: "plain".into(),
+        insight: None,
+        message_mode: "send".into(),
+        attachments: vec![],
+        reply_to: None,
+        created_at: now.to_rfc3339(),
+        deliver_before: (now + chrono::Duration::seconds(60)).to_rfc3339(),
+        reply_before: (now + chrono::Duration::days(1)).to_rfc3339(),
+    };
+    let scope = PeerScope::GroupPair {
+        source_group_id: source.group_id.clone(),
+        target_group_id: target.group_id.clone(),
+    };
+    let envelope = cccc_core::connect_peer::sign_request(
+        &state.source,
+        &peer,
+        ConnectPeerOperation::Deliver {
+            message: Box::new(message.clone()),
+            blobs: vec![],
+        },
+    )
+    .expect("proof");
+    let request = req(
+        "connect_peer_receive",
+        json!({"group_id": target.group_id, "envelope": envelope}),
+    );
+
+    let err =
+        super::connect_messages::deliver(&state.target, &request, &envelope, &scope, &message, &[])
+            .expect_err("held group must refuse connect inbound delivery");
+    assert_eq!(err.code, "group_intake_closed", "{err:?}");
+    assert_eq!(
+        err.details.get("retryable"),
+        Some(&Value::Bool(true)),
+        "connect inbound refusal must mark retryable"
+    );
+    assert_eq!(ledger_events(&state.target, &target.group_id).len(), before);
+}
+
+#[test]
+fn held_group_refuses_voice_relay_record_without_ledger() {
+    use cccc_contracts::codex_voice::relay::{VoiceRelayMember, VoiceRelayPrincipal};
+    use cccc_core::{actors, connect_groups, voice_recording_lease};
+
+    let (_temp, home, group_id) = setup_group();
+    let group = GroupStore::new(home.clone())
+        .expect("store")
+        .load(&group_id)
+        .expect("load group");
+    let actor = group.actors.first().expect("lead actor");
+    let member = VoiceRelayMember {
+        id: actor.id.clone(),
+        name: actor.id.clone(),
+        generation: actors::generation_identity(actor),
+    };
+    let lease_id = voice_recording_lease::acquire_realtime_voice(
+        &home,
+        &VoiceRelayPrincipal::Local,
+        "codex-voice:call-1",
+        30,
+    )
+    .expect("lease")["lease_id"]
+        .as_str()
+        .expect("lease_id")
+        .to_owned();
+
+    let closed = dispatch(
+        &home,
+        &req(
+            "group_intake_close",
+            json!({"group_id": group_id, "by": "user", "reason": "freeze"}),
+        ),
+    );
+    assert!(closed.ok, "{closed:?}");
+    let before = ledger_events(&home, &group_id).len();
+
+    let response = dispatch(
+        &home,
+        &req(
+            "voice_relay_record",
+            json!({
+                "group_id": group_id,
+                "call_generation": "call-1",
+                "lease_id": lease_id,
+                "group_generation": connect_groups::generation(&group),
+                "scope_key": group.active_scope_key,
+                "target_revision": 1,
+                "proposal_id": "proposal-1",
+                "targets": [{"member": member, "text": "blocked voice relay"}]
+            }),
+        ),
+    );
+    assert!(
+        !response.ok,
+        "voice_relay_record should be refused: {response:?}"
+    );
+    let error = response.error.expect("error payload");
+    assert_eq!(error.code, "group_intake_closed", "{error:?}");
+    assert_eq!(
+        error.details.get("retryable"),
+        Some(&Value::Bool(true)),
+        "voice_relay_record refusal must mark retryable"
+    );
+    assert_eq!(ledger_events(&home, &group_id).len(), before);
+}
