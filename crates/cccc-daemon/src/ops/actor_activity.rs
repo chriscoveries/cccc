@@ -1,8 +1,13 @@
 use cccc_contracts::{Actor, Event};
 use cccc_core::{GroupDoc, GroupStore, HomeLayout, actors, ledger, web_model_connectors};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Fingerprint {
@@ -12,9 +17,50 @@ struct Fingerprint {
     web_model_delivery: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GroupYamlStamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl GroupYamlStamp {
+    fn from_path(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        let modified = metadata.modified().ok()?;
+        Some(Self {
+            len: metadata.len(),
+            modified,
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            #[cfg(unix)]
+            ctime: metadata.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: metadata.ctime_nsec(),
+        })
+    }
+}
+
+struct CachedGroup {
+    stamp: GroupYamlStamp,
+    doc: GroupDoc,
+}
+
 #[derive(Default)]
 pub struct Publisher {
     previous: BTreeMap<String, BTreeMap<String, Fingerprint>>,
+    group_cache: BTreeMap<String, CachedGroup>,
+    #[cfg(test)]
+    group_loads: u64,
 }
 
 impl Publisher {
@@ -26,21 +72,65 @@ impl Publisher {
             .map(|group| group.group_id.clone())
             .collect::<BTreeSet<_>>();
         self.previous.retain(|group_id, _| known.contains(group_id));
+        self.group_cache
+            .retain(|group_id, _| known.contains(group_id));
         // One session-owner snapshot serves every Group in this round. Each
         // Group would otherwise ask every owner again, once a second. A failed
         // owner read is shared by this round only; the next round reads again.
         crate::session_owner::read_scope(|| {
             for meta in groups {
-                let Ok(group) = store.load(&meta.group_id) else {
+                let Some(group) = Self::load_cached_group(
+                    &mut self.group_cache,
+                    #[cfg(test)]
+                    &mut self.group_loads,
+                    &store,
+                    &meta.group_id,
+                ) else {
                     continue;
                 };
-                self.publish_group_snapshot(&store, &group);
+                Self::publish_group_snapshot(&mut self.previous, &store, &group);
             }
         });
         Ok(())
     }
 
-    fn publish_group_snapshot(&mut self, store: &GroupStore, group: &GroupDoc) {
+    fn load_cached_group<'a>(
+        cache: &'a mut BTreeMap<String, CachedGroup>,
+        #[cfg(test)] loads: &mut u64,
+        store: &GroupStore,
+        group_id: &str,
+    ) -> Option<Cow<'a, GroupDoc>> {
+        let yaml_path = store.group_dir(group_id).ok()?.join("group.yaml");
+        let stamp = GroupYamlStamp::from_path(&yaml_path);
+        let is_hit = stamp.as_ref().is_some_and(|current| {
+            cache
+                .get(group_id)
+                .is_some_and(|cached| &cached.stamp == current)
+        });
+        if is_hit {
+            return cache.get(group_id).map(|cached| Cow::Borrowed(&cached.doc));
+        }
+        #[cfg(test)]
+        {
+            *loads += 1;
+        }
+        let Ok(doc) = store.load(group_id) else {
+            cache.remove(group_id);
+            return None;
+        };
+        let Some(stamp) = stamp else {
+            cache.remove(group_id);
+            return Some(Cow::Owned(doc));
+        };
+        cache.insert(group_id.to_owned(), CachedGroup { stamp, doc });
+        cache.get(group_id).map(|cached| Cow::Borrowed(&cached.doc))
+    }
+
+    fn publish_group_snapshot(
+        previous_by_group: &mut BTreeMap<String, BTreeMap<String, Fingerprint>>,
+        store: &GroupStore,
+        group: &GroupDoc,
+    ) {
         let mut payloads = Vec::new();
         let mut snapshot = BTreeMap::new();
         for actor in &group.actors {
@@ -69,8 +159,7 @@ impl Publisher {
                 payloads.push(Value::Object(payload));
             }
         }
-        let previous = self
-            .previous
+        let previous = previous_by_group
             .get(&group.group_id)
             .cloned()
             .unwrap_or_default();
@@ -119,7 +208,7 @@ impl Publisher {
             Ok(()) => {
                 // Only committed events advance the publication cursor. A
                 // failed append is retried by the next ordinary status tick.
-                self.previous.insert(group.group_id.clone(), snapshot);
+                previous_by_group.insert(group.group_id.clone(), snapshot);
             }
             Err(error) => tracing::warn!(
                 %error,
@@ -419,5 +508,60 @@ mod tests {
             events[1].data["actors"][0]["effective_working_state"],
             "stopped"
         );
+    }
+
+    #[test]
+    fn unchanged_group_yaml_is_not_reparsed_across_ticks() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+        let store = GroupStore::new(home.clone()).expect("store");
+        let group = store.create("cached", "").expect("group");
+        let mut publisher = Publisher::default();
+
+        publisher.tick(&home).expect("first tick");
+        publisher.tick(&home).expect("second tick");
+        publisher.tick(&home).expect("third tick");
+
+        assert_eq!(publisher.group_loads, 1);
+        assert!(publisher.group_cache.contains_key(&group.group_id));
+    }
+
+    #[test]
+    fn modified_group_yaml_reloads_on_next_tick() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+        let store = GroupStore::new(home.clone()).expect("store");
+        let group = store.create("initial", "").expect("group");
+        let mut publisher = Publisher::default();
+
+        publisher.tick(&home).expect("initial tick");
+        assert_eq!(publisher.group_loads, 1);
+        assert_eq!(publisher.group_cache[&group.group_id].doc.title, "initial");
+
+        store
+            .update(&group.group_id, Some("updated"), None)
+            .expect("update");
+        publisher.tick(&home).expect("reload tick");
+        publisher.tick(&home).expect("stable tick");
+
+        assert_eq!(publisher.group_loads, 2);
+        assert_eq!(publisher.group_cache[&group.group_id].doc.title, "updated");
+    }
+
+    #[test]
+    fn removed_group_is_evicted_from_yaml_cache() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+        let store = GroupStore::new(home.clone()).expect("store");
+        let group = store.create("ephemeral", "").expect("group");
+        let mut publisher = Publisher::default();
+
+        publisher.tick(&home).expect("initial tick");
+        assert!(publisher.group_cache.contains_key(&group.group_id));
+
+        assert!(store.delete(&group.group_id).expect("delete"));
+        publisher.tick(&home).expect("post-delete tick");
+
+        assert!(!publisher.group_cache.contains_key(&group.group_id));
     }
 }
