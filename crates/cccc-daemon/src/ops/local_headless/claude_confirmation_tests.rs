@@ -56,6 +56,60 @@ fn waiting(f: &Fixture) -> bool {
         .expect("check confirmation watcher")
 }
 
+fn receipt_with_diag(f: &Fixture, event_id: &str) -> String {
+    let receipt = f.config.join("received");
+    match std::fs::read_to_string(&receipt) {
+        Ok(text) => text,
+        Err(first) => {
+            let mut report =
+                format!("fixture receipt: {first}; runtime.delivery records for {event_id}:");
+            let ledger = f
+                .home
+                .root()
+                .join("groups")
+                .join(&f.group.group_id)
+                .join("ledger.jsonl");
+            match std::fs::read_to_string(&ledger) {
+                Ok(text) => {
+                    for line in text.lines() {
+                        let Ok(event) = serde_json::from_str::<Value>(line) else {
+                            continue;
+                        };
+                        if event["kind"] != "runtime.delivery"
+                            || event["data"]["source_event_id"].as_str() != Some(event_id)
+                        {
+                            continue;
+                        }
+                        report.push_str(&format!(
+                            "\n  ts={} state={} transport={} reason={} delivery_id={}",
+                            event["ts"],
+                            event["data"]["state"],
+                            event["data"]["transport"],
+                            event["data"]["reason"],
+                            event["data"]["delivery_id"],
+                        ));
+                    }
+                }
+                Err(error) => report.push_str(&format!("\n  ledger unreadable: {error}")),
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut appeared = false;
+            while !appeared && std::time::Instant::now() < deadline {
+                appeared = std::fs::read_to_string(&receipt).is_ok();
+                if !appeared {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+            report.push_str(if appeared {
+                "; received appeared within 5s"
+            } else {
+                "; received absent after 5s"
+            });
+            panic!("{report}");
+        }
+    }
+}
+
 fn assert_saved_receipt(f: &Fixture, failures: u64, status: &str) {
     let receipt = f.receipt();
     assert_eq!(receipt["provider_session_id"], SAVED);
@@ -220,7 +274,7 @@ fn declined_confirmation_keeps_claimed_work_for_one_explicit_retry() {
     assert!(!f.config.join("received").exists());
     input(&f, b"yes\r");
     f.wait(|| f.delivery_state(&event_id).as_deref() == Some("accepted"));
-    let received = std::fs::read_to_string(f.config.join("received")).expect("fixture receipt");
+    let received = receipt_with_diag(f, &event_id);
     assert_eq!(received.matches("PENDING_TASK").count(), 1);
     assert!(!f.config.join("unexpected_confirmation_tasks").exists());
 }
