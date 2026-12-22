@@ -168,39 +168,42 @@ fn web_model_queue_fields(
     let pending = super::runtime_delivery::pending_sources(home, group, actor, 10_000)?;
     let store = GroupStore::new(home.clone()).map_err(OpError::io)?;
     let path = store.ledger_path(&group.group_id).map_err(OpError::io)?;
-    ledger::inspect(&path, |_events, positions| {
-        let Some(active_position) = positions.get(active_event_id).copied() else {
-            return fields;
-        };
-        let queued = pending
-            .iter()
-            .filter(|event| {
-                positions
-                    .get(event.id.as_str())
-                    .is_some_and(|position| *position > active_position)
-            })
-            .collect::<Vec<_>>();
+    let mut query_ids = Vec::with_capacity(pending.len() + 1);
+    query_ids.push(active_event_id);
+    for event in &pending {
+        query_ids.push(event.id.as_str());
+    }
+    let positions = ledger::event_positions(&path, &query_ids).map_err(OpError::io)?;
+    let Some(active_position) = positions.get(active_event_id).copied() else {
+        return Ok(fields);
+    };
+    let queued = pending
+        .iter()
+        .filter(|event| {
+            positions
+                .get(event.id.as_str())
+                .is_some_and(|position| *position > active_position)
+        })
+        .collect::<Vec<_>>();
+    fields.insert(
+        "web_model_queued_count".into(),
+        Value::from(u64::try_from(queued.len()).unwrap_or(u64::MAX)),
+    );
+    if let Some(latest) = queued.last() {
         fields.insert(
-            "web_model_queued_count".into(),
-            Value::from(u64::try_from(queued.len()).unwrap_or(u64::MAX)),
+            "web_model_queued_after_event_id".into(),
+            Value::String(active_event_id.into()),
         );
-        if let Some(latest) = queued.last() {
-            fields.insert(
-                "web_model_queued_after_event_id".into(),
-                Value::String(active_event_id.into()),
-            );
-            fields.insert(
-                "web_model_queued_latest_event_id".into(),
-                Value::String(latest.id.clone()),
-            );
-            fields.insert(
-                "web_model_queued_latest_ts".into(),
-                Value::String(latest.ts.clone()),
-            );
-        }
-        fields
-    })
-    .map_err(OpError::io)
+        fields.insert(
+            "web_model_queued_latest_event_id".into(),
+            Value::String(latest.id.clone()),
+        );
+        fields.insert(
+            "web_model_queued_latest_ts".into(),
+            Value::String(latest.ts.clone()),
+        );
+    }
+    Ok(fields)
 }
 
 fn bool_arg(request: &DaemonRequest, name: &str) -> bool {
