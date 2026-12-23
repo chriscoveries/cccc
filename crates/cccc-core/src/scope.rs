@@ -11,10 +11,37 @@ pub fn detect(path: &Path) -> io::Result<Scope> {
     detect_with_env(path, &[])
 }
 
+fn non_empty_regular(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false)
+}
+
+fn live_campaign_root(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|dir| {
+            if !non_empty_regular(&dir.join(".seat-campaign")) {
+                return false;
+            }
+            let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            let Some(parent) = dir.parent() else {
+                return false;
+            };
+            non_empty_regular(&parent.join(format!(".{name}.seat")).join("chain"))
+        })
+        .map(Path::to_path_buf)
+}
+
 fn detect_with_env(path: &Path, env: &[(&str, &OsStr)]) -> io::Result<Scope> {
     let absolute = path.canonicalize()?;
-    let root = git_output(&absolute, &["rev-parse", "--show-toplevel"], env)
-        .map(PathBuf::from)
+    // A live campaign inside another repository must key on the campaign, not
+    // the enclosing Git toplevel, so the campaign check runs before rev-parse.
+    let root = live_campaign_root(&absolute)
+        .or_else(|| {
+            git_output(&absolute, &["rev-parse", "--show-toplevel"], env).map(PathBuf::from)
+        })
         .unwrap_or_else(|| absolute.clone());
     // Scope keys also address persisted defaults and ledger history. Preserve
     // the established Git URL resolution when deriving their identity.
@@ -145,5 +172,50 @@ mod tests {
 
         assert_eq!(scope.git_remote, "https://github.com/Acme/Repo");
         assert_eq!(scope.scope_key, "s_3b1f782ba15e");
+    }
+
+    #[test]
+    fn detected_scope_pins_live_campaign_root_from_subdirectory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let camp = temp.path().join("demo");
+        let sub = camp.join("drafts").join("nested");
+        let store = temp.path().join(".demo.seat");
+        std::fs::create_dir_all(&sub).expect("sub");
+        std::fs::create_dir_all(&store).expect("store");
+        std::fs::write(camp.join(".seat-campaign"), "0123456789abcdef\n").expect("marker");
+        std::fs::write(store.join("chain"), "seal-1\n").expect("chain");
+
+        let root_scope = detect_with_env(&camp, &[]).expect("root scope");
+        let sub_scope = detect_with_env(&sub, &[]).expect("sub scope");
+
+        assert_eq!(sub_scope.scope_key, root_scope.scope_key);
+        assert_eq!(sub_scope.url, root_scope.url);
+        assert_eq!(sub_scope.label, "demo");
+    }
+
+    #[test]
+    fn live_campaign_inside_a_repository_keys_on_the_campaign() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+        let camp = repo.join("demo");
+        let sub = camp.join("drafts");
+        let store = temp.path().join(".demo.seat");
+        std::fs::create_dir_all(&sub).expect("sub");
+        std::fs::create_dir_all(&store).expect("store");
+        std::fs::write(camp.join(".seat-campaign"), "0123456789abcdef\n").expect("marker");
+        std::fs::write(store.join("chain"), "seal-1\n").expect("chain");
+        let status = Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(repo)
+            .status()
+            .expect("git init");
+        assert!(status.success());
+
+        let repo_scope = detect_with_env(repo, &[]).expect("repo scope");
+        let camp_scope = detect_with_env(&sub, &[]).expect("campaign scope");
+
+        assert_ne!(camp_scope.scope_key, repo_scope.scope_key);
+        assert_eq!(camp_scope.url, camp.to_string_lossy().into_owned());
+        assert_eq!(camp_scope.label, "demo");
     }
 }
