@@ -89,6 +89,8 @@ pub enum ActorRuntime {
     WebModel,
     ChatgptDots,
     GrokWebModel,
+    /// Retired pull connector kept so stored groups still load.
+    Hark,
     Custom,
 }
 
@@ -96,7 +98,7 @@ impl ActorRuntime {
     /// Retired runtimes remain readable in stored configuration and history.
     #[must_use]
     pub const fn is_retired(self) -> bool {
-        matches!(self, Self::Cursor)
+        matches!(self, Self::Cursor | Self::Hark)
     }
 
     pub fn require_active(self) -> Result<(), RetiredRuntime> {
@@ -134,6 +136,7 @@ impl ActorRuntime {
             Self::WebModel => "web_model",
             Self::ChatgptDots => "chatgpt_dots",
             Self::GrokWebModel => "grok_web_model",
+            Self::Hark => "hark",
             Self::Custom => "custom",
         }
     }
@@ -434,7 +437,7 @@ mod tests {
         assert!(ActorRuntime::WebModel.is_browser_web_model());
     }
 
-    const ALL_RUNTIMES: [ActorRuntime; 24] = [
+    const ALL_RUNTIMES: [ActorRuntime; 25] = [
         ActorRuntime::Amp,
         ActorRuntime::Antigravity,
         ActorRuntime::Auggie,
@@ -458,6 +461,7 @@ mod tests {
         ActorRuntime::WebModel,
         ActorRuntime::ChatgptDots,
         ActorRuntime::GrokWebModel,
+        ActorRuntime::Hark,
         ActorRuntime::Custom,
     ];
 
@@ -469,6 +473,15 @@ mod tests {
             let parsed: ActorRuntime = serde_json::from_value(wire).expect("deserialize");
             assert_eq!(parsed, runtime);
         }
+    }
+
+    #[test]
+    fn stored_hark_actors_stay_readable_but_retired() {
+        let runtime: ActorRuntime = serde_json::from_str(r#""hark""#).expect("stored runtime");
+        assert_eq!(runtime, ActorRuntime::Hark);
+        assert!(runtime.is_retired());
+        assert!(runtime.require_active().is_err());
+        assert_eq!(runtime.wire_name(), "hark");
     }
 
     #[test]

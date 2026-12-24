@@ -344,6 +344,7 @@ pub fn default_command_for(runtime: ActorRuntime, mode: RuntimeMode) -> Vec<Stri
         | ActorRuntime::WebModel
         | ActorRuntime::ChatgptDots
         | ActorRuntime::GrokWebModel
+        | ActorRuntime::Hark
         | ActorRuntime::Custom => "",
     };
     command.split_whitespace().map(str::to_owned).collect()
@@ -504,6 +505,7 @@ const fn display_name(runtime: ActorRuntime) -> &'static str {
         ActorRuntime::WebModel => "ChatGPT Web Model",
         ActorRuntime::ChatgptDots => "ChatGPT Dots",
         ActorRuntime::GrokWebModel => "Grok Bot Web Model",
+        ActorRuntime::Hark => "Hark (retired)",
         ActorRuntime::Custom => "Custom",
     }
 }
