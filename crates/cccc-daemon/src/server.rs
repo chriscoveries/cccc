@@ -164,7 +164,13 @@ async fn serve_tcp(
                 break;
             }
             _ = automation_interval.tick() => {
-                automation.trigger(paths.home.clone(), dispatch_locks.clone());
+                automation.trigger(paths.home.clone(), dispatch_locks.clone(), false);
+            },
+            _ = crate::ops::actor_delivery::drain_notified() => {
+                automation.trigger(paths.home.clone(), dispatch_locks.clone(), true);
+            },
+            _ = automation.wait_current(), if automation.is_running() => {
+                automation.continue_if_pending(paths.home.clone(), dispatch_locks.clone());
             },
         }
     }
@@ -246,7 +252,13 @@ async fn serve_platform_default(
                 break;
             }
             _ = automation_interval.tick() => {
-                automation.trigger(paths.home.clone(), dispatch_locks.clone());
+                automation.trigger(paths.home.clone(), dispatch_locks.clone(), false);
+            },
+            _ = crate::ops::actor_delivery::drain_notified() => {
+                automation.trigger(paths.home.clone(), dispatch_locks.clone(), true);
+            },
+            _ = automation.wait_current(), if automation.is_running() => {
+                automation.continue_if_pending(paths.home.clone(), dispatch_locks.clone());
             },
         }
     }
