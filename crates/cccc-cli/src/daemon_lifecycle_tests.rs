@@ -1062,3 +1062,11 @@ fn receipt_lines_and_counts_name_group_terminals_beside_the_agents() {
         "{line}"
     );
 }
+
+#[tokio::test]
+async fn wait_until_ready_for_user_returns_false_after_timeout_when_not_running() {
+    let (_temp, home) = home();
+    let client = DaemonClient::new(home);
+    let ready = super::wait_until_ready_for_user(&client, Duration::from_millis(50)).await;
+    assert!(!ready);
+}
