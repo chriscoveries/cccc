@@ -669,21 +669,23 @@ async fn a_stored_hark_connector_stays_inert_and_refuses_its_old_secret() {
         std::fs::read_to_string(f.home.root().join("web_model_connectors.yaml")).expect("raw");
     assert!(raw.contains("hark"), "stored connector data must survive");
 
-    // The old secret still authenticates the connector, but no actor provides
-    // the retired runtime, so every tool call is refused.
-    let (status, value) = f
-        .request(
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cccc_connector_status","arguments":{},"_meta":meta("chat-a")}}),
-            Some(&f.secret),
-            true,
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{value}");
-    assert_eq!(value["result"]["isError"], true, "{value}");
-    assert!(
-        value.to_string().contains("paired_actor_runtime_changed"),
-        "{value}"
-    );
+    // The old secret still authenticates the connector, but its retired
+    // provider fails session resolution, so every tool call is refused.
+    for name in ["cccc_connector_status", "cccc_inbox_read"] {
+        let (status, value) = f
+            .request(
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":{},"_meta":meta("chat-a")}}),
+                Some(&f.secret),
+                true,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{name}: {value}");
+        assert_eq!(value["result"]["isError"], true, "{name}: {value}");
+        assert!(
+            value.to_string().contains("invalid_web_model_provider"),
+            "{name}: {value}"
+        );
+    }
 }
 #[tokio::test]
 async fn credential_rotation_keeps_routes_but_invalidates_the_old_secret() {
