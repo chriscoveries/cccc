@@ -583,10 +583,25 @@ tool request, CCCC returns an explicit JSON-RPC unsupported-method error instead
 of hanging the turn or approving it implicitly. Interactive approval or input
 remains available in the agent's native terminal.
 
-CCCC saves the app-server thread ID for each managed Codex agent and the
-Agent View session ID for each managed Claude Code agent. Both check the
-working directory and the settings needed to reopen that conversation.
-CCCC cannot resume legacy Codex, Claude Hook or Claude print-mode records.
+Daemon-managed Codex agents persist the app-server thread in
+the runtime-session state. An ordinary agent stop/start resumes that exact thread
+after validating the runtime, workspace, command, Codex storage identity and
+saved-state status. Changing only the model or reasoning effort keeps the
+thread. When upgrading from a version that recorded only the full command,
+start the agent once with its previous command before changing these settings.
+If the provider rejects the resume, CCCC preserves that thread and
+pauses automatic recovery. Start/Restart retries the same conversation;
+New session deliberately clears its CCCC receipt before selecting fresh work,
+and `CCCC_RUNTIME_RESUME=0` disables this reuse globally.
+
+Daemon-managed Claude agents persist the Agent View session id
+in the shared runtime-session state. An ordinary stop/start validates the
+runtime, workspace, command, complete effective configuration identity, and
+saved-state status. It re-adopts one matching live idle job or uses Claude's
+exact cold-resume form; a copied, busy, ambiguous, or mismatched job fails
+closed instead of being guessed. `actor_new_session` clears the receipt, and
+`CCCC_RUNTIME_RESUME=0` disables reuse. A legacy Hook or print-mode receipt is
+never resumed.
 
 When Claude returns a different session ID or CCCC cannot verify the saved
 conversation's history, protocol, settings, CCCC tools, or model, automatic
