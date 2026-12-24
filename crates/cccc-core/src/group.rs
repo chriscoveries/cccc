@@ -1112,4 +1112,40 @@ mod tests {
                 .contains_key(&group.group_id)
         );
     }
+
+    #[test]
+    fn a_stored_hark_actor_keeps_the_group_loadable_and_retired() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
+        let store = GroupStore::new(home).expect("store");
+        let mut group = store.create("mixed runtimes", "").expect("group");
+        let mut hark = Actor::new("hark-1");
+        hark.runtime = cccc_contracts::ActorRuntime::Hark;
+        let mut plain = Actor::new("plain-1");
+        plain.runtime = cccc_contracts::ActorRuntime::Codex;
+        group.actors = vec![hark, plain];
+        store.save(&group).expect("save");
+
+        let loaded = store.load(&group.group_id).expect("load");
+        assert_eq!(loaded.actors.len(), 2);
+        let stored = loaded
+            .actors
+            .iter()
+            .find(|actor| actor.id == "hark-1")
+            .expect("hark actor survives the load");
+        assert_eq!(stored.runtime, cccc_contracts::ActorRuntime::Hark);
+        assert!(stored.runtime.is_retired());
+        assert!(stored.runtime.require_active().is_err());
+        assert!(loaded.actors.iter().any(|actor| actor.id == "plain-1"));
+
+        store.save(&loaded).expect("resave");
+        let reloaded = store.load(&group.group_id).expect("reload");
+        let again = reloaded
+            .actors
+            .iter()
+            .find(|actor| actor.id == "hark-1")
+            .expect("hark actor survives the resave");
+        assert_eq!(again.runtime, cccc_contracts::ActorRuntime::Hark);
+        assert_eq!(again.runtime.wire_name(), "hark");
+    }
 }

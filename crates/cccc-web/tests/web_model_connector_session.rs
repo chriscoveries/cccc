@@ -651,6 +651,41 @@ async fn stopped_deleted_replaced_and_revoked_actors_lose_access() {
     );
 }
 #[tokio::test]
+async fn a_stored_hark_connector_stays_inert_and_refuses_its_old_secret() {
+    let f = Fixture::new();
+    f.bind("alpha", "chat-a");
+    let id = f.connector["connector_id"]
+        .as_str()
+        .expect("valid test fixture");
+    // Retire the stored provider in place: record, secret and bindings stay.
+    store::update_connector(&f.home, id, |connector| {
+        connector["provider"] = json!("hark");
+    })
+    .expect("retire provider");
+    let stored = store::load(&f.home).expect("load").remove(0);
+    assert_eq!(stored["provider"], "hark");
+    assert_eq!(stored["connector_id"].as_str(), Some(id));
+    let raw =
+        std::fs::read_to_string(f.home.root().join("web_model_connectors.yaml")).expect("raw");
+    assert!(raw.contains("hark"), "stored connector data must survive");
+
+    // The old secret still authenticates the connector, but no actor provides
+    // the retired runtime, so every tool call is refused.
+    let (status, value) = f
+        .request(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cccc_connector_status","arguments":{},"_meta":meta("chat-a")}}),
+            Some(&f.secret),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["result"]["isError"], true, "{value}");
+    assert!(
+        value.to_string().contains("paired_actor_runtime_changed"),
+        "{value}"
+    );
+}
+#[tokio::test]
 async fn credential_rotation_keeps_routes_but_invalidates_the_old_secret() {
     let mut f = Fixture::new();
     f.bind("alpha", "chat-a");
