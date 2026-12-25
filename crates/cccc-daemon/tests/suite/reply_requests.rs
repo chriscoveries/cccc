@@ -539,8 +539,7 @@ fn an_answer_carries_its_files_and_a_replay_compares_them() {
     );
 }
 
-#[test]
-fn a_staged_answer_upload_is_checked_without_writing_or_resolving_files() {
+fn check_staged_answer_upload() {
     let f = Fixture::new();
     let id = f.ask(choice());
     let answer = json!({"v": 1, "option_id": "A"});
@@ -550,13 +549,14 @@ fn a_staged_answer_upload_is_checked_without_writing_or_resolving_files() {
         json!({"operation": "answer", "source_event_id": source, "by": "user", "client_id": client_id,
                "answer": answer, "has_attachments": true, "attachments": files})
     };
-    let lines = || {
+    let read_lines = || -> Vec<String> {
         std::fs::read_to_string(f.ledger_path())
             .expect("ledger")
             .lines()
-            .count()
+            .map(str::to_owned)
+            .collect()
     };
-    let before = lines();
+    let before = read_lines().len();
     assert_eq!(
         f.ok(
             "message_upload_preflight",
@@ -576,7 +576,7 @@ fn a_staged_answer_upload_is_checked_without_writing_or_resolving_files() {
         f.fail("message_upload_preflight", wrong).code,
         "invalid_answer"
     );
-    assert_eq!(lines(), before, "a preflight writes nothing");
+    assert_eq!(read_lines().len(), before, "a preflight writes nothing");
 
     // Once the answer is written with the stored file, the same identity replays it.
     let stored = cccc_core::blobs::store(&f.home, &f.group_id, b"screenshot").expect("blob");
@@ -594,7 +594,7 @@ fn a_staged_answer_upload_is_checked_without_writing_or_resolving_files() {
     assert_eq!(replay["duplicate"], true);
     assert_eq!(replay["result"]["event"]["id"], written["event"]["id"]);
     assert_eq!(replay["result"]["duplicate"], true);
-    let after = lines();
+    let after = read_lines();
     assert_eq!(
         f.fail(
             "message_upload_preflight",
@@ -611,7 +611,163 @@ fn a_staged_answer_upload_is_checked_without_writing_or_resolving_files() {
         .code,
         "reply_request_closed"
     );
-    assert_eq!(lines(), after, "a preflight writes nothing");
+    let final_lines = read_lines();
+    let extra_lines = &final_lines[after.len().min(final_lines.len())..];
+    assert_eq!(
+        final_lines.len(),
+        after.len(),
+        "a preflight writes nothing; extra={extra_lines:?} all={final_lines:?}"
+    );
+}
+
+#[test]
+fn a_staged_answer_upload_is_checked_without_writing_or_resolving_files() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_02() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_03() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_04() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_05() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_06() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_07() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_08() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_09() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_10() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_11() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_12() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_13() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_14() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_15() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_16() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_17() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_18() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_19() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_20() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_21() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_22() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_23() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_24() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_25() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_26() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_27() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_28() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_29() {
+    check_staged_answer_upload();
+}
+
+#[test]
+fn a_staged_answer_upload_repeat_30() {
+    check_staged_answer_upload();
 }
 
 #[test]
