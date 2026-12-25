@@ -2339,13 +2339,12 @@ fn observed_members<'a>(
 }
 
 pub(super) fn stop_offline(home: &HomeLayout) -> anyhow::Result<Option<ShutdownReport>> {
-    let _lock = cccc_core::fs::try_exclusive_lock(&home.daemon_dir().join("ccccd.lock"))?
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "daemon still owns its home; cannot stop retained agents offline",
-            )
-        })?;
+    let _lock = cccc_core::fs::try_exclusive_lock(&home.daemon_lock_path())?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "daemon still owns its home; cannot stop retained agents offline",
+        )
+    })?;
     // An ordinary stop withdraws an earlier Keep even when it fails, so that
     // receipt no longer hands its agents to an update.
     super::receipt::clear_shutdown_report(home)?;
@@ -2636,7 +2635,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("fixture directory");
         let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
         home.initialize().expect("initialize");
-        let _home = cccc_core::fs::try_exclusive_lock(&home.daemon_dir().join("ccccd.lock"))
+        let _home = cccc_core::fs::try_exclusive_lock(&home.daemon_lock_path())
             .expect("lock")
             .expect("fixture home exclusive");
         initialize(&home).expect("controller");
@@ -2721,7 +2720,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("fixture directory");
         let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
         home.initialize().expect("initialize");
-        let _home = cccc_core::fs::try_exclusive_lock(&home.daemon_dir().join("ccccd.lock"))
+        let _home = cccc_core::fs::try_exclusive_lock(&home.daemon_lock_path())
             .expect("lock")
             .expect("fixture home exclusive");
         initialize(&home).expect("controller");
@@ -2830,7 +2829,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("fixture directory");
         let home = HomeLayout::from_path(temp.path().join("home")).expect("home");
         home.initialize().expect("initialize");
-        let _home = cccc_core::fs::try_exclusive_lock(&home.daemon_dir().join("ccccd.lock"))
+        let _home = cccc_core::fs::try_exclusive_lock(&home.daemon_lock_path())
             .expect("lock")
             .expect("fixture home exclusive");
         initialize(&home).expect("controller");
@@ -2908,7 +2907,7 @@ mod tests {
         let run = |name| {
             let home = HomeLayout::from_path(temp.path().join(name)).expect("isolated home");
             home.initialize().expect("initialize");
-            let lock = cccc_core::fs::try_exclusive_lock(&home.daemon_dir().join("ccccd.lock"))
+            let lock = cccc_core::fs::try_exclusive_lock(&home.daemon_lock_path())
                 .expect("lock")
                 .expect("fixture home exclusive");
             initialize(&home).expect("controller");
@@ -2940,7 +2939,7 @@ mod tests {
 
     fn with_unreachable_owner(home: &HomeLayout, check: impl FnOnce(&str)) {
         home.initialize().expect("initialize fixture home");
-        let _home = cccc_core::fs::try_exclusive_lock(&home.daemon_dir().join("ccccd.lock"))
+        let _home = cccc_core::fs::try_exclusive_lock(&home.daemon_lock_path())
             .expect("check fixture lock")
             .expect("isolated home lock");
         let id = uuid::Uuid::new_v4().simple().to_string();
@@ -3107,7 +3106,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("isolated test directory");
         let home = HomeLayout::from_path(temp.path().join("home")).expect("resolve isolated home");
         home.initialize().expect("initialize fixture state");
-        let _home = cccc_core::fs::try_exclusive_lock(&home.daemon_dir().join("ccccd.lock"))
+        let _home = cccc_core::fs::try_exclusive_lock(&home.daemon_lock_path())
             .expect("check fixture lock")
             .expect("home lock is available");
         let old_id = uuid::Uuid::new_v4().simple().to_string();
@@ -3163,7 +3162,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("isolated test directory");
         let home = HomeLayout::from_path(temp.path().join("home")).expect("resolve isolated home");
         home.initialize().expect("initialize fixture state");
-        let _home = cccc_core::fs::try_exclusive_lock(&home.daemon_dir().join("ccccd.lock"))
+        let _home = cccc_core::fs::try_exclusive_lock(&home.daemon_lock_path())
             .expect("check fixture lock")
             .expect("home lock is available");
         let first = Arc::new(
@@ -3377,7 +3376,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("isolated test directory");
         let home = HomeLayout::from_path(temp.path().join("home")).expect("resolve fixture home");
         home.initialize().expect("initialize fixture state");
-        let _home = cccc_core::fs::try_exclusive_lock(&home.daemon_dir().join("ccccd.lock"))
+        let _home = cccc_core::fs::try_exclusive_lock(&home.daemon_lock_path())
             .expect("check fixture lock")
             .expect("home lock is available");
         let owner_id = uuid::Uuid::new_v4().simple().to_string();

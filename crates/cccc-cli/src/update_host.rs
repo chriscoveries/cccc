@@ -1670,6 +1670,9 @@ async fn run_phase(
         .env("CCCC_HOME", path(context.home.root()))
         .env("CCCC_NO_MODIFY_PATH", "1")
         .env("CCCC_TRUSTED_EXISTING_CLI", path(&context.executable));
+    if let Some(runtime_dir) = context.home.runtime_dir() {
+        command.env("CCCC_RUNTIME_DIR", path(runtime_dir));
+    }
     match version {
         Some(version) => command.env("CCCC_VERSION", version),
         None => command.env_remove("CCCC_VERSION"),
