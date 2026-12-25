@@ -550,13 +550,14 @@ fn a_staged_answer_upload_is_checked_without_writing_or_resolving_files() {
         json!({"operation": "answer", "source_event_id": source, "by": "user", "client_id": client_id,
                "answer": answer, "has_attachments": true, "attachments": files})
     };
-    let lines = || {
+    let read_lines = || -> Vec<String> {
         std::fs::read_to_string(f.ledger_path())
             .expect("ledger")
             .lines()
-            .count()
+            .map(str::to_owned)
+            .collect()
     };
-    let before = lines();
+    let before = read_lines().len();
     assert_eq!(
         f.ok(
             "message_upload_preflight",
@@ -576,7 +577,7 @@ fn a_staged_answer_upload_is_checked_without_writing_or_resolving_files() {
         f.fail("message_upload_preflight", wrong).code,
         "invalid_answer"
     );
-    assert_eq!(lines(), before, "a preflight writes nothing");
+    assert_eq!(read_lines().len(), before, "a preflight writes nothing");
 
     // Once the answer is written with the stored file, the same identity replays it.
     let stored = cccc_core::blobs::store(&f.home, &f.group_id, b"screenshot").expect("blob");
@@ -594,7 +595,7 @@ fn a_staged_answer_upload_is_checked_without_writing_or_resolving_files() {
     assert_eq!(replay["duplicate"], true);
     assert_eq!(replay["result"]["event"]["id"], written["event"]["id"]);
     assert_eq!(replay["result"]["duplicate"], true);
-    let after = lines();
+    let after = read_lines();
     assert_eq!(
         f.fail(
             "message_upload_preflight",
@@ -611,7 +612,15 @@ fn a_staged_answer_upload_is_checked_without_writing_or_resolving_files() {
         .code,
         "reply_request_closed"
     );
-    assert_eq!(lines(), after, "a preflight writes nothing");
+    // Let the 300ms-delayed background receipt land inside the snapshot..assert window.
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    let final_lines = read_lines();
+    let extra_lines = &final_lines[after.len().min(final_lines.len())..];
+    assert_eq!(
+        final_lines.len(),
+        after.len(),
+        "a preflight writes nothing; extra={extra_lines:?} all={final_lines:?}"
+    );
 }
 
 #[test]

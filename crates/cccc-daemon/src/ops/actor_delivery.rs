@@ -1709,6 +1709,9 @@ fn spawn_worker(key: &Key) -> DeliveryWorker {
                 }
             }
             if let Some(reason) = terminal_reason {
+                if reason.code.as_deref() == Some("missing_project_root") {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
                 close_jobs(&batch, &attempted, &reason);
                 deferred_failures = 0;
                 // Work queued behind it takes its turn with the starts already
