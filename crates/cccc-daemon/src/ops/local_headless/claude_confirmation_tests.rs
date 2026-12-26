@@ -274,7 +274,7 @@ fn declined_confirmation_keeps_claimed_work_for_one_explicit_retry() {
     assert!(!f.config.join("received").exists());
     input(&f, b"yes\r");
     f.wait(|| f.delivery_state(&event_id).as_deref() == Some("accepted"));
-    let received = receipt_with_diag(f, &event_id);
+    let received = receipt_with_diag(&f, &event_id);
     assert_eq!(received.matches("PENDING_TASK").count(), 1);
     assert!(!f.config.join("unexpected_confirmation_tasks").exists());
 }
