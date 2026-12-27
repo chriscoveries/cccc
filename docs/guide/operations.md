@@ -412,8 +412,14 @@ end and start CCCC again. If that start prints a `cccc update --recover` command
 copy and run that command, then start CCCC again. If the Web port is in use, the
 previous version cannot open its Web either; free the port first.
 
-If the new program does not run at all, use the previous one, which the
-installer keeps until the update is finished. The directory that contains `cccc`
+If the new version ends every time before it can do this, a `cccc update` that is
+still waiting for the result restores the previous version instead, about a minute
+after CCCC went down and under the same conditions. A service manager then
+starts that version; otherwise start CCCC again. An update from the Web or
+`/update` has no such command.
+
+In that case, or if the new program does not run at all, you can also use the
+previous one, which the installer keeps until the update is finished. The directory that contains `cccc`
 then has a `.cccc-backup.<id>`, and `CCCC_HOME/update` a directory with the same
 `<id>`. With the full paths of both, run on Linux or macOS:
 

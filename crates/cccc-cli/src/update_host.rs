@@ -2957,19 +2957,27 @@ pub(crate) async fn settle_release_before_start(home: &HomeLayout) -> Result<Opt
         &running,
         &BuildIdentity::current(),
         RESTORES_WITHOUT_ASKING.1,
+        None,
     )
     .await
 }
 
+/// `only` names the one update a waiting command may undo. It never finishes one that served.
 async fn settle_release(
     home: &HomeLayout,
     running: &Path,
     build: &BuildIdentity,
     restores: &[&str],
+    only: Option<&str>,
 ) -> Result<Option<Settled>> {
     let Some(intent) = attended_update::active(home)? else {
         return Ok(None);
     };
+    // From here on every step names this intent's transaction, and the daemon lock is only
+    // granted while it is still the active one.
+    if only.is_some_and(|transaction| transaction != intent.transaction_id) {
+        return Ok(None);
+    }
     let Some(install_dir) = intent.source.release_dir() else {
         return Ok(None);
     };
@@ -2992,6 +3000,9 @@ async fn settle_release(
     let (Ok(relay), Ok(served)) = (transaction.read_relay(), transaction.served()) else {
         return left();
     };
+    if served && only.is_some() {
+        return Ok(None);
+    }
     // The intent keeps the resolved directory, the relay the one CCCC was
     // started from. On Windows the resolved one begins with `\\?\`.
     let same_installation = relay
@@ -3063,6 +3074,47 @@ async fn settle_release(
             ),
         },
     }))
+}
+
+/// Whether the host that started release update `transaction` is gone and left it unfinished
+/// before the new version served. An ordinary start then undoes it, if the new version runs.
+pub(crate) fn left_unserved(home: &HomeLayout, transaction: &str) -> bool {
+    let Ok(Some(intent)) = attended_update::active(home) else {
+        return false;
+    };
+    intent.transaction_id == transaction
+        && intent.source.release_dir().is_some()
+        && intent.holder.has_exited()
+        && Transaction::open(home, &intent.transaction_dir)
+            .is_ok_and(|update| matches!(update.served(), Ok(false)))
+}
+
+/// `cccc update` still runs the previous version while it waits for the new one. It undoes the
+/// update when the new version cannot start even to do that itself. All the checks of an ordinary
+/// start apply, and only once for an update: the installed program has to be the one the update
+/// installed, and name the previous version among those it restores. Only `transaction` is
+/// settled, never one that replaced it meanwhile, and only while it has not served.
+/// Returns whether the previous program was restored. It is not started here.
+pub(crate) async fn undo_for_waiting_command(home: &HomeLayout, transaction: &str) -> Result<bool> {
+    let Some(intent) =
+        attended_update::active(home)?.filter(|intent| intent.transaction_id == transaction)
+    else {
+        return Ok(false);
+    };
+    let Some(install_dir) = intent.source.release_dir() else {
+        return Ok(false);
+    };
+    let program = install_dir.join(PROGRAM);
+    let check = self_check(&program)
+        .await
+        .with_context(|| attended_update::in_progress(&intent))?;
+    let build = BuildIdentity {
+        version: check.version,
+        source_id: check.build.source_id,
+    };
+    let restores: Vec<&str> = check.restores.iter().map(String::as_str).collect();
+    let settled = settle_release(home, &program, &build, &restores, Some(transaction)).await?;
+    Ok(matches!(settled, Some(Settled::Undone { .. })))
 }
 
 /// A normal invocation can finish an interrupted Local restart. The active
