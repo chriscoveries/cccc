@@ -178,7 +178,15 @@ fn reasons(saved: &Value, receipt: &Value) -> Vec<&'static str> {
         return surface;
     }
     let mut reasons = Vec::new();
+    let codex = receipt["transport"] == super::CODEX_MANAGED_TRANSPORT;
     for (field, reason) in COMPARED {
+        let field = match field {
+            "model" if codex => continue,
+            "command_fingerprint" if codex && saved["resume_command_fingerprint"].is_string() => {
+                "resume_command_fingerprint"
+            }
+            _ => field,
+        };
         let before = compared(saved, field);
         let after = compared(receipt, field);
         if before == after {
@@ -948,5 +956,39 @@ mod tests {
             assert_eq!(refused(&error), Some(Conflict::Settings));
             assert_eq!(stored(&path), receipt);
         }
+    }
+
+    #[test]
+    fn codex_model_and_reasoning_effort_changes_are_not_replacement_reasons() {
+        let saved = json!({
+            "v": 1,
+            "runtime": "codex",
+            "transport": receipts::CODEX_MANAGED_TRANSPORT,
+            "workspace_path": "/workspace",
+            "command_fingerprint": "cmd-before",
+            "resume_command_fingerprint": "resume-same",
+            "model": "gpt-5.3-codex",
+        });
+        let same_resume_cmd = json!({
+            "v": 1,
+            "runtime": "codex",
+            "transport": receipts::CODEX_MANAGED_TRANSPORT,
+            "workspace_path": "/workspace",
+            "command_fingerprint": "cmd-after-effort-change",
+            "resume_command_fingerprint": "resume-same",
+            "model": "gpt-5.4",
+        });
+        assert!(reasons(&saved, &same_resume_cmd).is_empty());
+
+        let different_resume_cmd = json!({
+            "v": 1,
+            "runtime": "codex",
+            "transport": receipts::CODEX_MANAGED_TRANSPORT,
+            "workspace_path": "/workspace",
+            "command_fingerprint": "cmd-after-other-flag",
+            "resume_command_fingerprint": "resume-different",
+            "model": "gpt-5.4",
+        });
+        assert_eq!(reasons(&saved, &different_resume_cmd), vec!["command"]);
     }
 }
