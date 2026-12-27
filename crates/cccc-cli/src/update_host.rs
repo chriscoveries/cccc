@@ -3065,6 +3065,53 @@ async fn settle_release(
     }))
 }
 
+/// Whether the host that started release update `transaction` is gone and left it unfinished
+/// before the new version served. An ordinary start then undoes it, if the new version runs.
+pub(crate) fn left_unserved(home: &HomeLayout, transaction: &str) -> bool {
+    let Ok(Some(intent)) = attended_update::active(home) else {
+        return false;
+    };
+    intent.transaction_id == transaction
+        && intent.source.release_dir().is_some()
+        && intent.holder.has_exited()
+        && Transaction::open(home, &intent.transaction_dir)
+            .is_ok_and(|update| matches!(update.served(), Ok(false)))
+}
+
+/// `cccc update` still runs the previous version while it waits for the new one. It undoes the
+/// update when the new version cannot start even to do that itself. All the checks of an ordinary
+/// start apply, and only once for an update: the installed program has to be the one the update
+/// installed, and name the previous version among those it restores.
+/// Returns what was done, or `None` when nothing was left to undo.
+pub(crate) async fn undo_for_waiting_command(
+    home: &HomeLayout,
+    transaction: &str,
+) -> Result<Option<String>> {
+    if !left_unserved(home, transaction) {
+        return Ok(None);
+    }
+    let Some(intent) = attended_update::active(home)? else {
+        return Ok(None);
+    };
+    let Some(install_dir) = intent.source.release_dir() else {
+        return Ok(None);
+    };
+    let program = install_dir.join(PROGRAM);
+    let check = self_check(&program)
+        .await
+        .with_context(|| attended_update::in_progress(&intent))?;
+    let build = BuildIdentity {
+        version: check.version,
+        source_id: check.build.source_id,
+    };
+    let restores: Vec<&str> = check.restores.iter().map(String::as_str).collect();
+    let settled = settle_release(home, &program, &build, &restores).await?;
+    Ok(settled.map(|settled| match settled {
+        Settled::Undone { message, .. } => message,
+        Settled::Kept(result) => result.message,
+    }))
+}
+
 /// A normal invocation can finish an interrupted Local restart. The active
 /// intent remains authoritative until the previous host and the daemon lock
 /// both allow recovery.

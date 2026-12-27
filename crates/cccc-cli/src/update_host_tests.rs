@@ -1817,6 +1817,89 @@ mod recovery {
         assert!(again.is_none(), "nothing is left to settle");
     }
 
+    /// The new program answers its self-check and names what it restores, but never starts.
+    fn cannot_start(fixture: &Fixture, restores: &str) {
+        let program = fixture.install_dir.join("cccc");
+        let body = std::fs::read_to_string(&program).expect("program");
+        let named = body.replace(
+            "\"relay_schemas\":[1]",
+            &format!("\"relay_schemas\":[1],\"restores\":[{restores}]"),
+        );
+        assert_ne!(body, named);
+        std::fs::write(&program, named).expect("program");
+    }
+
+    #[tokio::test]
+    async fn the_waiting_command_undoes_an_update_whose_new_version_cannot_start() {
+        let fixture = fixture();
+        let previous = interrupted(&fixture, "0.4.58");
+        cannot_start(&fixture, "\"0.4.57\",\"0.4.58\"");
+        let id = &fixture.transaction.id;
+        assert!(left_unserved(&fixture.home, id));
+        let message = undo_for_waiting_command(&fixture.home, id)
+            .await
+            .expect("undone")
+            .expect("something to undo");
+        assert!(message.contains("CCCC 0.4.58 was restored"), "{message}");
+        assert_eq!(installed(&fixture), previous);
+        assert!(!fixture.armed());
+        assert_eq!(fixture.last()["result"], "undone");
+        assert!(!left_unserved(&fixture.home, id));
+        let again = undo_for_waiting_command(&fixture.home, id).await;
+        assert!(matches!(again, Ok(None)), "only once");
+    }
+
+    #[tokio::test]
+    async fn the_waiting_command_leaves_every_other_update_alone() {
+        // A version the new one does not name may not read what the new one wrote.
+        let unnamed = fixture();
+        interrupted(&unnamed, "0.4.58");
+        cannot_start(&unnamed, "\"0.4.57\"");
+        let program = installed(&unnamed);
+        let refused = undo_for_waiting_command(&unnamed.home, &unnamed.transaction.id)
+            .await
+            .expect_err("not a version it restores");
+        assert!(format!("{refused:#}").contains("recover with `"));
+        assert_eq!(installed(&unnamed), program);
+        assert!(unnamed.armed());
+
+        type Change = fn(&Fixture);
+        let cases: [(&str, Change); 3] = [
+            ("the new version served", |fixture| {
+                fixture.transaction.mark_served().expect("served");
+            }),
+            ("the host still runs", |fixture| {
+                let path = fixture.home.root().join("update/active.json");
+                let mut intent = attended_update::active(&fixture.home)
+                    .expect("intent")
+                    .expect("armed");
+                intent.holder = NativeHost::capture(std::process::id()).expect("this process");
+                cccc_core::fs::write_secret_json(&path, &intent).expect("live host");
+            }),
+            ("another start settled it", |fixture| {
+                attended_update::disarm(&fixture.home, &fixture.transaction.id).expect("settled");
+            }),
+        ];
+        for (case, change) in cases {
+            let fixture = fixture();
+            interrupted(&fixture, "0.4.58");
+            cannot_start(&fixture, "\"0.4.58\"");
+            change(&fixture);
+            let program = installed(&fixture);
+            assert!(
+                !left_unserved(&fixture.home, &fixture.transaction.id),
+                "{case}"
+            );
+            let left = undo_for_waiting_command(&fixture.home, &fixture.transaction.id).await;
+            assert!(matches!(left, Ok(None)), "{case}");
+            assert_eq!(installed(&fixture), program, "{case}");
+        }
+        let fixture = fixture();
+        interrupted(&fixture, "0.4.58");
+        let other = uuid::Uuid::new_v4().simple().to_string();
+        assert!(!left_unserved(&fixture.home, &other), "another update");
+    }
+
     #[tokio::test]
     async fn a_start_finishes_the_update_once_the_new_version_served() {
         let fixture = fixture();

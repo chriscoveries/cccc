@@ -22,6 +22,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(16 * 60);
 /// From the handoff until the host that came back has recorded the result.
 const RESULT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the host may be gone before this command undoes the update. A service manager starts
+/// it again within that time, and a new version that runs then undoes the update itself.
+const HOST_GONE: Duration = Duration::from_secs(45);
 const UNKNOWN: &str =
     "CCCC did not confirm whether the update goes on. Open CCCC to check before you try again.";
 const BY_HAND: &str = "The update did not start. To stop the running agents and update anyway, run `cccc update --stop-agents`.";
@@ -159,12 +162,29 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 /// Waits for the result of this one update. A lost answer is never sent again.
+/// When the new version ends before it serves and does not undo the update, this command does.
 async fn follow(home: &HomeLayout, transaction: &str) -> Result<Last> {
     let deadline = Instant::now() + RESULT_TIMEOUT;
+    let mut gone_since = None;
+    let mut undone = false;
+    let mut not_undone = None;
     while Instant::now() < deadline {
         sleep(Duration::from_millis(500)).await;
         // The Web is away while CCCC restarts, and may come back as another process.
         let Ok(Some(web)) = Web::running(home).await else {
+            if undone || !crate::update_host::left_unserved(home, transaction) {
+                gone_since = None;
+            } else if gone_since.get_or_insert_with(Instant::now).elapsed() >= HOST_GONE {
+                gone_since = None;
+                match crate::update_host::undo_for_waiting_command(home, transaction).await {
+                    Ok(Some(message)) => {
+                        println!("{message}");
+                        undone = true;
+                    }
+                    Ok(None) => {}
+                    Err(error) => not_undone = Some(error),
+                }
+            }
             continue;
         };
         if let Ok(status) = web.status().await
@@ -174,6 +194,14 @@ async fn follow(home: &HomeLayout, transaction: &str) -> Result<Last> {
         {
             return Ok(last);
         }
+    }
+    if undone {
+        bail!(
+            "the previous version is installed again, but CCCC is not running. Start it as you usually do, or start its service."
+        );
+    }
+    if let Some(error) = not_undone {
+        return Err(error.context("the new version did not start, and this update was not undone"));
     }
     bail!(
         "CCCC did not report the result of this update in time. It may still be finishing. Open CCCC, or run `cccc status` and `cccc --version`, before you try again."
