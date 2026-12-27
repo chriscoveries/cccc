@@ -188,6 +188,26 @@ pub(crate) async fn wait_until_ready(
     }
 }
 
+/// Poll until a compatible Rust daemon answers `ping` or `timeout` elapses.
+pub(crate) async fn wait_until_ready_for_user(client: &DaemonClient, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        let probe_deadline = deadline.min(now + DAEMON_READINESS_POLL_TIMEOUT);
+        let ready = tokio::time::timeout_at(probe_deadline, ping(client))
+            .await
+            .unwrap_or(false);
+        if ready {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep_until(deadline.min(now + Duration::from_millis(100))).await;
+    }
+}
+
 #[cfg(any(not(windows), test))]
 pub(crate) async fn wait_until_ready_or_owner_exits(
     client: &DaemonClient,

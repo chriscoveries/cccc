@@ -340,6 +340,12 @@ pub enum DaemonAction {
     },
     /// Show whether the daemon is running.
     Status,
+    /// Wait until a compatible daemon answers on IPC.
+    WaitReady {
+        /// Maximum time to wait, in seconds.
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+    },
     /// Run only the daemon in the foreground (no Web server or terminal panel).
     Run {
         /// Internal: start as the relay of this home's prepared update.
