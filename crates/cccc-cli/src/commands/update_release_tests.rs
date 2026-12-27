@@ -228,3 +228,20 @@ fn only_an_explicit_cross_channel_switch_can_select_an_older_release() {
     assert!(should_install("1.3.0", "1.3.0-rc2", Some(ReleaseChannelArg::Rc)).expect("enter RC"));
     assert!(should_install("1.3.0-rc2", "1.2.3-rc5", Some(ReleaseChannelArg::Rc)).is_err());
 }
+
+#[test]
+fn an_update_that_names_a_release_installs_no_other() {
+    assert!(reviewed_release("1.2.3", "1.2.4", "1.2.4").expect("still the latest"));
+    // It is installed; a later release waits until someone names it.
+    assert!(!reviewed_release("1.2.4", "1.2.5", "1.2.4").expect("already installed"));
+    // `should_install` then finds nothing to do.
+    assert!(reviewed_release("1.2.4", "1.2.4", "1.2.4").expect("installed and latest"));
+    for (latest, reviewed) in [("1.2.5", "1.2.4"), ("1.2.4", "1.2.5")] {
+        let refused = reviewed_release("1.2.3", latest, reviewed)
+            .expect_err("another release")
+            .to_string();
+        assert!(refused.contains(latest) && refused.contains(reviewed));
+        assert!(refused.contains("did not start"), "{refused}");
+    }
+    assert!(reviewed_release("1.2.3", "1.2.4", "latest").is_err());
+}

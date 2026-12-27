@@ -125,7 +125,9 @@ To update CCCC in a service, choose **Keep agents and Group terminals running**
 than 0.4.87 and use the same installation. An earlier one stops the agents. A successful update keeps the service running. With
 `Restart=on-failure`, if the new version does not start, CCCC can try to
 [restore a previous version](#starting-after-an-interrupted-release-update) that
-it was tested with. Check that your agents are back afterwards.
+it was tested with. Check that your agents are back afterwards. A timer that runs
+`cccc update` installs the latest release at that time; `cccc update --if-latest <version>`
+installs only the release you reviewed.
 
 `cccc daemon stop --keep-agents` is different. CCCC exits, and with
 `KillMode=mixed` or the default setting systemd then ends every process left in
