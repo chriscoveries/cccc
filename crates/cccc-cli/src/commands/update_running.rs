@@ -22,6 +22,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(16 * 60);
 /// From the handoff until the host that came back has recorded the result.
 const RESULT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the host may be gone before this command undoes the update. That leaves a service
+/// manager time to start it again, and a new version that runs then undoes the update itself.
+const HOST_GONE: Duration = Duration::from_secs(45);
 const UNKNOWN: &str =
     "CCCC did not confirm whether the update goes on. Open CCCC to check before you try again.";
 const BY_HAND: &str = "The update did not start. To stop the running agents and update anyway, run `cccc update --stop-agents`.";
@@ -159,12 +162,31 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 /// Waits for the result of this one update. A lost answer is never sent again.
+/// When the new version ends before it serves and does not undo the update, this command does.
 async fn follow(home: &HomeLayout, transaction: &str) -> Result<Last> {
     let deadline = Instant::now() + RESULT_TIMEOUT;
+    let mut gone_since = None;
+    let mut undone = false;
+    let mut not_undone = None;
     while Instant::now() < deadline {
         sleep(Duration::from_millis(500)).await;
         // The Web is away while CCCC restarts, and may come back as another process.
         let Ok(Some(web)) = Web::running(home).await else {
+            if undone || !crate::update_host::left_unserved(home, transaction) {
+                gone_since = None;
+            } else if gone_since.get_or_insert_with(Instant::now).elapsed() >= HOST_GONE {
+                gone_since = None;
+                match crate::update_host::undo_for_waiting_command(home, transaction).await {
+                    Ok(true) => {
+                        println!(
+                            "The new version did not start. The previous one is installed again; waiting for CCCC to start."
+                        );
+                        undone = true;
+                    }
+                    Ok(false) => {}
+                    Err(error) => not_undone = Some(error),
+                }
+            }
             continue;
         };
         if let Ok(status) = web.status().await
@@ -175,9 +197,28 @@ async fn follow(home: &HomeLayout, transaction: &str) -> Result<Last> {
             return Ok(last);
         }
     }
-    bail!(
-        "CCCC did not report the result of this update in time. It may still be finishing. Open CCCC, or run `cccc status` and `cccc --version`, before you try again."
-    )
+    Err(unconfirmed(undone, not_undone))
+}
+
+/// No CCCC reported this update in time. That does not tell whether one runs, or whether an
+/// ordinary start settled the update meanwhile, so this only says what the command did itself.
+fn unconfirmed(undone: bool, not_undone: Option<anyhow::Error>) -> anyhow::Error {
+    const LOOK: &str =
+        "Open CCCC, or run `cccc status` and `cccc --version`, before you try again.";
+    if undone {
+        return anyhow::anyhow!(
+            "this command installed the previous version again, but could not confirm that CCCC is back. {LOOK}"
+        );
+    }
+    let unknown = format!(
+        "CCCC did not report the result of this update in time. It may still be finishing. {LOOK}"
+    );
+    match not_undone {
+        Some(error) => error.context(format!(
+            "{unknown} An attempt by this command to undo the update failed"
+        )),
+        None => anyhow::anyhow!(unknown),
+    }
 }
 
 fn report(last: &Last, version: &str) -> Result<()> {
@@ -298,6 +339,21 @@ mod tests {
         assert!(matches!(host, Host::None));
         assert!(!agents_may_run(&home).await.expect("check for agents"));
         home.initialize().expect("home usable after the update");
+    }
+
+    #[test]
+    fn an_unconfirmed_result_never_says_whether_cccc_runs() {
+        let failed = || Some(anyhow::anyhow!("the lock was held"));
+        let undone = unconfirmed(true, failed()).to_string();
+        assert!(undone.contains("installed the previous version again"));
+        let refused = format!("{:#}", unconfirmed(false, failed()));
+        assert!(refused.contains("the lock was held"), "{refused}");
+        for text in [undone, refused, unconfirmed(false, None).to_string()] {
+            assert!(text.contains("`cccc status`"), "{text}");
+            for claim in ["not running", "was not undone", "Start it"] {
+                assert!(!text.contains(claim), "{text}");
+            }
+        }
     }
 
     #[tokio::test]
