@@ -129,7 +129,8 @@ it was tested with. Check that your agents are back afterwards.
 
 `cccc daemon stop --keep-agents` is different. CCCC exits, and with
 `KillMode=mixed` or the default setting systemd then ends every process left in
-the service. The command still reports the agents and Group terminals as kept.
+the service. When CCCC is the main process of the service and its `KillMode` can
+be read, the command refuses and stops nothing.
 
 With `KillMode=process` they can keep running after CCCC exits. systemd
 [advises against this setting](https://manpages.ubuntu.com/manpages/noble/man5/systemd.kill.5.html)
