@@ -6,6 +6,7 @@ fn args(offline: bool) -> UpdateArgs {
         check: true,
         offline,
         stop_agents: false,
+        if_latest: None,
         self_check: false,
         installer_check: false,
         resume: None,

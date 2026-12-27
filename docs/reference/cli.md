@@ -649,6 +649,7 @@ Upgrade a website-installer-owned CCCC executable.
 ```bash
 cccc update                        # Upgrade from stable GitHub Releases
 cccc update --stop-agents          # Stop running agents for the update
+cccc update --if-latest 0.4.93     # Update only while this is the latest release
 cccc update --check                # Query latest release, ownership, and platform requirements
 cccc update --check --offline      # Inspect local details without a network request
 cccc update --channel stable       # Force the stable GitHub Release channel
@@ -661,6 +662,11 @@ Notes:
   It reports the exact executable, ownership, build platform requirements,
   current version, latest channel version, and the appropriate next step. It
   does not replace files, run pip, stop services, or grant standalone ownership.
+- `--if-latest VERSION` is for an update that starts on its own, for example from a
+  systemd timer, after someone has reviewed that release. If the latest release is
+  another one, nothing is changed and the command fails, unless VERSION is
+  already installed. The release is looked up once, so the one compared is the
+  one installed.
 - A failed online check returns a nonzero exit code and retains local details
   with an explicit unknown update status. `--offline` requires `--check`, makes
   no network request, and labels the latest version as not checked. It does not

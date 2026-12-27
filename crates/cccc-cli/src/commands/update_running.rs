@@ -311,6 +311,7 @@ mod tests {
                 check: false,
                 offline: false,
                 stop_agents,
+                if_latest: None,
                 self_check: false,
                 installer_check: false,
                 resume: None,

@@ -59,6 +59,13 @@ pub async fn run(home: &HomeLayout, args: UpdateArgs) -> Result<()> {
 
     let install_dir = standalone_install_dir(&executable, args.channel)?;
     let version = latest_channel_version(channel).await?;
+    // The one answer used from here on, so what is compared is what gets installed.
+    if let Some(reviewed) = &args.if_latest
+        && !reviewed_release(crate::PRODUCT_VERSION, &version, reviewed)?
+    {
+        println!("CCCC {reviewed} is already installed. The latest release is {version}.");
+        return Ok(());
+    }
     if !should_install(crate::PRODUCT_VERSION, &version, args.channel)? {
         println!(
             "CCCC {} is already current on the {} channel.",
@@ -286,6 +293,20 @@ fn release_version(value: &str) -> Result<semver::Version> {
         }
     }
     Ok(version)
+}
+
+/// Whether the latest release is the reviewed one. `false` when the reviewed one already runs
+/// and a later one is out; an error when it is neither.
+fn reviewed_release(current: &str, latest: &str, reviewed: &str) -> Result<bool> {
+    release_version(reviewed)?;
+    // `rc1` and `rc.1` sort alike but are different tags, so the names themselves have to match.
+    if latest == reviewed {
+        return Ok(true);
+    }
+    if current == reviewed {
+        return Ok(false);
+    }
+    bail!("the latest release is CCCC {latest}, not {reviewed}. The update did not start.")
 }
 
 fn should_install(

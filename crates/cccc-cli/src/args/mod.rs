@@ -72,6 +72,9 @@ pub struct UpdateArgs {
     /// Stop running agents and Group terminals for the update. Without it, CCCC tries to keep them.
     #[arg(long, conflicts_with = "check")]
     pub stop_agents: bool,
+    /// Update only while VERSION is the latest release. Otherwise change nothing and fail.
+    #[arg(long, value_name = "VERSION", conflicts_with_all = ["check", "self_check", "installer_check", "resume", "recover"])]
+    pub if_latest: Option<String>,
     /// Internal: print this program's update constants as JSON and exit.
     #[arg(long, hide = true, conflicts_with_all = ["check", "channel", "resume", "recover"])]
     pub self_check: bool,
@@ -573,6 +576,7 @@ mod tests {
                 channel: None,
                 offline: false,
                 stop_agents: false,
+                if_latest: None,
                 self_check: false,
                 installer_check: false,
                 resume: None,
@@ -599,6 +603,31 @@ mod tests {
                 Cli::try_parse_from(["cccc", "update", "--installer-check", other]).is_err(),
                 "{other}"
             );
+        }
+    }
+
+    #[test]
+    fn an_update_can_name_the_release_it_expects() {
+        let cli = Cli::try_parse_from(["cccc", "update", "--if-latest", "0.4.93"]).expect("update");
+        assert!(matches!(
+            cli.command,
+            Some(CommandKind::Update(UpdateArgs {
+                if_latest: Some(ref version),
+                check: false,
+                ..
+            })) if version == "0.4.93"
+        ));
+        assert!(Cli::try_parse_from(["cccc", "update", "--if-latest"]).is_err());
+        for other in [
+            &["--check"][..],
+            &["--self-check"],
+            &["--installer-check"],
+            &["--resume", "/t"],
+            &["--recover", "/t"],
+        ] {
+            let mut args = vec!["cccc", "update", "--if-latest", "0.4.93"];
+            args.extend(other);
+            assert!(Cli::try_parse_from(args).is_err(), "{other:?}");
         }
     }
 
