@@ -1707,6 +1707,73 @@ mod structured_admission {
         local_headless::stop(&group, "worker").expect("stop");
     }
 
+    /// A message that joins a refused one adds no attempt for it, and both are
+    /// delivered once, soon after the turn ends.
+    #[test]
+    fn a_message_joining_a_refused_batch_adds_no_attempt_for_the_others() {
+        let fixture = Fixture::with_runtime(ActorRuntime::Hermes);
+        let group = fixture.group.group_id.clone();
+        let state = || local_headless::structured_state(&group, "worker").expect("running");
+        let generation = state()["generation"]
+            .as_str()
+            .expect("generation")
+            .to_owned();
+        // The worker's own pauses add up to several seconds on a loaded machine.
+        let wait = |what: &str, ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !ready() {
+                assert!(Instant::now() < deadline, "no {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let accepted = |event: &Event| fixture.outcome(event).as_deref() == Some("accepted");
+        let open = fixture.send("KEEP_OPEN");
+        wait("open turn", &|| accepted(&open));
+        wait("working session", &|| state()["working"] == true);
+
+        let store = GroupStore::new(fixture.home.clone()).expect("store");
+        let ledger = store.ledger_path(&group).expect("ledger");
+        let states = |source: &str| {
+            cccc_core::ledger::read_all(&ledger)
+                .expect("read ledger")
+                .iter()
+                .filter(|row| {
+                    row.kind == "runtime.delivery" && row.data["source_event_id"] == source
+                })
+                .map(|row| row.data["state"].as_str().expect("state").to_owned())
+                .collect::<Vec<_>>()
+        };
+        // One claim and one refusal each: the second message must not claim the
+        // first again.
+        let first = fixture.send("FIRST_DURING_TURN");
+        wait("refusal of the first", &|| states(&first.id).len() >= 2);
+        let second = fixture.send("SECOND_DURING_TURN");
+        wait("receipt of the second", &|| states(&second.id).len() >= 2);
+        for event in [&first, &second] {
+            assert_eq!(states(&event.id).len(), 2, "{:?}", states(&event.id));
+            assert!(!accepted(event));
+        }
+        assert!(local_headless::cancel_turn(&group, "worker", &generation).expect("end the turn"));
+        wait("delivery after the turn", &|| {
+            accepted(&first) && accepted(&second)
+        });
+
+        for event in [&first, &second] {
+            let states = states(&event.id);
+            let accepted = states.iter().filter(|state| *state == "accepted").count();
+            assert_eq!(accepted, 1, "{states:?}");
+        }
+        let prompts = fixture
+            .requests()
+            .iter()
+            .filter(|request| request["method"] == "session/prompt")
+            .map(Value::to_string)
+            .collect::<String>();
+        for text in ["FIRST_DURING_TURN", "SECOND_DURING_TURN"] {
+            assert_eq!(prompts.matches(text).count(), 1, "{text}");
+        }
+    }
+
     #[test]
     fn hermes_permissions_follow_the_owned_execution_and_its_one_time_policy() {
         for allow_once in [false, true] {
